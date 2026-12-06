@@ -41,6 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 RUN cat <<'EOF' > /app/server.mjs
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -48,6 +49,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 const PORT = Number(process.env.PORT || 8080);
+const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
+const SHARED_SECRET = process.env.CONTAINER_SHARED_SECRET || process.env.MEDIA_WORKER_SECRET || '';
+const MAX_BODY_BYTES = 48 * 1024 * 1024;
 
 const EBOOK_EXTS = new Set([
   'azw', 'azw3', 'azw4', 'cbc', 'cbr', 'cbz', 'chm', 'epub', 'fb2',
@@ -55,6 +59,47 @@ const EBOOK_EXTS = new Set([
 ]);
 const PANDOC_EXTS = new Set(['rst', 'tex', 'md']);
 const ALLOWED_OCR_LANGS = new Set(['ind+eng', 'ind', 'eng', 'jpn', 'ara', 'chi_sim']);
+
+function timingSafeEqualStr(a, b) {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb) && a.length === b.length;
+}
+
+function isAllowedR2PresignedUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' || u.username || u.password) return false;
+    return u.hostname.toLowerCase().endsWith('.r2.cloudflarestorage.com');
+  } catch {
+    return false;
+  }
+}
+
+function assertConfinedPath(workDir, targetPath) {
+  const root = path.resolve(workDir) + path.sep;
+  const resolved = path.resolve(targetPath);
+  if (!resolved.startsWith(root)) {
+    throw new Error('Path confinement violation');
+  }
+  return resolved;
+}
+
+async function readBodyWithLimit(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error('Payload too large');
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 function runCmd(bin, args, timeoutMs = 120_000) {
   return new Promise((resolve, reject) => {
@@ -89,13 +134,31 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/convert') {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+    const auth = req.headers.authorization || '';
+    const isInternalCf = ALLOW_CF_INTERNAL && req.headers['x-vz-internal-container'] === '1';
+    const hasValidBearer =
+      Boolean(SHARED_SECRET) && auth.startsWith('Bearer ') && timingSafeEqualStr(SHARED_SECRET, auth.slice(7).trim());
+    if (!isInternalCf && !hasValidBearer) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized container call' }));
+      return;
+    }
+
+    let payload;
+    try {
+      const raw = await readBodyWithLimit(req, MAX_BODY_BYTES);
+      payload = JSON.parse(raw);
+    } catch (err) {
+      const status = err && err.statusCode === 413 ? 413 : 400;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload exceeds 48 MB limit' : 'Invalid JSON body' }));
+      return;
+    }
+
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-office-'));
     try {
-      const payload = JSON.parse(raw);
       const srcExt = String(payload.sourceFormat || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const dstExt = String(payload.targetFormat || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const dstExt = String(payload.targetFormat || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '') || 'pdf';
       const ocrEnabled = Boolean(payload.ocrEnabled);
       const ocrLang = ALLOWED_OCR_LANGS.has(payload.ocrLanguage) ? payload.ocrLanguage : 'ind+eng';
 
@@ -104,18 +167,18 @@ const server = http.createServer(async (req, res) => {
       let outputBytes = 0;
 
       if (payload.base64Input && payload.inputFileName) {
-        const safeName = path.basename(payload.inputFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-        const inputPath = path.join(workDir, safeName);
-        const outputBase = path.join(workDir, 'output');
-        let expectedOutputPath = `${outputBase}.${dstExt}`;
-        await fs.writeFile(inputPath, Buffer.from(payload.base64Input, 'base64'));
+        const safeName = (path.basename(String(payload.inputFileName)).replace(/[^a-zA-Z0-9._-]/g, '_') || 'input.bin').replace(/^\.+/, '');
+        const inputPath = assertConfinedPath(workDir, path.join(workDir, safeName));
+        const outputBase = assertConfinedPath(workDir, path.join(workDir, 'output'));
+        let expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.${dstExt}`);
+        await fs.writeFile(inputPath, Buffer.from(String(payload.base64Input), 'base64'));
 
         if (srcExt === 'djvu') {
           if (dstExt === 'txt') {
-            expectedOutputPath = `${outputBase}.txt`;
+            expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.txt`);
             await runCmd('djvutxt', [inputPath, expectedOutputPath]);
           } else {
-            expectedOutputPath = `${outputBase}.pdf`;
+            expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
             await runCmd('ddjvu', ['-format=pdf', inputPath, expectedOutputPath]);
           }
         } else if (EBOOK_EXTS.has(srcExt) || EBOOK_EXTS.has(dstExt)) {
@@ -123,23 +186,26 @@ const server = http.createServer(async (req, res) => {
         } else if (PANDOC_EXTS.has(srcExt) && ['docx', 'odt', 'rtf', 'html', 'rst', 'tex', 'epub', 'txt'].includes(dstExt)) {
           await runCmd('pandoc', [inputPath, '-o', expectedOutputPath]);
         } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'pdf') {
-          expectedOutputPath = `${outputBase}.pdf`;
+          expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
           await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, expectedOutputPath]);
         } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'txt') {
-          const ocrPdf = path.join(workDir, 'ocr-temp.pdf');
-          expectedOutputPath = `${outputBase}.txt`;
+          const ocrPdf = assertConfinedPath(workDir, path.join(workDir, 'ocr-temp.pdf'));
+          expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.txt`);
           await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, ocrPdf]);
           await runCmd('pdftotext', [ocrPdf, expectedOutputPath]);
         } else {
           await runCmd('soffice', ['--headless', '--convert-to', dstExt, '--outdir', workDir, inputPath]);
-          const baseStem = safeName.replace(/\.[^.]+$/, '');
-          expectedOutputPath = path.join(workDir, `${baseStem}.${dstExt}`);
+          const baseStem = safeName.replace(/\.[^.]+$/, '') || 'output';
+          expectedOutputPath = assertConfinedPath(workDir, path.join(workDir, `${baseStem}.${dstExt}`));
         }
 
         const outBuf = await fs.readFile(expectedOutputPath);
         outputBytes = outBuf.byteLength;
-        if (payload.presignedOutputUrl && String(payload.presignedOutputUrl).startsWith('https://')) {
-          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf });
+        if (payload.presignedOutputUrl) {
+          if (!isAllowedR2PresignedUrl(payload.presignedOutputUrl)) {
+            throw new Error('Blocked untrusted presignedOutputUrl host');
+          }
+          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf, redirect: 'error' });
           if (!putRes.ok) throw new Error(`R2 output upload failed: HTTP ${putRes.status}`);
           uploadedToR2 = true;
         } else {

@@ -18,7 +18,7 @@ binding = "ASSETS"
 run_worker_first = true
 
 [[routes]]
-pattern = "convert.vz.gay/*"
+pattern = "convert.vz.gay"
 custom_domain = true
 
 # ── D1 Database (Job Queue Metadata, Rate Limits & Abuse Reports) ─────────────
@@ -56,10 +56,22 @@ max_batch_size = 5
 max_batch_timeout = 10
 max_retries = 3
 
-# ── Durable Objects (Real-time Job Progress Coordination) ─────────────────────
+# ── Durable Objects (Job Progress Tracker + 3 Container Orchestrators) ────────
 [[durable_objects.bindings]]
 name = "JOB_TRACKER_DO"
 class_name = "ConvertJobTrackerDO"
+
+[[durable_objects.bindings]]
+name = "OFFICE_CONTAINER"
+class_name = "OfficeContainer"
+
+[[durable_objects.bindings]]
+name = "ASSET_CONTAINER"
+class_name = "AssetRawArchiveContainer"
+
+[[durable_objects.bindings]]
+name = "MEDIA_CONTAINER"
+class_name = "MediaFfmpegContainer"
 
 # ── Cloudflare Containers (Modular Split for Fast Cold-Start & Optimal RAM Sizing) ──
 # Container 1: Office (LibreOffice), Slides, Tesseract OCR (5 langs), OCRmyPDF, Pandoc, DjVu, Calibre

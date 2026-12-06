@@ -284,5 +284,55 @@ test('Admin RBAC denies public Galbay SSO members and permits only ADMIN_EMAILS 
   assert.equal(secretAccess.method, 'admin-secret');
 });
 
+test('Security regression: blocks private/metadata HTTPS URLs, neutralizes filename path traversal in R2 keys, and enforces verified email + JWT exp/iss', async () => {
+  const { buildSafeTempR2OutputKey, evaluateIsAdmin } = await import('./auth0Verify');
+
+  // 1. Outbound URL guard must block private/loopback/metadata hosts & embedded credentials even over HTTPS
+  assert.equal(validateConfiguredMediaWorkerUrl('https://169.254.169.254/latest/meta-data', false), null);
+  assert.equal(validateConfiguredMediaWorkerUrl('https://127.0.0.1:8081/transcode', false), null);
+  assert.equal(validateConfiguredMediaWorkerUrl('https://10.0.0.5/transcode', false), null);
+  assert.equal(validateConfiguredMediaWorkerUrl('https://192.168.1.10/transcode', false), null);
+  assert.equal(validateConfiguredMediaWorkerUrl('https://[::1]/transcode', false), null);
+  assert.equal(validateConfiguredMediaWorkerUrl('https://metadata.google.internal/', false), null);
+  assert.equal(validateConfiguredMediaWorkerUrl('https://user:pass@worker.vz.gay/transcode', false), null);
+  assert.ok(validateConfiguredMediaWorkerUrl('https://vz-ffmpeg.southeastasia.azurecontainerapps.io', false));
+
+  // 2. Output key builder neutralizes directory traversal & slashes in filenames
+  const safeKey1 = buildSafeTempR2OutputKey('vzc_abc123', '../../etc/passwd.docx', 'pdf');
+  assert.equal(safeKey1, 'temp/vzc_abc123/passwd.pdf');
+  assert.equal(safeKey1.includes('..'), false);
+
+  const safeKey2 = buildSafeTempR2OutputKey('vzc_abc123', '..\\..\\secret\\..\\report.xlsx', 'csv');
+  assert.equal(safeKey2, 'temp/vzc_abc123/report.csv');
+
+  // 3. Unverified email claim must never gain admin access even if email matches ADMIN_EMAILS
+  assert.equal(
+    evaluateIsAdmin('nabhanraflipratama.scout@gmail.com', 'nabhanraflipratama.scout@gmail.com', {
+      email_verified: false,
+    }),
+    false
+  );
+  assert.equal(
+    evaluateIsAdmin('nabhanraflipratama.scout@gmail.com', 'nabhanraflipratama.scout@gmail.com', {
+      email_verified: true,
+    }),
+    true
+  );
+
+  // 4. Forged RS256 JWT without exp or with mismatched iss is immediately rejected as guest
+  const b64url = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const jwtNoExp = `${b64url({ alg: 'RS256', kid: 'k1' })}.${b64url({
+    iss: 'https://accounts.vz.gay/',
+    email: 'admin@vz.gay',
+  })}.fakesig`;
+  const noExpResult = await verifyGalbayBearerToken(`Bearer ${jwtNoExp}`, {
+    auth0Domain: 'accounts.vz.gay',
+    allowLocalDevFallback: false,
+  });
+  assert.equal(noExpResult.isAuthenticated, false);
+});
+
+
 
 

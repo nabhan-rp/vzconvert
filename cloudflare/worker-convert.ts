@@ -1,22 +1,31 @@
 /**
  * VZ Convert (convert.vz.gay) — Cloudflare Workers Paid Production Entrypoint.
  * Exports:
- *  - default { fetch, queue } : Static SPA + HTMLRewriter Dynamic SEO + REST v1 API + Queue consumer
- *  - ConverterRPC             : Zero-latency Service Binding RPC for desk.vz.gay & builder.vz.gay
- *  - ConvertJobTrackerDO      : Durable Object for real-time job status coordination
- *  - OfficeContainer          : Cloudflare Container binding (LibreOffice + ImageMagick + Poppler)
- *
- * NOTE: Designed for Wrangler deployment (`npx wrangler deploy`). Uses self-contained ambient types
- * so the local Vite TypeScript build compiles cleanly without requiring @cloudflare/workers-types.
+ *  - default { fetch, queue, scheduled } : Static SPA + HTMLRewriter Dynamic SEO + REST v1 API + Queue consumer + Cron purge
+ *  - ConverterRPC                        : Zero-latency Service Binding RPC for desk.vz.gay & builder.vz.gay
+ *  - ConvertJobTrackerDO                 : Durable Object for real-time job status coordination
+ *  - OfficeContainer                     : Cloudflare Container 1 (basic 1 GiB · sleep 1m · LibreOffice + OCR + Calibre)
+ *  - AssetRawArchiveContainer            : Cloudflare Container 2 (lite 256 MiB · sleep 1m · ImageMagick + LibRaw + 7z/unar)
+ *  - MediaFfmpegContainer                : Cloudflare Container 3 (standard-2 6 GiB · sleep 1m · FFmpeg + SoX + FluidSynth)
  */
+import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import {
+  ALL_FORMATS,
+  FORMAT_CATEGORIES,
   getFormatSpec,
   normalizeExtension,
   resolveDynamicSeoMeta,
   resolveExecutionTier,
 } from '../src/data/formats';
-import type { EcosystemSourceApp, ServerConversionJob } from '../src/types/converter';
+import type {
+  EcosystemSourceApp,
+  FfmpegEngineTarget,
+  FfmpegRoutingMode,
+  OcrLanguageCode,
+  ServerConversionJob,
+} from '../src/types/converter';
 import {
+  buildSafeTempR2OutputKey,
   isAllowedVzOrigin,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
@@ -41,7 +50,6 @@ import {
   resetFfmpegCircuitBreaker,
   type HybridFfmpegRouterState,
 } from '../src/utils/ffmpegRouter';
-import type { FfmpegEngineTarget, FfmpegRoutingMode } from '../src/types/converter';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -114,8 +122,11 @@ export interface CfConvertEnv {
 interface QueueJobMessage {
   jobId: string;
   sourceApp: EcosystemSourceApp;
+  inputFileName: string;
   sourceFormat: string;
   targetFormat: string;
+  ocrEnabled?: boolean;
+  ocrLanguage?: OcrLanguageCode | null;
   r2InputKey: string | null;
   r2OutputKey: string | null;
   executionTier: ServerConversionJob['executionTier'];
@@ -125,7 +136,26 @@ interface QueueJobMessage {
 const KV_FFMPEG_MODE_KEY = 'config:ffmpeg_routing_mode';
 const KV_FFMPEG_CIRCUIT_PREFIX = 'circuit:ffmpeg:';
 const KV_FFMPEG_ROTATION_KEY = 'counter:ffmpeg_rotation';
+const KV_RATELIMIT_PREFIX = 'rl:';
 const DEFAULT_TEMP_RETENTION_SECONDS = 10_800; // 3 hours (180 minutes)
+const MAX_JSON_BODY_BYTES = 1_048_576; // 1 MiB for REST API control payloads
+
+const ALLOWED_SOURCE_APPS: ReadonlySet<EcosystemSourceApp> = new Set([
+  'portal',
+  'vz-desk',
+  'vz-builder',
+  'vz-work',
+  'vz-files',
+]);
+
+const ALLOWED_OCR_LANGS: ReadonlySet<OcrLanguageCode> = new Set([
+  'ind+eng',
+  'ind',
+  'eng',
+  'jpn',
+  'ara',
+  'chi_sim',
+]);
 
 const workerFfmpegState: HybridFfmpegRouterState = createInitialRouterState();
 
@@ -147,6 +177,61 @@ function base64ToBytes(base64: string): Uint8Array {
   return out;
 }
 
+async function readJsonBody<T = Record<string, unknown>>(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES
+): Promise<{ ok: true; data: T } | { ok: false; status: number; error: string }> {
+  const contentLength = Number(request.headers.get('Content-Length') || '0');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { ok: false, status: 413, error: 'Ukuran payload JSON melebihi batas maksimum server.' };
+  }
+  try {
+    const text = await request.text();
+    if (text.length > maxBytes) {
+      return { ok: false, status: 413, error: 'Ukuran payload JSON melebihi batas maksimum server.' };
+    }
+    if (!text.trim()) {
+      return { ok: true, data: {} as T };
+    }
+    return { ok: true, data: JSON.parse(text) as T };
+  } catch {
+    return { ok: false, status: 400, error: 'Format body JSON tidak valid.' };
+  }
+}
+
+async function checkKvRateLimit(
+  kv: KVNamespaceLike | undefined,
+  bucketKey: string,
+  maxRequests: number,
+  windowSeconds: number
+): Promise<boolean> {
+  if (!kv) return true;
+  try {
+    const windowSlot = Math.floor(Date.now() / (windowSeconds * 1000));
+    const key = `${KV_RATELIMIT_PREFIX}${bucketKey}:${windowSlot}`;
+    const raw = await kv.get(key);
+    const current = raw ? Number(raw) : 0;
+    if (Number.isFinite(current) && current >= maxRequests) {
+      return false;
+    }
+    await kv.put(key, String((Number.isFinite(current) ? current : 0) + 1), {
+      expirationTtl: Math.max(60, windowSeconds + 30),
+    });
+    return true;
+  } catch {
+    // Fail open only if KV is temporarily unavailable so valid traffic isn't dropped
+    return true;
+  }
+}
+
+function getClientIp(request: Request): string {
+  return (
+    request.headers.get('CF-Connecting-IP') ||
+    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    'unknown'
+  );
+}
+
 /**
  * Persists converted bytes returned by a Cloudflare Container directly into
  * `CONVERT_TEMP_R2` BEFORE marking the job completed or acknowledging the queue message.
@@ -160,8 +245,9 @@ async function persistContainerOutputToR2(params: {
   retentionSeconds: number;
 }): Promise<{ r2OutputKey: string | null; outputBytes: number | null; r2Confirmed: boolean }> {
   const safeOutputKey =
-    sanitizeR2ObjectKey(params.job.r2OutputKey || `temp/${params.job.jobId}/output.${params.job.targetFormat}`) ||
-    `temp/${params.job.jobId}/output.${params.job.targetFormat}`;
+    sanitizeR2ObjectKey(
+      params.job.r2OutputKey || buildSafeTempR2OutputKey(params.job.jobId, params.job.inputFileName, params.job.targetFormat)
+    ) || buildSafeTempR2OutputKey(params.job.jobId, params.job.inputFileName, params.job.targetFormat);
 
   if (params.containerBody.uploadedToR2) {
     return {
@@ -273,10 +359,13 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
       output_bytes INTEGER,
       execution_tier TEXT NOT NULL DEFAULT 'browser_edge',
       status TEXT NOT NULL DEFAULT 'queued',
+      ocr_enabled INTEGER NOT NULL DEFAULT 0,
+      ocr_language TEXT,
       r2_input_key TEXT,
       r2_output_key TEXT,
       duration_ms INTEGER,
       notes TEXT,
+      expires_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -289,16 +378,29 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
       created_at TEXT NOT NULL
     );
   `);
+  // Non-fatal schema migration for databases provisioned before ocr/expires columns existed
+  for (const alterSql of [
+    'ALTER TABLE conversion_jobs ADD COLUMN ocr_enabled INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE conversion_jobs ADD COLUMN ocr_language TEXT',
+    'ALTER TABLE conversion_jobs ADD COLUMN expires_at TEXT',
+  ]) {
+    try {
+      await db.exec(alterSql);
+    } catch {
+      // Column already exists
+    }
+  }
   ddlInitialized = true;
 }
 
-function buildCorsHeaders(origin: string | null): Headers {
+function buildSecurityHeaders(origin: string | null, includeCors = true): Headers {
   const headers = new Headers({
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   });
-  if (origin && isAllowedVzOrigin(origin, false)) {
+  if (includeCors && origin && isAllowedVzOrigin(origin, false)) {
     headers.set('Access-Control-Allow-Origin', origin);
     headers.set('Vary', 'Origin');
     headers.set('Access-Control-Allow-Credentials', 'true');
@@ -312,7 +414,7 @@ function buildCorsHeaders(origin: string | null): Headers {
 }
 
 function jsonResponse(payload: unknown, status: number, origin: string | null): Response {
-  const headers = buildCorsHeaders(origin);
+  const headers = buildSecurityHeaders(origin, true);
   headers.set('Content-Type', 'application/json; charset=utf-8');
   return new Response(JSON.stringify(payload), { status, headers });
 }
@@ -329,24 +431,148 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
     outputBytes: row.output_bytes === null || row.output_bytes === undefined ? null : Number(row.output_bytes),
     executionTier: (row.execution_tier as ServerConversionJob['executionTier']) || 'browser_edge',
     status: (row.status as ServerConversionJob['status']) || 'queued',
+    ocrEnabled: Boolean(row.ocr_enabled),
+    ocrLanguage: row.ocr_language ? (String(row.ocr_language) as OcrLanguageCode) : null,
     r2InputKey: row.r2_input_key ? String(row.r2_input_key) : null,
     r2OutputKey: row.r2_output_key ? String(row.r2_output_key) : null,
     durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
     notes: row.notes ? String(row.notes) : null,
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
+  return {
+    ...job,
+    actorEmail: null,
+    r2InputKey: null,
+    r2OutputKey: null,
+  };
+}
+
+function canActorAccessJob(
+  job: ServerConversionJob,
+  actorEmail: string | null,
+  isAuthenticated: boolean,
+  isAdmin: boolean
+): boolean {
+  if (isAdmin) return true;
+  if (isAuthenticated && actorEmail) {
+    return Boolean(job.actorEmail && job.actorEmail.toLowerCase() === actorEmail.toLowerCase());
+  }
+  return job.actorEmail === null && job.sourceApp === 'portal';
+}
+
+async function enqueueConversionJobRecord(
+  env: CfConvertEnv,
+  params: {
+    sourceApp: EcosystemSourceApp;
+    actorEmail?: string | null;
+    inputFileName: string;
+    sourceFormat: string;
+    targetFormat: string;
+    inputBytes?: number;
+    ocrEnabled?: boolean;
+    ocrLanguage?: OcrLanguageCode | null;
+    r2InputKey?: string | null;
+    ffmpegModeOverride?: FfmpegRoutingMode;
+    notesPrefix?: string;
+  }
+): Promise<ServerConversionJob> {
+  await ensureD1Schema(env.CONVERT_DB);
+  const src = normalizeExtension(params.sourceFormat);
+  const tgt = normalizeExtension(params.targetFormat);
+  const safeR2Key = sanitizeR2ObjectKey(params.r2InputKey);
+  const ocrEnabled = Boolean(params.ocrEnabled);
+  const ocrLanguage: OcrLanguageCode | null =
+    ocrEnabled && params.ocrLanguage && ALLOWED_OCR_LANGS.has(params.ocrLanguage)
+      ? params.ocrLanguage
+      : ocrEnabled
+        ? 'ind+eng'
+        : null;
+  const inputBytes = Math.max(0, Math.min(Number(params.inputBytes || 0), 2 * 1024 * 1024 * 1024));
+  const tier = resolveExecutionTier(src, tgt, inputBytes, ocrEnabled);
+  const id = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  const now = new Date().toISOString();
+  const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+  const expiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
+  const safeFileName = params.inputFileName.trim().slice(0, 180) || `document.${src}`;
+  const r2OutputKey = buildSafeTempR2OutputKey(id, safeFileName, tgt);
+  const notes =
+    params.notesPrefix ||
+    `Diterima via Cloudflare Service Binding RPC (${params.sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`;
+
+  await env.CONVERT_DB.prepare(
+    `INSERT INTO conversion_jobs
+     (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, notes, expires_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      id,
+      params.sourceApp,
+      params.actorEmail || null,
+      safeFileName,
+      src,
+      tgt,
+      inputBytes,
+      tier,
+      'queued',
+      ocrEnabled ? 1 : 0,
+      ocrLanguage,
+      safeR2Key,
+      r2OutputKey,
+      notes,
+      expiresAt,
+      now,
+      now
+    )
+    .run();
+
+  if (env.CONVERT_QUEUE) {
+    await env.CONVERT_QUEUE.send({
+      jobId: id,
+      sourceApp: params.sourceApp,
+      inputFileName: safeFileName,
+      sourceFormat: src,
+      targetFormat: tgt,
+      ocrEnabled,
+      ocrLanguage,
+      r2InputKey: safeR2Key,
+      r2OutputKey,
+      executionTier: tier,
+      ffmpegModeOverride: params.ffmpegModeOverride,
+    });
+  }
+
+  return {
+    id,
+    sourceApp: params.sourceApp,
+    actorEmail: params.actorEmail || null,
+    inputFileName: safeFileName,
+    sourceFormat: src,
+    targetFormat: tgt,
+    inputBytes,
+    outputBytes: null,
+    executionTier: tier,
+    status: 'queued',
+    ocrEnabled,
+    ocrLanguage,
+    r2InputKey: safeR2Key,
+    r2OutputKey,
+    durationMs: null,
+    notes,
+    expiresAt,
+    createdAt: now,
+    updatedAt: now,
   };
 }
 
 /**
  * Service Binding RPC Class for zero-latency calls from desk.vz.gay (React) and builder.vz.gay (Next.js).
  */
-export class ConverterRPC {
-  private readonly env: CfConvertEnv;
-  constructor(_ctx: unknown, env: CfConvertEnv) {
-    this.env = env;
-  }
-
+export class ConverterRPC extends WorkerEntrypoint<CfConvertEnv> {
   async enqueueEcosystemJob(params: {
     sourceApp: EcosystemSourceApp;
     actorEmail?: string | null;
@@ -354,87 +580,43 @@ export class ConverterRPC {
     sourceFormat: string;
     targetFormat: string;
     inputBytes?: number;
+    ocrEnabled?: boolean;
+    ocrLanguage?: OcrLanguageCode | null;
     r2InputKey?: string | null;
     ffmpegModeOverride?: FfmpegRoutingMode;
   }): Promise<ServerConversionJob> {
-    await ensureD1Schema(this.env.CONVERT_DB);
-    const src = normalizeExtension(params.sourceFormat);
-    const tgt = normalizeExtension(params.targetFormat);
-    const safeR2Key = sanitizeR2ObjectKey(params.r2InputKey);
-    const tier = resolveExecutionTier(src, tgt, params.inputBytes || 0);
-    const id = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-    const now = new Date().toISOString();
-    const r2OutputKey = `temp/${id}/${params.inputFileName.replace(/\.[^/.]+$/, '')}.${tgt}`;
-
-    await this.env.CONVERT_DB.prepare(
-      `INSERT INTO conversion_jobs
-       (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, r2_input_key, r2_output_key, notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
-        id,
-        params.sourceApp,
-        params.actorEmail || null,
-        params.inputFileName.slice(0, 180),
-        src,
-        tgt,
-        Math.max(0, Number(params.inputBytes || 0)),
-        tier,
-        'queued',
-        safeR2Key,
-        r2OutputKey,
-        `Diterima via Cloudflare Service Binding RPC (${params.sourceApp})`,
-        now,
-        now
-      )
-      .run();
-
-    if (this.env.CONVERT_QUEUE) {
-      await this.env.CONVERT_QUEUE.send({
-        jobId: id,
-        sourceApp: params.sourceApp,
-        sourceFormat: src,
-        targetFormat: tgt,
-        r2InputKey: safeR2Key,
-        r2OutputKey,
-        executionTier: tier,
-        ffmpegModeOverride: params.ffmpegModeOverride,
-      });
-    }
-
-    return {
-      id,
-      sourceApp: params.sourceApp,
-      actorEmail: params.actorEmail || null,
-      inputFileName: params.inputFileName,
-      sourceFormat: src,
-      targetFormat: tgt,
-      inputBytes: params.inputBytes || 0,
-      outputBytes: null,
-      executionTier: tier,
-      status: 'queued',
-      r2InputKey: safeR2Key,
-      r2OutputKey,
-      durationMs: null,
-      notes: `Diterima via Cloudflare Service Binding RPC (${params.sourceApp})`,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const safeSourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(params.sourceApp)
+      ? params.sourceApp
+      : 'portal';
+    return enqueueConversionJobRecord(this.env, {
+      ...params,
+      sourceApp: safeSourceApp,
+    });
   }
 }
 
 /**
  * Durable Object coordinating real-time progress updates per job ID.
  */
-export class ConvertJobTrackerDO {
+export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
   private progress = 0;
   private status = 'queued';
 
   async fetch(request: Request): Promise<Response> {
     if (request.method === 'POST') {
-      const body = (await request.json()) as { progress?: number; status?: string };
-      if (typeof body.progress === 'number') this.progress = body.progress;
-      if (typeof body.status === 'string') this.status = body.status;
+      const parsed = await readJsonBody<{ progress?: number; status?: string }>(request, 16_384);
+      if (!parsed.ok) {
+        return new Response(JSON.stringify({ error: parsed.error }), {
+          status: parsed.status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (typeof parsed.data.progress === 'number') {
+        this.progress = Math.max(0, Math.min(100, parsed.data.progress));
+      }
+      if (typeof parsed.data.status === 'string') {
+        this.status = parsed.data.status.slice(0, 32);
+      }
     }
     return new Response(JSON.stringify({ status: this.status, progress: this.progress }), {
       headers: { 'Content-Type': 'application/json' },
@@ -443,13 +625,87 @@ export class ConvertJobTrackerDO {
 }
 
 /**
+ * Base Cloudflare Container Durable Object implementing the real `this.ctx.container`
+ * lifecycle (`start`, `setInactivityTimeout`, `getTcpPort().fetch()` with cold-start retry).
+ */
+abstract class BaseVzContainer extends DurableObject<CfConvertEnv> {
+  abstract readonly defaultPort: number;
+  readonly sleepAfter = '1m';
+
+  protected getContainerEnv(): Record<string, string> {
+    const containerEnv: Record<string, string> = {
+      ALLOW_CF_INTERNAL_CONTAINER: '1',
+      PORT: String(this.defaultPort),
+    };
+    if (this.env.MEDIA_WORKER_SECRET) {
+      containerEnv.MEDIA_WORKER_SECRET = this.env.MEDIA_WORKER_SECRET;
+    }
+    if (this.env.CALLBACK_HMAC_SECRET) {
+      containerEnv.CALLBACK_HMAC_SECRET = this.env.CALLBACK_HMAC_SECRET;
+    }
+    return containerEnv;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const container = this.ctx.container;
+    if (!container) {
+      return new Response(
+        JSON.stringify({ ok: false, error: 'Cloudflare Container runtime tidak tersedia pada binding ini.' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (!container.running) {
+      container.start({ env: this.getContainerEnv() });
+      container.setInactivityTimeout?.(this.sleepAfter);
+    }
+
+    const bodyBuffer =
+      request.method !== 'GET' && request.method !== 'HEAD' ? await request.arrayBuffer() : undefined;
+    const tcpPort = container.getTcpPort(this.defaultPort);
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try {
+        const forwarded = new Request(request.url, {
+          method: request.method,
+          headers: request.headers,
+          body: bodyBuffer ? bodyBuffer.slice(0) : undefined,
+        });
+        return await tcpPort.fetch(forwarded);
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        const isBooting =
+          msg.includes('econnrefused') ||
+          msg.includes('connect') ||
+          msg.includes('listening') ||
+          msg.includes('starting') ||
+          msg.includes('reset');
+        if (!isBooting || attempt === 11) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
+
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error: lastErr instanceof Error ? lastErr.message : 'Container gagal merespons pada port internal.',
+      }),
+      { status: 502, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+}
+
+/**
  * Cloudflare Container 1 (`instance_type = "basic"`, 1/4 vCPU, 1 GiB RAM, 4 GB Disk):
  * Handles LibreOffice headless, Pandoc, DjVu, Poppler, Ghostscript, Tesseract OCR (5 langs), OCRmyPDF, and Calibre E-book.
  * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER conversion & R2 upload complete.
  */
-export class OfficeContainer {
-  defaultPort = 8080;
-  sleepAfter = '1m';
+export class OfficeContainer extends BaseVzContainer {
+  readonly defaultPort = 8080;
 }
 
 /**
@@ -457,9 +713,8 @@ export class OfficeContainer {
  * Handles ImageMagick (capped at 180MiB), LibRaw/dcraw, LibHEIF, LibJXL, MuPDF, Inkscape, librsvg2, FontForge/woff2, ezdxf, and 39 archive formats (7z/unar/tar/zstd).
  * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER output is persisted to R2.
  */
-export class AssetRawArchiveContainer {
-  defaultPort = 8082;
-  sleepAfter = '1m';
+export class AssetRawArchiveContainer extends BaseVzContainer {
+  readonly defaultPort = 8082;
 }
 
 /**
@@ -467,9 +722,8 @@ export class AssetRawArchiveContainer {
  * Handles FFmpeg, SoX, and FluidSynth natively for fast 1080p/4K encoding up to 768 MB without OOM.
  * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER transcode & R2 upload complete.
  */
-export class MediaFfmpegContainer {
-  defaultPort = 8081;
-  sleepAfter = '1m';
+export class MediaFfmpegContainer extends BaseVzContainer {
+  readonly defaultPort = 8081;
 }
 
 export default {
@@ -478,7 +732,7 @@ export default {
     const origin = request.headers.get('Origin');
 
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: buildCorsHeaders(origin) });
+      return new Response(null, { status: 204, headers: buildSecurityHeaders(origin, true) });
     }
 
     if (url.pathname === '/api/health') {
@@ -498,13 +752,16 @@ export default {
     if (url.pathname === '/api/v1/capabilities') {
       const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
       const retentionSec = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const retentionMinutes = Math.round(retentionSec / 60);
       return jsonResponse(
         {
           service: 'vz-converter',
           domain: 'convert.vz.gay',
           version: 'v0.2.0-dev',
           runtime: 'cloudflare-workers-paid',
-          retentionMinutes: Math.round(retentionSec / 60),
+          retentionMinutes,
+          totalFormats: ALL_FORMATS.length,
+          totalCategories: FORMAT_CATEGORIES.length,
           tiers: {
             tier1EdgeWasm: { enabled: true, maxInputMb: 32, cpuLimitSec: 30 },
             tier2CfContainer: {
@@ -513,6 +770,7 @@ export default {
                 'OfficeContainer (basic 1 GiB · sleep 1m · LibreOffice + Tesseract OCR + Calibre)',
                 'AssetRawArchiveContainer (lite 256 MiB · sleep 1m · ImageMagick 180MiB + LibRaw + 7z/unar)',
               ],
+              ocrEngines: ['Tesseract OCR (ind+eng/jpn/ara/chi_sim)', 'OCRmyPDF Searchable Layer'],
               configured: Boolean(env.OFFICE_CONTAINER || env.ASSET_CONTAINER),
             },
             tier3MediaWorker: {
@@ -522,6 +780,11 @@ export default {
                 ? `Hybrid CF standard-2 + External HTTP Worker (${mediaUrl.hostname})`
                 : 'Cloudflare Container Native (MediaFfmpegContainer · standard-2 · 1 vCPU / 6 GiB · sleep 1m)',
             },
+            optionalCloudConvertApi: {
+              configured: Boolean(env.CLOUDCONVERT_API_KEY),
+              freeCreditsPerDay: 10,
+              paidStartUsd: 9,
+            },
           },
           bindings: {
             d1: Boolean(env.CONVERT_DB),
@@ -529,6 +792,7 @@ export default {
             kv: Boolean(env.CONVERT_KV),
             queues: Boolean(env.CONVERT_QUEUE),
             durableObjects: Boolean(env.JOB_TRACKER_DO),
+            cronRetentionCleanup: `*/15 * * * * (auto-purge R2 temp > ${retentionMinutes}m)`,
             serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
           },
           auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
@@ -552,7 +816,8 @@ export default {
     // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ──────
     if (
       url.pathname === '/api/v1/admin/ffmpeg-routing' ||
-      url.pathname === '/api/v1/admin/ffmpeg-routing/reset'
+      url.pathname === '/api/v1/admin/ffmpeg-routing/reset' ||
+      url.pathname === '/api/v1/admin/ffmpeg-routing/simulate-failover'
     ) {
       const adminCheck = await verifyAdminAccess({
         authHeader: request.headers.get('Authorization'),
@@ -595,8 +860,11 @@ export default {
       const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
 
       if (url.pathname === '/api/v1/admin/ffmpeg-routing' && request.method === 'PUT') {
-        const body = (await request.json()) as { mode?: string };
-        if (!isValidFfmpegRoutingMode(body.mode)) {
+        const parsed = await readJsonBody<{ mode?: string }>(request, 16_384);
+        if (!parsed.ok) {
+          return jsonResponse({ error: parsed.error }, parsed.status, origin);
+        }
+        if (!isValidFfmpegRoutingMode(parsed.data.mode)) {
           return jsonResponse(
             {
               error:
@@ -606,12 +874,13 @@ export default {
             origin
           );
         }
-        workerFfmpegState.overrideMode = body.mode;
+        workerFfmpegState.overrideMode = parsed.data.mode;
         if (env.CONVERT_KV) {
-          await env.CONVERT_KV.put(KV_FFMPEG_MODE_KEY, body.mode);
+          await env.CONVERT_KV.put(KV_FFMPEG_MODE_KEY, parsed.data.mode);
         }
       } else if (url.pathname === '/api/v1/admin/ffmpeg-routing/reset' && request.method === 'POST') {
-        const body = (await request.json().catch(() => ({}))) as { target?: FfmpegEngineTarget | 'all' };
+        const parsed = await readJsonBody<{ target?: FfmpegEngineTarget | 'all' }>(request, 16_384);
+        const body = parsed.ok ? parsed.data : {};
         const target =
           body.target === 'cf_container' || body.target === 'azure_worker' ? body.target : 'all';
         resetFfmpegCircuitBreaker(workerFfmpegState, target);
@@ -628,6 +897,40 @@ export default {
             )
           );
         }
+      } else if (url.pathname === '/api/v1/admin/ffmpeg-routing/simulate-failover' && request.method === 'POST') {
+        const parsed = await readJsonBody<{ failEngine?: FfmpegEngineTarget }>(request, 16_384);
+        const body = parsed.ok ? parsed.data : {};
+        const activeMode = workerFfmpegState.overrideMode ?? defaultMode;
+        const failEngine: FfmpegEngineTarget =
+          body.failEngine === 'azure_worker' ? 'azure_worker' : 'cf_container';
+
+        const outcome = await executeWithHybridFfmpegFailover({
+          state: workerFfmpegState,
+          mode: activeMode,
+          cfConfigured: true,
+          azureConfigured: true,
+          cooldownSeconds: cooldownSec,
+          simulated: true,
+          executor: async (engine) => {
+            if (engine === failEngine) {
+              throw new Error(`Simulasi timeout/kendala pada ${engine}`);
+            }
+            return { handledBy: engine };
+          },
+        });
+        await persistWorkerCircuitToKv(env, cooldownSec);
+
+        const snapshot = buildFfmpegRoutingSnapshot({
+          state: workerFfmpegState,
+          defaultMode,
+          source: workerFfmpegState.overrideMode ? 'kv_override' : 'env_default',
+          cooldownSeconds: cooldownSec,
+          requestTimeoutMs: timeoutMs,
+          cfConfigured,
+          azureConfigured,
+          azureHost: mediaUrl ? mediaUrl.hostname : null,
+        });
+        return jsonResponse({ ok: outcome.ok, actor: adminCheck.actor, outcome, routing: snapshot }, 200, origin);
       }
 
       const snapshot = buildFfmpegRoutingSnapshot({
@@ -643,22 +946,135 @@ export default {
       return jsonResponse({ ok: true, actor: adminCheck.actor, routing: snapshot }, 200, origin);
     }
 
+    // ── List Scoped Conversion Jobs (Strict Per-User Isolation) ──────────
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
-      const { results } = await env.CONVERT_DB.prepare(
-        'SELECT * FROM conversion_jobs ORDER BY created_at DESC LIMIT 100'
-      ).all();
-      const jobs = (results || []).map(mapDbRowToJob);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+
+      let rows: Record<string, unknown>[] = [];
+      if (adminCheck.authorized) {
+        const res = await env.CONVERT_DB.prepare(
+          'SELECT * FROM conversion_jobs ORDER BY created_at DESC LIMIT 100'
+        ).all();
+        rows = res.results || [];
+      } else if (session.isAuthenticated && session.email) {
+        const res = await env.CONVERT_DB.prepare(
+          'SELECT * FROM conversion_jobs WHERE LOWER(actor_email) = LOWER(?) ORDER BY created_at DESC LIMIT 100'
+        )
+          .bind(session.email)
+          .all();
+        rows = res.results || [];
+      } else {
+        const res = await env.CONVERT_DB.prepare(
+          "SELECT * FROM conversion_jobs WHERE actor_email IS NULL AND source_app = 'portal' ORDER BY created_at DESC LIMIT 50"
+        ).all();
+        rows = res.results || [];
+      }
+
+      const sourceFilter = (url.searchParams.get('sourceApp') || '').trim();
+      const statusFilter = (url.searchParams.get('status') || '').trim();
+      const queryText = (url.searchParams.get('q') || '').trim().toLowerCase();
+
+      let jobs = rows.map(mapDbRowToJob);
+      if (!adminCheck.authorized && !session.isAuthenticated) {
+        jobs = jobs.map(redactGuestJob);
+      }
+      if (sourceFilter && sourceFilter !== 'all') {
+        jobs = jobs.filter((j) => j.sourceApp === sourceFilter);
+      }
+      if (statusFilter && statusFilter !== 'all') {
+        jobs = jobs.filter((j) => j.status === statusFilter);
+      }
+      if (queryText) {
+        jobs = jobs.filter(
+          (j) =>
+            j.inputFileName.toLowerCase().includes(queryText) ||
+            j.sourceFormat.toLowerCase().includes(queryText) ||
+            j.targetFormat.toLowerCase().includes(queryText) ||
+            j.id.toLowerCase().includes(queryText)
+        );
+      }
       return jsonResponse({ jobs, total: jobs.length }, 200, origin);
     }
 
-    if (url.pathname === '/api/v1/convert/jobs' && request.method === 'POST') {
+    // ── Inspect or Delete Single Job (Strict Ownership Enforcement) ──────
+    const singleJobMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})$/);
+    if (singleJobMatch && (request.method === 'GET' || request.method === 'DELETE')) {
+      const jobId = singleJobMatch[1];
       await ensureD1Schema(env.CONVERT_DB);
-      const body = (await request.json()) as Record<string, unknown>;
-      const src = normalizeExtension(String(body.sourceFormat || ''));
-      const tgt = normalizeExtension(String(body.targetFormat || ''));
-      if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
-        return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
+      const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jobId).first();
+      if (!row) {
+        return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
+      }
+      const job = mapDbRowToJob(row);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+
+      if (!canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+        return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
+      }
+
+      if (request.method === 'GET') {
+        const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
+        return jsonResponse({ job: safeJob }, 200, origin);
+      }
+
+      await env.CONVERT_DB.prepare('DELETE FROM conversion_jobs WHERE id = ?').bind(jobId).run();
+      if (job.r2OutputKey && env.CONVERT_TEMP_R2?.delete) {
+        try {
+          await env.CONVERT_TEMP_R2.delete(job.r2OutputKey);
+        } catch {
+          // Best-effort temp cleanup
+        }
+      }
+      return jsonResponse({ deleted: true, id: jobId }, 200, origin);
+    }
+
+    // ── Record Client-Side Local Conversion Metadata ─────────────────────
+    if (url.pathname === '/api/v1/convert/record' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(env.CONVERT_KV, `record:${getClientIp(request)}`, 120, 60);
+      if (!allowedRate) {
+        return jsonResponse({ error: 'Batas permintaan tercapai. Coba lagi sebentar.' }, 429, origin);
+      }
+      const parsed = await readJsonBody<Record<string, unknown>>(request, 65_536);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const inputFileName = String(body.inputFileName || '').trim().slice(0, 180);
+      const sourceFormat = normalizeExtension(String(body.sourceFormat || ''));
+      const targetFormat = normalizeExtension(String(body.targetFormat || ''));
+      const inputBytes = Math.max(0, Math.min(Number(body.inputBytes || 0), 2 * 1024 * 1024 * 1024));
+      const outputBytes = Math.max(0, Math.min(Number(body.outputBytes || 0), 2 * 1024 * 1024 * 1024));
+      const durationMs = Math.max(1, Math.min(Number(body.durationMs || 1), 600_000));
+
+      if (!inputFileName || !sourceFormat || !targetFormat) {
+        return jsonResponse(
+          { error: 'Parameter inputFileName, sourceFormat, dan targetFormat wajib diisi.' },
+          400,
+          origin
+        );
       }
 
       const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
@@ -668,19 +1084,111 @@ export default {
         allowLocalDevFallback: false,
       });
 
-      const headerMode = request.headers.get('X-VZ-FFmpeg-Mode');
-      let ffmpegModeOverride: FfmpegRoutingMode | undefined;
-      if (isValidFfmpegRoutingMode(headerMode)) {
-        const adminSecretHeader = request.headers.get('X-VZ-Admin-Secret');
-        const hasAdminSecret =
-          Boolean(env.VZ_ECOSYSTEM_SHARED_SECRET && adminSecretHeader) &&
-          (await timingSafeStringEqual(env.VZ_ECOSYSTEM_SHARED_SECRET!, adminSecretHeader!.trim()));
-        if (session.isAdmin || hasAdminSecret) {
-          ffmpegModeOverride = headerMode;
-        }
+      const sourceAppRaw = String(body.sourceApp || 'portal') as EcosystemSourceApp;
+      const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(sourceAppRaw) ? sourceAppRaw : 'portal';
+
+      await ensureD1Schema(env.CONVERT_DB);
+      const id = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const now = new Date().toISOString();
+      const notes = 'Konversi lokal di browser (zero upload · tanpa retensi server)';
+
+      await env.CONVERT_DB.prepare(
+        `INSERT INTO conversion_jobs
+         (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, output_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, duration_ms, notes, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'browser_edge', 'completed', 0, NULL, NULL, NULL, ?, ?, NULL, ?, ?)`
+      )
+        .bind(id, sourceApp, session.email, inputFileName, sourceFormat, targetFormat, inputBytes, outputBytes, durationMs, notes, now, now)
+        .run();
+
+      const record: ServerConversionJob = {
+        id,
+        sourceApp,
+        actorEmail: session.email,
+        inputFileName,
+        sourceFormat,
+        targetFormat,
+        inputBytes,
+        outputBytes,
+        executionTier: 'browser_edge',
+        status: 'completed',
+        ocrEnabled: false,
+        ocrLanguage: null,
+        r2InputKey: null,
+        r2OutputKey: null,
+        durationMs,
+        notes,
+        expiresAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      return jsonResponse({ job: record }, 201, origin);
+    }
+
+    // ── Enqueue Server Conversion Job ────────────────────────────────────
+    if (url.pathname === '/api/v1/convert/jobs' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(env.CONVERT_KV, `jobs:${getClientIp(request)}`, 60, 60);
+      if (!allowedRate) {
+        return jsonResponse({ error: 'Batas antrean sementara tercapai (rate limit).' }, 429, origin);
+      }
+      const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const src = normalizeExtension(String(body.sourceFormat || ''));
+      const tgt = normalizeExtension(String(body.targetFormat || ''));
+      if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
+        return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
       }
 
-      const inputFileName = String(body.inputFileName || `document.${src}`);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+
+      // Prevent cross-tenant arbitrary R2 bucket key reads by untrusted callers
+      let r2InputKey: string | null = null;
+      if (typeof body.r2InputKey === 'string' && body.r2InputKey.trim()) {
+        if (!adminCheck.authorized) {
+          return jsonResponse(
+            {
+              error:
+                'Akses ditolak (403). Referensi r2InputKey langsung hanya diizinkan untuk layanan internal terotorisasi atau Operator Admin.',
+            },
+            403,
+            origin
+          );
+        }
+        const sanitized = sanitizeR2ObjectKey(body.r2InputKey);
+        if (!sanitized) {
+          return jsonResponse({ error: 'r2InputKey tidak valid.' }, 400, origin);
+        }
+        r2InputKey = sanitized;
+      }
+
+      const headerMode = request.headers.get('X-VZ-FFmpeg-Mode');
+      const ffmpegModeOverride =
+        adminCheck.authorized && isValidFfmpegRoutingMode(headerMode) ? headerMode : undefined;
+
+      const sourceAppRaw = String(request.headers.get('X-VZ-Source-App') || body.sourceApp || 'portal') as EcosystemSourceApp;
+      const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(sourceAppRaw) ? sourceAppRaw : 'portal';
+      const ocrEnabled = Boolean(body.ocrEnabled);
+      const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+      const ocrLanguage: OcrLanguageCode | null = ocrEnabled
+        ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+          ? rawOcrLang
+          : 'ind+eng'
+        : null;
+
+      const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
       const inputBytes = Math.max(0, Number(body.inputBytes || 0));
       const policy = resolveQuotaPolicy({
         MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
@@ -699,22 +1207,73 @@ export default {
         return jsonResponse({ error: quotaCheck.reasonId }, 413, origin);
       }
 
-      const rpc = new ConverterRPC(null, env);
-      const job = await rpc.enqueueEcosystemJob({
-        sourceApp: (String(body.sourceApp || 'portal') as EcosystemSourceApp),
+      const job = await enqueueConversionJobRecord(env, {
+        sourceApp,
         actorEmail: session.email,
         inputFileName,
         sourceFormat: src,
         targetFormat: tgt,
         inputBytes,
-        r2InputKey: typeof body.r2InputKey === 'string' ? body.r2InputKey : null,
+        ocrEnabled,
+        ocrLanguage,
+        r2InputKey,
         ffmpegModeOverride,
+        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS)) / 3600)} jam`,
       });
       return jsonResponse({ job }, 202, origin);
     }
 
+    // ── Legal Abuse / DMCA Reporting Endpoint ────────────────────────────
+    if (url.pathname === '/api/v1/legal/abuse-report' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(env.CONVERT_KV, `abuse:${getClientIp(request)}`, 10, 60);
+      if (!allowedRate) {
+        return jsonResponse({ error: 'Terlalu banyak laporan dalam waktu singkat.' }, 429, origin);
+      }
+      const parsed = await readJsonBody<Record<string, unknown>>(request, 32_768);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const category = String(body.category || '').trim().slice(0, 60);
+      const reporterEmail = String(body.reporterEmail || '').trim().slice(0, 120);
+      const referenceUrl = String(body.referenceUrl || '').trim().slice(0, 240);
+      const details = String(body.details || '').trim().slice(0, 2000);
+
+      if (!category || !reporterEmail || !reporterEmail.includes('@') || details.length < 10) {
+        return jsonResponse(
+          { error: 'Mohon lengkapi kategori, email pelapor yang valid, dan deskripsi minimal 10 karakter.' },
+          400,
+          origin
+        );
+      }
+
+      await ensureD1Schema(env.CONVERT_DB);
+      const ticketId = `vza_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      await env.CONVERT_DB.prepare(
+        `INSERT INTO abuse_reports (id, category, reporter_email, reference_url, details, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+        .bind(ticketId, category, reporterEmail, referenceUrl, details, new Date().toISOString())
+        .run();
+
+      return jsonResponse(
+        {
+          ok: true,
+          ticketId,
+          routedTo: 'abuse@imy.li',
+          message: 'Laporan diterima dan dicatat untuk peninjauan kepatuhan PT Galeri Langkah Bahagia Yuwana (galbay).',
+        },
+        201,
+        origin
+      );
+    }
+
+    // ── Signed Media Worker Callback ─────────────────────────────────────
     if (url.pathname === '/api/v1/callbacks/media-worker' && request.method === 'POST') {
       const rawText = await request.text();
+      if (rawText.length > 262_144) {
+        return jsonResponse({ error: 'Callback payload terlalu besar.' }, 413, origin);
+      }
       const sig = request.headers.get('X-VZ-Signature') || '';
       const auth = request.headers.get('Authorization') || '';
       let ok = false;
@@ -726,22 +1285,30 @@ export default {
       if (!ok) {
         return jsonResponse({ error: 'Unauthorized callback signature.' }, 401, origin);
       }
-      await ensureD1Schema(env.CONVERT_DB);
-      const payload = JSON.parse(rawText) as {
-        jobId: string;
+      let payload: {
+        jobId?: string;
         status?: string;
         outputBytes?: number;
         durationMs?: number;
         notes?: string;
       };
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        return jsonResponse({ error: 'Invalid callback JSON body.' }, 400, origin);
+      }
+      if (!payload.jobId || typeof payload.jobId !== 'string') {
+        return jsonResponse({ error: 'Missing jobId in callback payload.' }, 400, origin);
+      }
+      await ensureD1Schema(env.CONVERT_DB);
       await env.CONVERT_DB.prepare(
         'UPDATE conversion_jobs SET status = ?, output_bytes = ?, duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
       )
         .bind(
           payload.status === 'failed' ? 'failed' : 'completed',
-          payload.outputBytes ?? null,
-          payload.durationMs ?? null,
-          payload.notes ?? 'Selesai oleh Media Worker FFmpeg',
+          typeof payload.outputBytes === 'number' ? payload.outputBytes : null,
+          typeof payload.durationMs === 'number' ? payload.durationMs : null,
+          typeof payload.notes === 'string' ? payload.notes.slice(0, 300) : 'Selesai oleh Media Worker FFmpeg',
           new Date().toISOString(),
           payload.jobId
         )
@@ -752,6 +1319,8 @@ export default {
     // Serve Vite SPA assets & apply Cloudflare HTMLRewriter for dynamic format-pair SEO (`/<src>-ke-<tgt>`)
     const assetResponse = await env.ASSETS.fetch(request);
     const contentType = assetResponse.headers.get('Content-Type') || '';
+    let finalResponse = assetResponse;
+
     if (contentType.includes('text/html')) {
       const seo = resolveDynamicSeoMeta(url.pathname);
       const HTMLRewriterCtor = (globalThis as unknown as {
@@ -782,10 +1351,20 @@ export default {
             el.setAttribute('content', seo.description);
           },
         });
-        return rewriter.transform(assetResponse);
+        finalResponse = rewriter.transform(assetResponse);
       }
     }
-    return assetResponse;
+
+    const securedHeaders = new Headers(finalResponse.headers);
+    securedHeaders.set('X-Content-Type-Options', 'nosniff');
+    securedHeaders.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+    securedHeaders.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    securedHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    return new Response(finalResponse.body, {
+      status: finalResponse.status,
+      statusText: finalResponse.statusText,
+      headers: securedHeaders,
+    });
   },
 
   async queue(batch: { messages: Array<{ body: QueueJobMessage; ack(): void; retry(): void }> }, env: CfConvertEnv) {
@@ -903,7 +1482,6 @@ export default {
                 outputBase64?: string;
                 outputBytes?: number;
               };
-              // Guarantee output is uploaded to CONVERT_TEMP_R2 BEFORE acknowledging & letting 1m idle timer run
               const persisted = await persistContainerOutputToR2({
                 env,
                 job,
@@ -956,7 +1534,10 @@ export default {
           const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
           const containerRes = await containerStub.fetch('http://container/convert', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-VZ-Internal-Container': '1',
+            },
             body: JSON.stringify({
               ...job,
               ...(base64Input ? { base64Input } : {}),
@@ -970,7 +1551,6 @@ export default {
             outputBase64?: string;
             outputBytes?: number;
           };
-          // Guarantee converted file is persisted to CONVERT_TEMP_R2 before container enters 1m idle countdown
           const persisted = await persistContainerOutputToR2({
             env,
             job,

@@ -62,6 +62,7 @@ RUN sed -i 's/name="memory" value="[^"]*"/name="memory" value="180MiB"/g' /etc/I
 
 WORKDIR /app
 RUN cat <<'EOF' > /app/server.mjs
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -69,6 +70,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 const PORT = Number(process.env.PORT || 8082);
+const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
+const SHARED_SECRET = process.env.CONTAINER_SHARED_SECRET || process.env.MEDIA_WORKER_SECRET || '';
+const MAX_BODY_BYTES = 48 * 1024 * 1024;
 
 const RAW_EXTS = new Set([
   '3fr', 'arw', 'cr2', 'cr3', 'crw', 'dcr', 'dng', 'erf', 'iiq',
@@ -82,6 +86,47 @@ const ARCHIVE_EXTS = new Set([
   'tar', 'tar.7z', 'tar.bz', 'tar.bz2', 'tar.gz', 'tar.lzo', 'tar.xz', 'tar.z',
   'tbz', 'tbz2', 'tgz', 'tz', 'tzo', 'xz', 'z', 'zip',
 ]);
+
+function timingSafeEqualStr(a, b) {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb) && a.length === b.length;
+}
+
+function isAllowedR2PresignedUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' || u.username || u.password) return false;
+    return u.hostname.toLowerCase().endsWith('.r2.cloudflarestorage.com');
+  } catch {
+    return false;
+  }
+}
+
+function assertConfinedPath(workDir, targetPath) {
+  const root = path.resolve(workDir) + path.sep;
+  const resolved = path.resolve(targetPath);
+  if (!resolved.startsWith(root)) {
+    throw new Error('Path confinement violation');
+  }
+  return resolved;
+}
+
+async function readBodyWithLimit(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error('Payload too large');
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 function runCmd(bin, args, timeoutMs = 120_000) {
   return new Promise((resolve, reject) => {
@@ -123,34 +168,52 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/convert') {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+    const auth = req.headers.authorization || '';
+    const isInternalCf = ALLOW_CF_INTERNAL && req.headers['x-vz-internal-container'] === '1';
+    const hasValidBearer =
+      Boolean(SHARED_SECRET) && auth.startsWith('Bearer ') && timingSafeEqualStr(SHARED_SECRET, auth.slice(7).trim());
+    if (!isInternalCf && !hasValidBearer) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized container call' }));
+      return;
+    }
+
+    let payload;
+    try {
+      const raw = await readBodyWithLimit(req, MAX_BODY_BYTES);
+      payload = JSON.parse(raw);
+    } catch (err) {
+      const status = err && err.statusCode === 413 ? 413 : 400;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload exceeds 48 MB limit' : 'Invalid JSON body' }));
+      return;
+    }
+
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-asset-'));
     try {
-      const payload = JSON.parse(raw);
-      const srcExt = String(payload.sourceFormat || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
-      const dstExt = String(payload.targetFormat || 'png').toLowerCase().replace(/[^a-z0-9.]/g, '');
+      const srcExt = String(payload.sourceFormat || '').toLowerCase().replace(/[^a-z0-9.]/g, '').replace(/^\.+/, '');
+      const dstExt = String(payload.targetFormat || 'png').toLowerCase().replace(/[^a-z0-9.]/g, '').replace(/^\.+/, '') || 'png';
 
       let uploadedToR2 = false;
       let outputBase64 = null;
       let outputBytes = 0;
 
       if (payload.base64Input && payload.inputFileName) {
-        const safeName = path.basename(payload.inputFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-        const inputPath = path.join(workDir, safeName);
-        let outputPath = path.join(workDir, `output.${dstExt}`);
-        await fs.writeFile(inputPath, Buffer.from(payload.base64Input, 'base64'));
+        const safeName = (path.basename(String(payload.inputFileName)).replace(/[^a-zA-Z0-9._-]/g, '_') || 'input.bin').replace(/^\.+/, '');
+        const inputPath = assertConfinedPath(workDir, path.join(workDir, safeName));
+        let outputPath = assertConfinedPath(workDir, path.join(workDir, `output.${dstExt}`));
+        await fs.writeFile(inputPath, Buffer.from(String(payload.base64Input), 'base64'));
 
         if (RAW_EXTS.has(srcExt)) {
-          const ppmPath = `${inputPath}.tiff`;
+          const ppmPath = assertConfinedPath(workDir, `${inputPath}.tiff`);
           await runCmd('dcraw_emu', ['-T', '-w', '-o', '1', inputPath]);
           await runCmd('convert', [ppmPath, outputPath]);
         } else if (srcExt === 'heic' || srcExt === 'heif') {
-          const tmpPng = path.join(workDir, 'decoded.png');
+          const tmpPng = assertConfinedPath(workDir, path.join(workDir, 'decoded.png'));
           await runCmd('heif-convert', [inputPath, tmpPng]);
           await runCmd('convert', [tmpPng, outputPath]);
         } else if (srcExt === 'jxl') {
-          const tmpPng = path.join(workDir, 'decoded.png');
+          const tmpPng = assertConfinedPath(workDir, path.join(workDir, 'decoded.png'));
           await runCmd('djxl', [inputPath, tmpPng]);
           await runCmd('convert', [tmpPng, outputPath]);
         } else if (srcExt === 'xps') {
@@ -160,15 +223,15 @@ const server = http.createServer(async (req, res) => {
         } else if (FONT_EXTS.has(srcExt) && FONT_EXTS.has(dstExt)) {
           if (srcExt === 'ttf' && dstExt === 'woff2') {
             await runCmd('woff2_compress', [inputPath]);
-            outputPath = inputPath.replace(/\.ttf$/i, '.woff2');
+            outputPath = assertConfinedPath(workDir, inputPath.replace(/\.ttf$/i, '.woff2'));
           } else if (srcExt === 'woff2' && dstExt === 'ttf') {
             await runCmd('woff2_decompress', [inputPath]);
-            outputPath = inputPath.replace(/\.woff2$/i, '.ttf');
+            outputPath = assertConfinedPath(workDir, inputPath.replace(/\.woff2$/i, '.ttf'));
           } else {
             await runCmd('fontforge', ['-lang=ff', '-c', `Open($1); Generate($2);`, inputPath, outputPath]);
           }
         } else if (ARCHIVE_EXTS.has(srcExt) && ARCHIVE_EXTS.has(dstExt)) {
-          const extractDir = path.join(workDir, 'extracted');
+          const extractDir = assertConfinedPath(workDir, path.join(workDir, 'extracted'));
           await fs.mkdir(extractDir, { recursive: true });
           await runCmd('unar', ['-no-directory', '-o', extractDir, inputPath]);
           if (dstExt === 'zip') {
@@ -188,8 +251,11 @@ const server = http.createServer(async (req, res) => {
 
         const outBuf = await fs.readFile(outputPath);
         outputBytes = outBuf.byteLength;
-        if (payload.presignedOutputUrl && String(payload.presignedOutputUrl).startsWith('https://')) {
-          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf });
+        if (payload.presignedOutputUrl) {
+          if (!isAllowedR2PresignedUrl(payload.presignedOutputUrl)) {
+            throw new Error('Blocked untrusted presignedOutputUrl host');
+          }
+          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf, redirect: 'error' });
           if (!putRes.ok) throw new Error(`R2 output upload failed: HTTP ${putRes.status}`);
           uploadedToR2 = true;
         } else {

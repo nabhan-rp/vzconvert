@@ -24,6 +24,7 @@ import type {
   SystemCapabilitiesResponse,
 } from './src/types/converter';
 import {
+  buildSafeTempR2OutputKey,
   isAllowedVzOrigin,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
@@ -34,7 +35,7 @@ import {
 } from './src/utils/auth0Verify';
 import { convertTabularData } from './src/utils/tabularEngine';
 import { markdownToStandaloneHtml, markdownToPlainText } from './src/utils/documentEngine';
-import { validateFileAgainstQuota } from './src/utils/quotaConfig';
+import { resolveQuotaPolicy, validateFileAgainstQuota } from './src/utils/quotaConfig';
 import {
   buildFfmpegRoutingSnapshot,
   createInitialRouterState,
@@ -95,6 +96,37 @@ const ALLOWED_SOURCE_APPS: EcosystemSourceApp[] = [
   'vz-work',
   'vz-files',
 ];
+
+const ALLOWED_OCR_LANGS: ReadonlySet<OcrLanguageCode> = new Set([
+  'ind+eng',
+  'ind',
+  'eng',
+  'jpn',
+  'ara',
+  'chi_sim',
+]);
+
+function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
+  return {
+    ...job,
+    actorEmail: null,
+    r2InputKey: null,
+    r2OutputKey: null,
+  };
+}
+
+function canActorAccessJob(
+  job: ServerConversionJob,
+  actorEmail: string | null,
+  isAuthenticated: boolean,
+  isAdmin: boolean
+): boolean {
+  if (isAdmin) return true;
+  if (isAuthenticated && actorEmail) {
+    return Boolean(job.actorEmail && job.actorEmail.toLowerCase() === actorEmail.toLowerCase());
+  }
+  return job.actorEmail === null && job.sourceApp === 'portal';
+}
 
 // In-memory job store mirroring D1 `conversion_jobs` table during local/preview runtime
 const jobsStore: ServerConversionJob[] = [
@@ -271,7 +303,7 @@ function buildCapabilities(): SystemCapabilitiesResponse {
       kv: true,
       queues: true,
       durableObjects: true,
-      cronRetentionCleanup: '*/15 * * * * (auto-purge R2 temp > 60m)',
+      cronRetentionCleanup: `*/15 * * * * (auto-purge R2 temp > ${Math.round(TEMP_RETENTION_SECONDS / 60)}m)`,
       serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
     },
     auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
@@ -282,7 +314,21 @@ function buildCapabilities(): SystemCapabilitiesResponse {
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '5mb' }));
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Format body JSON tidak valid.' });
+      return;
+    }
+    next(err);
+  });
 
   // Security headers & strict *.vz.gay CORS policy
   app.use((req, res, next) => {
@@ -315,7 +361,7 @@ async function startServer() {
       ok: true,
       service: 'vz-converter',
       domain: 'convert.vz.gay',
-      version: 'v0.1.0-dev',
+      version: 'v0.2.0-dev',
       timestamp: new Date().toISOString(),
     });
   });
@@ -469,14 +515,37 @@ async function startServer() {
     });
   });
 
-  // ── List & Inspect Conversion Jobs ─────────────────────────────────────
-  app.get('/api/v1/convert/jobs', (req, res) => {
+  const resolveRequestActor = async (req: express.Request) =>
+    verifyAdminAccess({
+      authHeader: req.headers.authorization,
+      adminSecretHeader:
+        typeof req.headers['x-vz-admin-secret'] === 'string' ? req.headers['x-vz-admin-secret'] : null,
+      expectedEcosystemSecret: process.env.VZ_ECOSYSTEM_SHARED_SECRET,
+      authOptions: {
+        auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: process.env.AUTH0_AUDIENCE,
+        adminEmails: getAdminEmailsConfig(),
+        allowLocalDevFallback: !IS_PROD,
+      },
+    });
+
+  // ── List & Inspect Conversion Jobs (Strict Per-User Scoping) ───────────
+  app.get('/api/v1/convert/jobs', async (req, res) => {
     purgeExpiredTempReferences();
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+
     const sourceFilter = typeof req.query.sourceApp === 'string' ? req.query.sourceApp.trim() : '';
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
     const queryText = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
-    let filtered = [...jobsStore];
+    let filtered = jobsStore.filter((j) =>
+      canActorAccessJob(j, session.email, session.isAuthenticated, actor.authorized)
+    );
+    if (!actor.authorized && !session.isAuthenticated) {
+      filtered = filtered.map(redactGuestJob);
+    }
+
     if (sourceFilter && sourceFilter !== 'all') {
       filtered = filtered.filter((j) => j.sourceApp === sourceFilter);
     }
@@ -500,13 +569,19 @@ async function startServer() {
     });
   });
 
-  app.get('/api/v1/convert/jobs/:id', (req, res) => {
+  app.get('/api/v1/convert/jobs/:id', async (req, res) => {
     const job = jobsStore.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job konversi tidak ditemukan.' });
       return;
     }
-    res.json({ job });
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    if (!canActorAccessJob(job, session.email, session.isAuthenticated, actor.authorized)) {
+      res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
+      return;
+    }
+    res.json({ job: !actor.authorized && !session.isAuthenticated ? redactGuestJob(job) : job });
   });
 
   // ── Record Client-Side Local Conversion Telemetry (Metadata Only, No File Stored) ──
@@ -533,6 +608,7 @@ async function startServer() {
     const session = await verifyGalbayBearerToken(req.headers.authorization, {
       auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
       auth0Audience: process.env.AUTH0_AUDIENCE,
+      adminEmails: getAdminEmailsConfig(),
       allowLocalDevFallback: !IS_PROD,
     });
 
@@ -579,8 +655,11 @@ async function startServer() {
     const targetFormat = normalizeExtension(String(body.targetFormat || ''));
     const inputBytes = Math.max(0, Math.min(Number(body.inputBytes || 0), 2 * 1024 * 1024 * 1024));
     const ocrEnabled = Boolean(body.ocrEnabled);
+    const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
     const ocrLanguage: OcrLanguageCode | null = ocrEnabled
-      ? ((String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode) || 'ind+eng')
+      ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+        ? rawOcrLang
+        : 'ind+eng'
       : null;
     const sourceAppRaw = String(req.headers['x-vz-source-app'] || body.sourceApp || 'portal') as EcosystemSourceApp;
     const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
@@ -595,8 +674,18 @@ async function startServer() {
       return;
     }
 
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+
     let r2InputKey: string | null = null;
     if (typeof body.r2InputKey === 'string' && body.r2InputKey.trim()) {
+      if (!actor.authorized) {
+        res.status(403).json({
+          error:
+            'Akses ditolak (403). Referensi r2InputKey langsung hanya diizinkan untuk layanan internal terotorisasi atau Operator Admin.',
+        });
+        return;
+      }
       const sanitized = sanitizeR2ObjectKey(body.r2InputKey);
       if (!sanitized) {
         res.status(400).json({ error: 'r2InputKey tidak valid (karakter atau path traversal ditolak).' });
@@ -605,14 +694,8 @@ async function startServer() {
       r2InputKey = sanitized;
     }
 
-    const session = await verifyGalbayBearerToken(req.headers.authorization, {
-      auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-      auth0Audience: process.env.AUTH0_AUDIENCE,
-      adminEmails: getAdminEmailsConfig(),
-      allowLocalDevFallback: !IS_PROD,
-    });
-
-    const quotaCheck = validateFileAgainstQuota(inputFileName, inputBytes, session.isAuthenticated);
+    const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
+    const quotaCheck = validateFileAgainstQuota(inputFileName, inputBytes, session.isAuthenticated, policy);
     if (!quotaCheck.allowed) {
       res.status(413).json({ error: quotaCheck.reasonId });
       return;
@@ -628,7 +711,7 @@ async function startServer() {
     let outputBytes: number | null = null;
     let outputPreview: string | undefined;
     let notes = '';
-    const r2OutputKey = `temp/${id}/${inputFileName.replace(/\.[^/.]+$/, '')}.${targetFormat}`;
+    const r2OutputKey = buildSafeTempR2OutputKey(id, inputFileName, targetFormat);
 
     // If inline UTF-8 text payload is provided for Tier 1 text/data pairs, convert synchronously right here!
     if (typeof body.inlineText === 'string' && body.inlineText.length > 0 && body.inlineText.length <= 512_000) {
@@ -668,7 +751,7 @@ async function startServer() {
       const cfg = getFfmpegRouterEnvConfig();
       const headerMode =
         typeof req.headers['x-vz-ffmpeg-mode'] === 'string' ? req.headers['x-vz-ffmpeg-mode'] : null;
-      const canOverrideHeader = Boolean(session.isAdmin);
+      const canOverrideHeader = Boolean(actor.authorized);
       const activeMode =
         canOverrideHeader && isValidFfmpegRoutingMode(headerMode)
           ? headerMode
@@ -770,10 +853,16 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/v1/convert/jobs/:id', (req, res) => {
+  app.delete('/api/v1/convert/jobs/:id', async (req, res) => {
     const idx = jobsStore.findIndex((j) => j.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Job tidak ditemukan.' });
+      return;
+    }
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    if (!canActorAccessJob(jobsStore[idx], session.email, session.isAuthenticated, actor.authorized)) {
+      res.status(403).json({ error: 'Akses ditolak (403). Anda tidak berwenang menghapus job milik pengguna lain.' });
       return;
     }
     jobsStore.splice(idx, 1);
@@ -786,7 +875,7 @@ async function startServer() {
     const workerSecret = process.env.MEDIA_WORKER_SECRET || '';
     const sigHeader = String(req.headers['x-vz-signature'] || '');
     const authHeader = String(req.headers.authorization || '');
-    const rawBody = JSON.stringify(req.body || {});
+    const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body || {});
 
     let authorized = false;
     if (hmacSecret && sigHeader) {

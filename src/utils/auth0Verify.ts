@@ -41,14 +41,87 @@ export function sanitizeR2ObjectKey(rawKey: string | null | undefined): string |
 }
 
 /**
+ * Builds a strictly confined temporary R2 output key (`temp/<jobId>/<safeStem>.<ext>`)
+ * impervious to path traversal in user-supplied filenames.
+ */
+export function buildSafeTempR2OutputKey(
+  jobId: string,
+  inputFileName: string,
+  targetFormat: string
+): string {
+  const safeJobId = jobId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'job';
+  const baseName = inputFileName.replace(/\\/g, '/').split('/').pop() || 'output';
+  const stem = baseName
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._-]+/, '')
+    .slice(0, 120) || 'output';
+  const safeExt = targetFormat.toLowerCase().replace(/[^a-z0-9.]/g, '').replace(/^\.+/, '') || 'bin';
+  const candidate = `temp/${safeJobId}/${stem}.${safeExt}`;
+  return sanitizeR2ObjectKey(candidate) || `temp/${safeJobId}/output.${safeExt}`;
+}
+
+function isPrivateOrReservedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::'
+  ) {
+    return true;
+  }
+  // Block IPv6 link-local (fe80::/10) and unique local (fc00::/7) and IPv4-mapped loopback/private
+  if (
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('::ffff:127.') ||
+    host.startsWith('::ffff:10.') ||
+    host.startsWith('::ffff:169.254.') ||
+    host.startsWith('::ffff:192.168.')
+  ) {
+    return true;
+  }
+  // Check dotted IPv4 ranges: 127.0.0.0/8, 10.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 0.0.0.0/8, 100.64.0.0/10
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  // Reject integer/hex/octal obfuscated IP literals (e.g. http://2130706433 or 0x7f000001)
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Validates that a server-configured MEDIA_WORKER_URL is safe and well-formed (SSRF defense).
- * This value MUST only originate from server environment variables, never user requests.
+ * Blocks loopback, RFC1918 private networks, link-local cloud metadata IPs, and embedded credentials
+ * even over HTTPS. This value MUST only originate from server environment variables.
  */
 export function validateConfiguredMediaWorkerUrl(rawUrl: string | undefined, allowLocalDev = false): URL | null {
   if (!rawUrl || !rawUrl.trim()) return null;
   try {
     const parsed = new URL(rawUrl.trim());
+    if (parsed.username || parsed.password) {
+      return null;
+    }
     if (parsed.protocol === 'https:') {
+      if (isPrivateOrReservedHostname(parsed.hostname)) {
+        return null;
+      }
       return parsed;
     }
     if (allowLocalDev && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
@@ -175,6 +248,10 @@ export function evaluateIsAdmin(
   adminEmailsRaw: string | undefined | null,
   jwtClaims?: Record<string, unknown> | null
 ): boolean {
+  // Never grant admin privileges to an unverified public Galbay SSO email address
+  if (jwtClaims && jwtClaims.email_verified === false) {
+    return false;
+  }
   if (email) {
     const allowlist = parseAdminEmailAllowlist(adminEmailsRaw);
     if (allowlist.has(email.trim().toLowerCase())) {
@@ -268,13 +345,14 @@ export async function verifyGalbayBearerToken(
       [key: string]: unknown;
     }>(parts[1]);
 
-    if (header?.alg === 'RS256' && payload) {
+    if (header?.alg === 'RS256' && header?.kid && payload) {
       const nowSec = Math.floor(Date.now() / 1000);
-      if (typeof payload.exp === 'number' && payload.exp <= nowSec) {
+      // Require explicit, unexpired `exp` claim and exact issuer match
+      if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
         return guest;
       }
       const expectedIssuer = `https://${domain}/`;
-      if (payload.iss && payload.iss !== expectedIssuer) {
+      if (payload.iss !== expectedIssuer) {
         return guest;
       }
       if (options.auth0Audience) {

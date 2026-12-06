@@ -31,11 +31,76 @@ import path from 'node:path';
 const PORT = Number(process.env.PORT || 8081);
 const WORKER_SECRET = process.env.MEDIA_WORKER_SECRET || '';
 const CALLBACK_HMAC_SECRET = process.env.CALLBACK_HMAC_SECRET || '';
+const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
+const MAX_BODY_BYTES = 48 * 1024 * 1024; // 48 MB JSON/base64 cap
 
 function timingSafeEqualStr(a, b) {
   const ha = crypto.createHash('sha256').update(a).digest();
   const hb = crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(ha, hb) && a.length === b.length;
+}
+
+function isPrivateHost(hostname) {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h === '::1' || h === '0.0.0.0') {
+    return true;
+  }
+  if (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('::ffff:')) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return true;
+    }
+  }
+  return /^(0x[0-9a-f]+|\d+)$/i.test(h);
+}
+
+function isAllowedR2PresignedUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' || u.username || u.password || isPrivateHost(u.hostname)) return false;
+    return u.hostname.toLowerCase().endsWith('.r2.cloudflarestorage.com');
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedCallbackUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' || u.username || u.password || isPrivateHost(u.hostname)) return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'vz.gay' || host.endsWith('.vz.gay');
+  } catch {
+    return false;
+  }
+}
+
+function assertConfinedPath(workDir, targetPath) {
+  const root = path.resolve(workDir) + path.sep;
+  const resolved = path.resolve(targetPath);
+  if (!resolved.startsWith(root)) {
+    throw new Error('Path confinement violation');
+  }
+  return resolved;
+}
+
+async function readBodyWithLimit(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error('Payload too large');
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function runCmd(bin, args, timeoutMs = 300_000) {
@@ -63,7 +128,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && req.url === '/transcode') {
     const auth = req.headers.authorization || '';
-    const isInternalCfContainer = req.headers['x-vz-internal-container'] === '1' && !WORKER_SECRET;
+    const isInternalCfContainer = ALLOW_CF_INTERNAL && req.headers['x-vz-internal-container'] === '1';
     const hasValidBearer =
       Boolean(WORKER_SECRET) && auth.startsWith('Bearer ') && timingSafeEqualStr(WORKER_SECRET, auth.slice(7).trim());
     if (!isInternalCfContainer && !hasValidBearer) {
@@ -72,28 +137,35 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const job = JSON.parse(raw);
+    let job;
+    try {
+      const raw = await readBodyWithLimit(req, MAX_BODY_BYTES);
+      job = JSON.parse(raw);
+    } catch (err) {
+      const status = err && err.statusCode === 413 ? 413 : 400;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload exceeds 48 MB limit' : 'Invalid JSON body' }));
+      return;
+    }
 
-    // IMPORTANT FOR CLOUDFLARE CONTAINERS (`sleepAfter = "1m"`):
-    // Always keep the HTTP request open until FFmpeg finishes AND the converted file is confirmed
-    // uploaded to R2 (or returned to the Worker to write to R2). The 1-minute idle sleep countdown
-    // only starts AFTER this HTTP response finishes, guaranteeing zero data loss before sleep.
+    // Keep HTTP request open until FFmpeg finishes AND output is confirmed uploaded to R2 (or returned to Worker)
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-media-'));
     try {
-      const srcExt = String(job.sourceFormat || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const dstExt = String(job.targetFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const inputPath = path.join(workDir, `in.${srcExt}`);
-      const outputPath = path.join(workDir, `out.${dstExt}`);
+      const srcExt = String(job.sourceFormat || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
+      const dstExt = String(job.targetFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
+      const inputPath = assertConfinedPath(workDir, path.join(workDir, `in.${srcExt}`));
+      const outputPath = assertConfinedPath(workDir, path.join(workDir, `out.${dstExt}`));
       let hasInput = false;
 
-      if (job.presignedInputUrl && String(job.presignedInputUrl).startsWith('https://')) {
-        const resp = await fetch(job.presignedInputUrl);
+      if (job.presignedInputUrl) {
+        if (!isAllowedR2PresignedUrl(job.presignedInputUrl)) {
+          throw new Error('Blocked untrusted presignedInputUrl host');
+        }
+        const resp = await fetch(job.presignedInputUrl, { redirect: 'error' });
         if (!resp.ok) throw new Error(`Failed downloading input from R2: HTTP ${resp.status}`);
         await fs.writeFile(inputPath, Buffer.from(await resp.arrayBuffer()));
         hasInput = true;
-      } else if (job.base64Input) {
+      } else if (job.base64Input && typeof job.base64Input === 'string') {
         await fs.writeFile(inputPath, Buffer.from(job.base64Input, 'base64'));
         hasInput = true;
       }
@@ -107,19 +179,24 @@ const server = http.createServer(async (req, res) => {
         const outBuf = await fs.readFile(outputPath);
         outputBytes = outBuf.byteLength;
 
-        if (job.presignedOutputUrl && String(job.presignedOutputUrl).startsWith('https://')) {
-          const putRes = await fetch(job.presignedOutputUrl, { method: 'PUT', body: outBuf });
+        if (job.presignedOutputUrl) {
+          if (!isAllowedR2PresignedUrl(job.presignedOutputUrl)) {
+            throw new Error('Blocked untrusted presignedOutputUrl host');
+          }
+          const putRes = await fetch(job.presignedOutputUrl, { method: 'PUT', body: outBuf, redirect: 'error' });
           if (!putRes.ok) {
             throw new Error(`Failed uploading converted output to R2: HTTP ${putRes.status}`);
           }
           uploadedToR2 = true;
         } else {
-          // Hand output bytes back to Cloudflare Worker so it writes directly to CONVERT_TEMP_R2.put()
           outputBase64 = outBuf.toString('base64');
         }
       }
 
-      if (job.callbackUrl && String(job.callbackUrl).startsWith('https://')) {
+      if (job.callbackUrl) {
+        if (!isAllowedCallbackUrl(job.callbackUrl)) {
+          throw new Error('Blocked untrusted callbackUrl host');
+        }
         const callbackBody = JSON.stringify({
           jobId: job.jobId,
           status: 'completed',
@@ -132,6 +209,7 @@ const server = http.createServer(async (req, res) => {
           : '';
         await fetch(job.callbackUrl, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             'Content-Type': 'application/json',
             ...(WORKER_SECRET ? { Authorization: `Bearer ${WORKER_SECRET}` } : {}),

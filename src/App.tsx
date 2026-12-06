@@ -131,7 +131,9 @@ export default function App() {
   const fetchJobs = useCallback(async () => {
     setJobsLoading(true);
     try {
-      const res = await fetch('/api/v1/convert/jobs');
+      const res = await fetch('/api/v1/convert/jobs', {
+        headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+      });
       if (res.ok) {
         const data = (await res.json()) as { jobs: ServerConversionJob[] };
         setJobs(Array.isArray(data.jobs) ? data.jobs : []);
@@ -141,7 +143,7 @@ export default function App() {
     } finally {
       setJobsLoading(false);
     }
-  }, []);
+  }, [authBearerToken]);
 
   useEffect(() => {
     fetchCapabilities();
@@ -569,6 +571,7 @@ export default function App() {
       try {
         const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(id)}`, {
           method: 'DELETE',
+          headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
         });
         if (res.ok) {
           setJobs((prev) => prev.filter((j) => j.id !== id));
@@ -577,7 +580,7 @@ export default function App() {
         // Ignore error
       }
     },
-    []
+    [authBearerToken]
   );
 
   return (
