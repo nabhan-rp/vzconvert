@@ -53,7 +53,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div className="space-y-1">
           <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
-            REST API v1 · Retensi Berkas Server Maksimal 1 Jam
+            REST API v1 · Retensi Berkas Server Maksimal 3 Jam
           </p>
           <h1 className="font-display font-bold text-2xl text-slate-900 dark:text-slate-100">
             {t.navItems.jobs}

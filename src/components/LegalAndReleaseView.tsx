@@ -91,7 +91,7 @@ export const LegalAndReleaseView: React.FC<LegalAndReleaseViewProps> = ({ lang }
               <strong>VZ Convert (convert.vz.gay)</strong> memprioritaskan pemrosesan dokumen, tabel, gambar, dan paket <span className="font-mono">.vz*</span> secara lokal di perangkat pengguna tanpa mengunggah isi berkas ke server kami.
             </p>
             <p>
-              Untuk konversi kompleks, media, atau OCR yang diproses melalui Cloud Engine, berkas sementara hanya disimpan selama proses berlangsung dan <strong>otomatis dihapus permanen maksimal 1 jam (60 menit)</strong> setelah selesai. Kami tidak pernah menjual, menambang, atau melatih model AI menggunakan berkas pengguna.
+              Untuk konversi kompleks, media, atau OCR yang diproses melalui Cloud Engine, berkas sementara hanya disimpan selama proses berlangsung di R2 dan <strong>otomatis dihapus permanen maksimal 3 jam (180 menit)</strong> setelah selesai agar aman diunduh pada koneksi lambat. Kami tidak pernah menjual, menambang, atau melatih model AI menggunakan berkas pengguna.
             </p>
             <p className="font-mono text-xs text-slate-500">
               Kontak DPO / Privasi: {LEGAL_CONTACTS.privacy} · Hukum: {LEGAL_CONTACTS.legal}
@@ -116,10 +116,10 @@ export const LegalAndReleaseView: React.FC<LegalAndReleaseViewProps> = ({ lang }
         {tab === 'storage' ? (
           <div className="space-y-3 max-w-3xl">
             <h2 className="font-display font-bold text-lg text-slate-900 dark:text-slate-100">
-              Penyimpanan Sementara (Maks. 1 Jam) & Sub-Prosesor Infrastruktur
+              Penyimpanan Sementara (Maks. 3 Jam) & Sub-Prosesor Infrastruktur
             </h2>
             <ul className="list-disc pl-5 space-y-2 text-sm">
-              <li><strong>Cloudflare, Inc.</strong> — Jaringan edge global, komputasi terisolasi, penyimpanan sementara dengan penghapusan otomatis maksimal 1 jam (60 menit), serta proteksi DDoS &amp; WAF.</li>
+              <li><strong>Cloudflare, Inc.</strong> — Jaringan edge global, komputasi terisolasi, penyimpanan sementara R2 dengan penghapusan otomatis maksimal 3 jam (180 menit), serta proteksi DDoS &amp; WAF.</li>
               <li><strong>Auth0 (Okta)</strong> — Autentikasi Galbay SSO terpusat pada domain khusus <span className="font-mono">accounts.vz.gay</span>.</li>
               <li><strong>Penyedia Komputasi Cloud Terisolasi</strong> — Node pemrosesan sementara (ephemeral) khusus untuk transcode video/audio dan OCR berat tanpa penyimpanan permanen.</li>
             </ul>

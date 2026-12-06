@@ -99,35 +99,67 @@ const server = http.createServer(async (req, res) => {
       const ocrEnabled = Boolean(payload.ocrEnabled);
       const ocrLang = ALLOWED_OCR_LANGS.has(payload.ocrLanguage) ? payload.ocrLanguage : 'ind+eng';
 
+      let uploadedToR2 = false;
+      let outputBase64 = null;
+      let outputBytes = 0;
+
       if (payload.base64Input && payload.inputFileName) {
         const safeName = path.basename(payload.inputFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
         const inputPath = path.join(workDir, safeName);
         const outputBase = path.join(workDir, 'output');
+        let expectedOutputPath = `${outputBase}.${dstExt}`;
         await fs.writeFile(inputPath, Buffer.from(payload.base64Input, 'base64'));
 
         if (srcExt === 'djvu') {
           if (dstExt === 'txt') {
-            await runCmd('djvutxt', [inputPath, `${outputBase}.txt`]);
+            expectedOutputPath = `${outputBase}.txt`;
+            await runCmd('djvutxt', [inputPath, expectedOutputPath]);
           } else {
-            await runCmd('ddjvu', ['-format=pdf', inputPath, `${outputBase}.pdf`]);
+            expectedOutputPath = `${outputBase}.pdf`;
+            await runCmd('ddjvu', ['-format=pdf', inputPath, expectedOutputPath]);
           }
         } else if (EBOOK_EXTS.has(srcExt) || EBOOK_EXTS.has(dstExt)) {
-          await runCmd('ebook-convert', [inputPath, `${outputBase}.${dstExt}`]);
+          await runCmd('ebook-convert', [inputPath, expectedOutputPath]);
         } else if (PANDOC_EXTS.has(srcExt) && ['docx', 'odt', 'rtf', 'html', 'rst', 'tex', 'epub', 'txt'].includes(dstExt)) {
-          await runCmd('pandoc', [inputPath, '-o', `${outputBase}.${dstExt}`]);
+          await runCmd('pandoc', [inputPath, '-o', expectedOutputPath]);
         } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'pdf') {
-          await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, `${outputBase}.pdf`]);
+          expectedOutputPath = `${outputBase}.pdf`;
+          await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, expectedOutputPath]);
         } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'txt') {
           const ocrPdf = path.join(workDir, 'ocr-temp.pdf');
+          expectedOutputPath = `${outputBase}.txt`;
           await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, ocrPdf]);
-          await runCmd('pdftotext', [ocrPdf, `${outputBase}.txt`]);
+          await runCmd('pdftotext', [ocrPdf, expectedOutputPath]);
         } else {
           await runCmd('soffice', ['--headless', '--convert-to', dstExt, '--outdir', workDir, inputPath]);
+          const baseStem = safeName.replace(/\.[^.]+$/, '');
+          expectedOutputPath = path.join(workDir, `${baseStem}.${dstExt}`);
+        }
+
+        const outBuf = await fs.readFile(expectedOutputPath);
+        outputBytes = outBuf.byteLength;
+        if (payload.presignedOutputUrl && String(payload.presignedOutputUrl).startsWith('https://')) {
+          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf });
+          if (!putRes.ok) throw new Error(`R2 output upload failed: HTTP ${putRes.status}`);
+          uploadedToR2 = true;
+        } else {
+          outputBase64 = outBuf.toString('base64');
         }
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, jobId: payload.jobId, status: 'completed', ocrEnabled, ocrLang }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          jobId: payload.jobId,
+          status: 'completed',
+          ocrEnabled,
+          ocrLang,
+          uploadedToR2,
+          outputBytes,
+          ...(outputBase64 ? { outputBase64 } : {}),
+        })
+      );
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Container error' }));

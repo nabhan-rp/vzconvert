@@ -45,8 +45,8 @@ export const FFMPEG_ROUTING_MODE_META: Record<
       en: 'CF Containers Primary + Azure Fallback',
     },
     summary: {
-      id: 'Prioritaskan MediaFfmpegContainer Cloudflare (basic 1 GiB · sleep 2m); beralih instan ke Azure jika gagal/timeout (cooldown 5m).',
-      en: 'Prioritize Cloudflare MediaFfmpegContainer (basic 1 GiB · 2m sleep); instant retry to Azure on failure/timeout (5m cooldown).',
+      id: 'Prioritaskan MediaFfmpegContainer Cloudflare (standard-2 · 1 vCPU / 6 GiB · sleep 1m); beralih instan ke Azure jika gagal/timeout (cooldown 5m).',
+      en: 'Prioritize Cloudflare MediaFfmpegContainer (standard-2 · 1 vCPU / 6 GiB · 1m sleep); instant retry to Azure on failure/timeout (5m cooldown).',
     },
   },
   azure_primary_cf_fallback: {
@@ -434,7 +434,7 @@ export function buildFfmpegRoutingSnapshot(params: {
     engines: {
       cf_container: toEngineView(
         'cf_container',
-        'Cloudflare MediaFfmpegContainer (basic 1 GiB · sleep 2m)',
+        'Cloudflare MediaFfmpegContainer (standard-2 · 1 vCPU / 6 GiB · sleep 1m)',
         params.cfConfigured
       ),
       azure_worker: toEngineView(

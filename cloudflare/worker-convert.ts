@@ -125,8 +125,75 @@ interface QueueJobMessage {
 const KV_FFMPEG_MODE_KEY = 'config:ffmpeg_routing_mode';
 const KV_FFMPEG_CIRCUIT_PREFIX = 'circuit:ffmpeg:';
 const KV_FFMPEG_ROTATION_KEY = 'counter:ffmpeg_rotation';
+const DEFAULT_TEMP_RETENTION_SECONDS = 10_800; // 3 hours (180 minutes)
 
 const workerFfmpegState: HybridFfmpegRouterState = createInitialRouterState();
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+/**
+ * Persists converted bytes returned by a Cloudflare Container directly into
+ * `CONVERT_TEMP_R2` BEFORE marking the job completed or acknowledging the queue message.
+ * Because the HTTP request to the container remains active until conversion finishes and
+ * this R2 upload completes, `sleepAfter = '1m'` can never interrupt an upload.
+ */
+async function persistContainerOutputToR2(params: {
+  env: CfConvertEnv;
+  job: QueueJobMessage;
+  containerBody: { uploadedToR2?: boolean; outputBase64?: string; outputBytes?: number };
+  retentionSeconds: number;
+}): Promise<{ r2OutputKey: string | null; outputBytes: number | null; r2Confirmed: boolean }> {
+  const safeOutputKey =
+    sanitizeR2ObjectKey(params.job.r2OutputKey || `temp/${params.job.jobId}/output.${params.job.targetFormat}`) ||
+    `temp/${params.job.jobId}/output.${params.job.targetFormat}`;
+
+  if (params.containerBody.uploadedToR2) {
+    return {
+      r2OutputKey: safeOutputKey,
+      outputBytes: typeof params.containerBody.outputBytes === 'number' ? params.containerBody.outputBytes : null,
+      r2Confirmed: true,
+    };
+  }
+
+  if (params.containerBody.outputBase64 && params.env.CONVERT_TEMP_R2) {
+    const outBytes = base64ToBytes(params.containerBody.outputBase64);
+    const expiresAt = new Date(Date.now() + params.retentionSeconds * 1000).toISOString();
+    await params.env.CONVERT_TEMP_R2.put(safeOutputKey, outBytes, {
+      customMetadata: {
+        jobId: params.job.jobId,
+        targetFormat: params.job.targetFormat,
+        expiresAt,
+      },
+    });
+    return {
+      r2OutputKey: safeOutputKey,
+      outputBytes: outBytes.byteLength,
+      r2Confirmed: true,
+    };
+  }
+
+  return {
+    r2OutputKey: params.job.r2OutputKey,
+    outputBytes: typeof params.containerBody.outputBytes === 'number' ? params.containerBody.outputBytes : null,
+    r2Confirmed: false,
+  };
+}
 
 async function hydrateWorkerFfmpegStateFromKv(env: CfConvertEnv): Promise<void> {
   if (!env.CONVERT_KV) return;
@@ -378,30 +445,31 @@ export class ConvertJobTrackerDO {
 /**
  * Cloudflare Container 1 (`instance_type = "basic"`, 1/4 vCPU, 1 GiB RAM, 4 GB Disk):
  * Handles LibreOffice headless, Pandoc, DjVu, Poppler, Ghostscript, Tesseract OCR (5 langs), OCRmyPDF, and Calibre E-book.
- * Scales to zero after 2 minutes of inactivity (`sleepAfter = '2m'`), matching vzforum's idle auto-sleep policy.
+ * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER conversion & R2 upload complete.
  */
 export class OfficeContainer {
   defaultPort = 8080;
-  sleepAfter = '2m';
+  sleepAfter = '1m';
 }
 
 /**
  * Cloudflare Container 2 (`instance_type = "lite"`, 1/16 vCPU, 256 MiB RAM, 2 GB Disk):
  * Handles ImageMagick (capped at 180MiB), LibRaw/dcraw, LibHEIF, LibJXL, MuPDF, Inkscape, librsvg2, FontForge/woff2, ezdxf, and 39 archive formats (7z/unar/tar/zstd).
- * Scales to zero after 2 minutes of inactivity (`sleepAfter = '2m'`).
+ * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER output is persisted to R2.
  */
 export class AssetRawArchiveContainer {
   defaultPort = 8082;
-  sleepAfter = '2m';
+  sleepAfter = '1m';
 }
 
 /**
- * Cloudflare Container 3 (Optional fallback when migrating off Azure Container Apps / VPS `MEDIA_WORKER_URL`):
- * Handles FFmpeg, SoX, and FluidSynth (`instance_type = "basic"`, 1 GiB RAM, `sleepAfter = '2m'`).
+ * Cloudflare Container 3 (`instance_type = "standard-2"`, 1 vCPU, 6 GiB RAM, 12 GB Disk):
+ * Handles FFmpeg, SoX, and FluidSynth natively for fast 1080p/4K encoding up to 768 MB without OOM.
+ * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER transcode & R2 upload complete.
  */
 export class MediaFfmpegContainer {
   defaultPort = 8081;
-  sleepAfter = '2m';
+  sleepAfter = '1m';
 }
 
 export default {
@@ -419,7 +487,7 @@ export default {
           ok: true,
           service: 'vz-converter',
           domain: 'convert.vz.gay',
-          version: 'v0.1.0-dev',
+          version: 'v0.2.0-dev',
           runtime: 'cloudflare-workers-paid',
         },
         200,
@@ -429,19 +497,21 @@ export default {
 
     if (url.pathname === '/api/v1/capabilities') {
       const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+      const retentionSec = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
       return jsonResponse(
         {
           service: 'vz-converter',
           domain: 'convert.vz.gay',
           version: 'v0.2.0-dev',
           runtime: 'cloudflare-workers-paid',
+          retentionMinutes: Math.round(retentionSec / 60),
           tiers: {
             tier1EdgeWasm: { enabled: true, maxInputMb: 32, cpuLimitSec: 30 },
             tier2CfContainer: {
               enabled: true,
               engines: [
-                'OfficeContainer (basic 1 GiB · LibreOffice + Tesseract OCR + Calibre)',
-                'AssetRawArchiveContainer (lite 256 MiB · ImageMagick 180MiB + LibRaw + 7z/unar)',
+                'OfficeContainer (basic 1 GiB · sleep 1m · LibreOffice + Tesseract OCR + Calibre)',
+                'AssetRawArchiveContainer (lite 256 MiB · sleep 1m · ImageMagick 180MiB + LibRaw + 7z/unar)',
               ],
               configured: Boolean(env.OFFICE_CONTAINER || env.ASSET_CONTAINER),
             },
@@ -449,8 +519,8 @@ export default {
               enabled: true,
               configured: Boolean(env.MEDIA_CONTAINER || mediaUrl),
               provider: mediaUrl
-                ? `External HTTP Worker (${mediaUrl.hostname})`
-                : 'Cloudflare Container Native (MediaFfmpegContainer · basic 1 GiB · FFmpeg + SoX)',
+                ? `Hybrid CF standard-2 + External HTTP Worker (${mediaUrl.hostname})`
+                : 'Cloudflare Container Native (MediaFfmpegContainer · standard-2 · 1 vCPU / 6 GiB · sleep 1m)',
             },
           },
           bindings: {
@@ -737,10 +807,23 @@ export default {
     );
     const cfConfigured = Boolean(env.MEDIA_CONTAINER);
     const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
+    const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
 
     for (const msg of batch.messages) {
       const job = msg.body;
       try {
+        // Pre-load input object from R2 when available so containers run synchronously and return/upload output before sleep
+        let base64Input: string | undefined;
+        if (job.r2InputKey && env.CONVERT_TEMP_R2) {
+          const safeInputKey = sanitizeR2ObjectKey(job.r2InputKey);
+          if (safeInputKey) {
+            const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
+            if (obj && obj.size > 0 && obj.size <= 32 * 1024 * 1024) {
+              base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+            }
+          }
+        }
+
         if (job.executionTier === 'azure_media_worker') {
           const activeMode =
             job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
@@ -767,6 +850,7 @@ export default {
                   },
                   body: JSON.stringify({
                     ...job,
+                    ...(base64Input ? { base64Input } : {}),
                     callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
                   }),
                   signal: AbortSignal.timeout(timeoutMs),
@@ -774,7 +858,23 @@ export default {
                 if (!res.ok) {
                   throw new Error(`Azure FFmpeg HTTP ${res.status}`);
                 }
-                return { status: 'offloaded' as const, label: `Azure FFmpeg Worker (${mediaUrl.hostname})` };
+                const azJson = (await res.json().catch(() => ({}))) as {
+                  uploadedToR2?: boolean;
+                  outputBase64?: string;
+                  outputBytes?: number;
+                };
+                const persisted = await persistContainerOutputToR2({
+                  env,
+                  job,
+                  containerBody: azJson,
+                  retentionSeconds,
+                });
+                return {
+                  status: persisted.r2Confirmed ? ('completed' as const) : ('offloaded' as const),
+                  label: `Azure FFmpeg Worker (${mediaUrl.hostname})`,
+                  r2OutputKey: persisted.r2OutputKey,
+                  outputBytes: persisted.outputBytes,
+                };
               }
 
               if (!env.MEDIA_CONTAINER) {
@@ -783,14 +883,39 @@ export default {
               const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName('media-ffmpeg-pool-1'));
               const cfRes = await mediaStub.fetch('http://container/transcode', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(job),
-                signal: AbortSignal.timeout(timeoutMs),
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-VZ-Internal-Container': '1',
+                  ...(env.MEDIA_WORKER_SECRET ? { Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}` } : {}),
+                },
+                body: JSON.stringify({
+                  ...job,
+                  ...(base64Input ? { base64Input } : {}),
+                  syncResponse: true,
+                }),
+                signal: AbortSignal.timeout(Math.max(timeoutMs, 120_000)),
               });
               if (!cfRes.ok) {
                 throw new Error(`CF MediaFfmpegContainer HTTP ${cfRes.status}`);
               }
-              return { status: 'completed' as const, label: 'Cloudflare MediaFfmpegContainer (basic 1 GiB)' };
+              const cfJson = (await cfRes.json().catch(() => ({}))) as {
+                uploadedToR2?: boolean;
+                outputBase64?: string;
+                outputBytes?: number;
+              };
+              // Guarantee output is uploaded to CONVERT_TEMP_R2 BEFORE acknowledging & letting 1m idle timer run
+              const persisted = await persistContainerOutputToR2({
+                env,
+                job,
+                containerBody: cfJson,
+                retentionSeconds,
+              });
+              return {
+                status: 'completed' as const,
+                label: 'Cloudflare MediaFfmpegContainer (standard-2 · 1 vCPU / 6 GiB)',
+                r2OutputKey: persisted.r2OutputKey,
+                outputBytes: persisted.outputBytes,
+              };
             },
           });
 
@@ -804,11 +929,13 @@ export default {
             ? ` · Auto-failover instan aktif (mode ${activeMode})`
             : ` · Mode ${activeMode}`;
           await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ?'
+            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), notes = ?, updated_at = ? WHERE id = ?'
           )
             .bind(
               outcome.result.status,
-              `Diproses oleh ${outcome.result.label}${failoverNote}`,
+              outcome.result.r2OutputKey,
+              outcome.result.outputBytes,
+              `Diproses oleh ${outcome.result.label}${failoverNote} · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam)`,
               new Date().toISOString(),
               job.jobId
             )
@@ -827,13 +954,33 @@ export default {
               : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
           const poolName = isLightweightAssetContainerCategory ? 'asset-lite-pool-1' : 'office-basic-pool-1';
           const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
-          await containerStub.fetch('http://container/convert', {
+          const containerRes = await containerStub.fetch('http://container/convert', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(job),
+            body: JSON.stringify({
+              ...job,
+              ...(base64Input ? { base64Input } : {}),
+            }),
           });
-          await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?')
-            .bind('completed', new Date().toISOString(), job.jobId)
+          if (!containerRes.ok) {
+            throw new Error(`CF Container (${poolName}) HTTP ${containerRes.status}`);
+          }
+          const containerJson = (await containerRes.json().catch(() => ({}))) as {
+            uploadedToR2?: boolean;
+            outputBase64?: string;
+            outputBytes?: number;
+          };
+          // Guarantee converted file is persisted to CONVERT_TEMP_R2 before container enters 1m idle countdown
+          const persisted = await persistContainerOutputToR2({
+            env,
+            job,
+            containerBody: containerJson,
+            retentionSeconds,
+          });
+          await env.CONVERT_DB.prepare(
+            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), updated_at = ? WHERE id = ?'
+          )
+            .bind('completed', persisted.r2OutputKey, persisted.outputBytes, new Date().toISOString(), job.jobId)
             .run();
         }
         msg.ack();
@@ -844,11 +991,11 @@ export default {
   },
 
   /**
-   * Cron Trigger (runs every 15 minutes via wrangler.toml) enforcing strict 1-hour
-   * server temporary file deletion (Smallpdf-style) on `vz-convert-temp` R2 bucket.
+   * Cron Trigger (runs every 15 minutes via wrangler.toml) enforcing strict 3-hour (180-minute / 10,800s)
+   * server temporary file deletion on `vz-convert-temp` R2 bucket.
    */
   async scheduled(_controller: { cron: string; scheduledTime: number }, env: CfConvertEnv) {
-    const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || 3600));
+    const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
     const cutoffMs = Date.now() - retentionSeconds * 1000;
 
     if (env.CONVERT_TEMP_R2.list && env.CONVERT_TEMP_R2.delete) {

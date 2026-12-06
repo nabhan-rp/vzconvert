@@ -111,7 +111,7 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
       {/* Public API Hero */}
       <section className="space-y-2">
         <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
-          REST API v1 · {capabilities?.totalFormats ?? 245} Format · {capabilities?.totalCategories ?? 12} Kategori · Retensi Server {capabilities?.retentionMinutes ?? 60} Menit
+          REST API v1 · {capabilities?.totalFormats ?? 245} Format · {capabilities?.totalCategories ?? 12} Kategori · Retensi Server {capabilities?.retentionMinutes ?? 180} Menit (3 Jam)
         </p>
         <h1 className="font-display font-bold text-2xl sm:text-3xl text-slate-900 dark:text-slate-100">
           {lang === 'id' ? 'VZ Convert API untuk Pengembang' : 'VZ Convert API for Developers'}
@@ -167,15 +167,15 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
             <span>{lang === 'id' ? 'PRIVASI & RETENSI KETAT' : 'PRIVACY & STRICT RETENTION'}</span>
           </div>
           <h2 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
-            {lang === 'id' ? 'Auto-Hapus Maksimal 1 Jam' : 'Automatic 1-Hour Deletion'}
+            {lang === 'id' ? 'Auto-Hapus Maksimal 3 Jam' : 'Automatic 3-Hour Deletion'}
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
             {lang === 'id'
-              ? 'Berkas yang diproses melalui jalur Cloud otomatis dihapus permanen dalam maksimal 60 menit setelah konversi selesai, tanpa penambangan data atau pelatihan AI.'
-              : 'Files processed on cloud workers are permanently purged within 60 minutes after completion, with zero data mining or AI model training.'}
+              ? 'Berkas hasil konversi diunggah ke R2 dan otomatis dihapus permanen dalam maksimal 3 jam (180 menit) agar aman bagi koneksi lambat, tanpa penambangan data atau pelatihan AI.'
+              : 'Converted outputs are stored in R2 and permanently purged within 3 hours (180 minutes) to give slower connections safe download headroom, with zero data mining or AI training.'}
           </p>
           <p className="pt-1 font-mono text-[11px] text-slate-500">
-            TTL Maksimal: 3.600 detik (60 menit)
+            TTL Maksimal: 10.800 detik (180 menit / 3 jam)
           </p>
         </div>
       </section>

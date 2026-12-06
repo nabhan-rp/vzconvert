@@ -39,8 +39,8 @@ export const PUBLIC_API_ENDPOINTS: PublicApiEndpointSpec[] = [
     path: '/api/v1/convert/jobs',
     auth: 'Bearer / Opsional',
     summary: {
-      id: 'Menampilkan daftar riwayat tugas konversi terbaru beserta status dan waktu kedaluwarsa 1 jam.',
-      en: 'Lists recent conversion jobs along with processing status and 1-hour expiry timestamps.',
+      id: 'Menampilkan daftar riwayat tugas konversi terbaru beserta status dan waktu kedaluwarsa 3 jam.',
+      en: 'Lists recent conversion jobs along with processing status and 3-hour expiry timestamps.',
     },
   },
   {
@@ -57,8 +57,8 @@ export const PUBLIC_API_ENDPOINTS: PublicApiEndpointSpec[] = [
     path: '/api/v1/convert/jobs/:id',
     auth: 'Bearer / Opsional',
     summary: {
-      id: 'Menghapus metadata tugas konversi lebih awal sebelum batas auto-hapus 1 jam.',
-      en: 'Deletes a job record immediately prior to the automatic 1-hour retention window.',
+      id: 'Menghapus metadata tugas konversi lebih awal sebelum batas auto-hapus 3 jam.',
+      en: 'Deletes a job record immediately prior to the automatic 3-hour retention window.',
     },
   },
   {
@@ -66,8 +66,8 @@ export const PUBLIC_API_ENDPOINTS: PublicApiEndpointSpec[] = [
     path: '/api/v1/capabilities',
     auth: 'Publik',
     summary: {
-      id: 'Informasi versi API, kebijakan retensi 60 menit, jumlah format, dan dukungan OCR.',
-      en: 'Returns API version, 60-minute retention policy, supported format count, and OCR metadata.',
+      id: 'Informasi versi API, kebijakan retensi 180 menit (3 jam), jumlah format, dan dukungan OCR.',
+      en: 'Returns API version, 180-minute (3-hour) retention policy, supported format count, and OCR metadata.',
     },
   },
 ];

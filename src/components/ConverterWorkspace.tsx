@@ -948,8 +948,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       <CloudUpload className="w-3.5 h-3.5 shrink-0" />
                       <span>
                         {lang === 'id'
-                          ? `Job tercatat di antrean Cloud (${item.remoteJobId}) · auto-hapus server maksimal 1 jam · pantau di Riwayat & Antrean Job.`
-                          : `Job dispatched to Cloud Queue (${item.remoteJobId}) · strict 1-hour server auto-delete · track in Job History.`}
+                          ? `Job tercatat di antrean Cloud (${item.remoteJobId}) · auto-hapus server maksimal 3 jam · pantau di Riwayat & Antrean Job.`
+                          : `Job dispatched to Cloud Queue (${item.remoteJobId}) · strict 3-hour server auto-delete · track in Job History.`}
                       </span>
                     </div>
                   ) : null}
@@ -1340,12 +1340,12 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
             <div className="pt-4 border-t border-slate-200 dark:border-[#232732] space-y-2 text-xs">
               <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                 <Clock className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-                <span>{lang === 'id' ? 'Retensi Server Maksimal 1 Jam' : 'Strict 1-Hour Server Retention'}</span>
+                <span>{lang === 'id' ? 'Retensi Server Maksimal 3 Jam' : 'Strict 3-Hour Server Retention'}</span>
               </div>
               <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
                 {lang === 'id'
-                  ? 'Berkas yang diproses melalui jalur Cloud/OCR otomatis dihapus permanen dalam maksimal 1 jam (60 menit). Berkas yang dikonversi di browser tidak pernah meninggalkan perangkat Anda.'
-                  : 'Files processed through Cloud/OCR pipelines are automatically purged within 1 hour (60 minutes). Files converted locally in your browser never leave your device.'}
+                  ? 'Berkas yang diproses melalui jalur Cloud/OCR tersimpan sementara di R2 dan otomatis dihapus permanen dalam maksimal 3 jam (180 menit) agar aman untuk koneksi lambat. Berkas lokal browser tidak pernah meninggalkan perangkat Anda.'
+                  : 'Files processed through Cloud/OCR pipelines are stored temporarily in R2 and automatically purged within 3 hours (180 minutes) for safe downloads on slower links. Local browser conversions never leave your device.'}
               </p>
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />

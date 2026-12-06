@@ -25,12 +25,12 @@ custom_domain = true
 [[d1_databases]]
 binding = "CONVERT_DB"
 database_name = "vz-convert-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "2978380d-237d-41b4-acce-b4db4dc89765"
 
 # ── KV Namespace (Sliding Rate Limits & Short-TTL Download Tokens) ────────────
 [[kv_namespaces]]
 binding = "CONVERT_KV"
-id = "00000000000000000000000000000000"
+id = "04b435a16c0d473eb732b6c11957d140"
 
 # ── R2 Buckets (Zero-Egress Shared Ecosystem Storage + 24h Lifecycle Temp) ────
 [[r2_buckets]]
@@ -64,7 +64,7 @@ class_name = "ConvertJobTrackerDO"
 # ── Cloudflare Containers (Modular Split for Fast Cold-Start & Optimal RAM Sizing) ──
 # Container 1: Office (LibreOffice), Slides, Tesseract OCR (5 langs), OCRmyPDF, Pandoc, DjVu, Calibre
 # Requires `basic` (1/4 vCPU, 1 GiB RAM, 4 GB disk) because headless LibreOffice + Tesseract OCR + Calibre OOM inside 256 MiB (`lite`).
-# Auto-sleeps to 0 instances after 2 minutes of inactivity (`sleepAfter = "2m"`).
+# Auto-sleeps to 0 instances after 1 minute of idle (`sleepAfter = "1m"`) ONLY AFTER conversion & R2 upload complete.
 [[containers]]
 class_name = "OfficeContainer"
 image = "./containers/office-pdf/Dockerfile"
@@ -72,27 +72,27 @@ instance_type = "basic"
 max_instances = 4
 
 # Container 2: Images/Camera RAW (ImageMagick capped at 180MiB, LibRaw, HEIF, JXL), Vector (Inkscape), CAD (ezdxf), Fonts (FontForge/woff2), Archives (7z/unar/tar/zstd)
-# Uses lightweight `lite` (1/16 vCPU, 256 MiB RAM, 2 GB disk) matching vzforum's low-footprint tier, with `sleepAfter = "2m"`.
+# Uses lightweight `lite` (1/16 vCPU, 256 MiB RAM, 2 GB disk) with `sleepAfter = "1m"` after output is safely stored in R2.
 [[containers]]
 class_name = "AssetRawArchiveContainer"
 image = "./containers/media-raw-archive/Dockerfile"
 instance_type = "lite"
 max_instances = 4
 
-# Container 3: FFmpeg + SoX + FluidSynth running natively on Cloudflare Containers (`instance_type = "basic"`, 1 GiB RAM, 4 GB Disk, `sleepAfter = "2m"`)
-# Handles all 28 Video and 21 Audio formats directly on CF Containers without requiring Azure!
-# (If MEDIA_WORKER_URL secret is set, the Worker can optionally offload to an external Azure/VPS worker.)
+# Container 3: FFmpeg + SoX + FluidSynth running natively on Cloudflare Containers (`instance_type = "standard-2"`, 1 vCPU, 6 GiB RAM, 12 GB Disk, `sleepAfter = "1m"`)
+# Full 1 vCPU & 12 GB disk ensures fast 1080p/4K encoding up to 768 MB without OOM, then sleeps 1m after R2 upload finishes!
+# (If MEDIA_WORKER_URL secret is set, the Worker can hybrid-route or failover with an external Azure/VPS worker.)
 [[containers]]
 class_name = "MediaFfmpegContainer"
 image = "./containers/motion-ffmpeg/Dockerfile"
-instance_type = "basic"
+instance_type = "standard-2"
 max_instances = 2
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ConvertJobTrackerDO", "OfficeContainer", "AssetRawArchiveContainer", "MediaFfmpegContainer"]
 
-# ── Cron Trigger (Strict 1-Hour Smallpdf-style Auto-Purge on vz-convert-temp) ──
+# ── Cron Trigger (Strict 3-Hour / 180-Minute Auto-Purge on vz-convert-temp) ───
 [triggers]
 crons = ["*/15 * * * *"]
 
@@ -104,7 +104,7 @@ AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
 DESK_ORIGIN = "https://desk.vz.gay"
 BUILDER_ORIGIN = "https://builder.vz.gay"
 WORK_ORIGIN = "https://work.vz.gay"
-TEMP_RETENTION_SECONDS = "3600"
+TEMP_RETENTION_SECONDS = "10800"
 MAX_MB_IMAGE_SSO = "128"
 MAX_MB_OFFICE_SSO = "64"
 MAX_MB_ARCHIVE_SSO = "256"

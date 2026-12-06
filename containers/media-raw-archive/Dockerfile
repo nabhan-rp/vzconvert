@@ -131,10 +131,14 @@ const server = http.createServer(async (req, res) => {
       const srcExt = String(payload.sourceFormat || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
       const dstExt = String(payload.targetFormat || 'png').toLowerCase().replace(/[^a-z0-9.]/g, '');
 
+      let uploadedToR2 = false;
+      let outputBase64 = null;
+      let outputBytes = 0;
+
       if (payload.base64Input && payload.inputFileName) {
         const safeName = path.basename(payload.inputFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
         const inputPath = path.join(workDir, safeName);
-        const outputPath = path.join(workDir, `output.${dstExt}`);
+        let outputPath = path.join(workDir, `output.${dstExt}`);
         await fs.writeFile(inputPath, Buffer.from(payload.base64Input, 'base64'));
 
         if (RAW_EXTS.has(srcExt)) {
@@ -156,8 +160,10 @@ const server = http.createServer(async (req, res) => {
         } else if (FONT_EXTS.has(srcExt) && FONT_EXTS.has(dstExt)) {
           if (srcExt === 'ttf' && dstExt === 'woff2') {
             await runCmd('woff2_compress', [inputPath]);
+            outputPath = inputPath.replace(/\.ttf$/i, '.woff2');
           } else if (srcExt === 'woff2' && dstExt === 'ttf') {
             await runCmd('woff2_decompress', [inputPath]);
+            outputPath = inputPath.replace(/\.woff2$/i, '.ttf');
           } else {
             await runCmd('fontforge', ['-lang=ff', '-c', `Open($1); Generate($2);`, inputPath, outputPath]);
           }
@@ -179,10 +185,29 @@ const server = http.createServer(async (req, res) => {
         } else {
           await runCmd('convert', [inputPath, outputPath]);
         }
+
+        const outBuf = await fs.readFile(outputPath);
+        outputBytes = outBuf.byteLength;
+        if (payload.presignedOutputUrl && String(payload.presignedOutputUrl).startsWith('https://')) {
+          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf });
+          if (!putRes.ok) throw new Error(`R2 output upload failed: HTTP ${putRes.status}`);
+          uploadedToR2 = true;
+        } else {
+          outputBase64 = outBuf.toString('base64');
+        }
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, jobId: payload.jobId, status: 'completed' }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          jobId: payload.jobId,
+          status: 'completed',
+          uploadedToR2,
+          outputBytes,
+          ...(outputBase64 ? { outputBase64 } : {}),
+        })
+      );
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Asset container error' }));

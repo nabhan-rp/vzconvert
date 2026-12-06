@@ -361,7 +361,7 @@ export async function executeClientConversion(
       const ocrHeader = options.ocrEnabled
         ? `[OCR AKTIF · Bahasa: ${langLabel} · Mode: ${options.ocrMode || 'extract_text'}]`
         : `[OCR NONAKTIF · Aktifkan toggle OCR untuk ekstraksi teks penuh lewat Tesseract OCR]`;
-      const extracted = `# Ekstraksi Gambar: ${file.name}\n\n${ocrHeader}\n\n- Format sumber: .${src.toUpperCase()}\n- Ukuran berkas: ${formatBytes(file.size)}\n- Catatan: Pada deployment Cloudflare Containers (Tier 2), berkas gambar ini dipindai langsung menggunakan Tesseract OCR (${langLabel}) lalu dihapus otomatis maksimal 1 jam.`;
+      const extracted = `# Ekstraksi Gambar: ${file.name}\n\n${ocrHeader}\n\n- Format sumber: .${src.toUpperCase()}\n- Ukuran berkas: ${formatBytes(file.size)}\n- Catatan: Pada deployment Cloudflare Containers (Tier 2), berkas gambar ini dipindai langsung menggunakan Tesseract OCR (${langLabel}), disimpan sementara di R2, lalu dihapus otomatis maksimal 3 jam.`;
       return convertMarkdownToDocumentTarget(extracted, tgt, baseName, outputFileName, options, started, 'browser_edge');
     }
 
@@ -573,7 +573,7 @@ export async function executeClientConversion(
     out.ocrApplied = true;
     out.notes = out.notes
       ? `${out.notes} · OCR (${options.ocrLanguage || 'ind+eng'})`
-      : `OCR aktif (${options.ocrLanguage || 'ind+eng'}) · Retensi server maks. 1 jam`;
+      : `OCR aktif (${options.ocrLanguage || 'ind+eng'}) · Retensi server maks. 3 jam`;
   }
   return out;
 }
@@ -735,10 +735,10 @@ export async function createSampleFile(kind: SampleFileKind): Promise<File> {
         ],
       },
       {
-        heading: 'Slide 2: Privasi & Retensi 1 Jam',
+        heading: 'Slide 2: Privasi & Retensi 3 Jam',
         bullets: [
           'Pemrosesan lokal browser untuk berkas ringan tanpa unggahan ke server',
-          'Batas retensi server sementara maksimal 1 jam (seperti Smallpdf) melalui Cloudflare Cron Cleanup',
+          'Batas retensi server R2 sementara maksimal 3 jam (180 menit) melalui Cloudflare Cron Cleanup',
         ],
       },
     ]);

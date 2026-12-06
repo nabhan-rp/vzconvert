@@ -63,7 +63,10 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && req.url === '/transcode') {
     const auth = req.headers.authorization || '';
-    if (!WORKER_SECRET || !auth.startsWith('Bearer ') || !timingSafeEqualStr(WORKER_SECRET, auth.slice(7).trim())) {
+    const isInternalCfContainer = req.headers['x-vz-internal-container'] === '1' && !WORKER_SECRET;
+    const hasValidBearer =
+      Boolean(WORKER_SECRET) && auth.startsWith('Bearer ') && timingSafeEqualStr(WORKER_SECRET, auth.slice(7).trim());
+    if (!isInternalCfContainer && !hasValidBearer) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unauthorized MEDIA_WORKER_SECRET' }));
       return;
@@ -73,23 +76,46 @@ const server = http.createServer(async (req, res) => {
     for await (const chunk of req) raw += chunk;
     const job = JSON.parse(raw);
 
-    // Acknowledge immediately; real pipeline streams R2 presigned GET -> ffmpeg/sox -> R2 PUT -> signed callback
-    res.writeHead(202, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ accepted: true, jobId: job.jobId }));
-
+    // IMPORTANT FOR CLOUDFLARE CONTAINERS (`sleepAfter = "1m"`):
+    // Always keep the HTTP request open until FFmpeg finishes AND the converted file is confirmed
+    // uploaded to R2 (or returned to the Worker to write to R2). The 1-minute idle sleep countdown
+    // only starts AFTER this HTTP response finishes, guaranteeing zero data loss before sleep.
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-media-'));
     try {
+      const srcExt = String(job.sourceFormat || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
       const dstExt = String(job.targetFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const inputPath = path.join(workDir, `in.${srcExt}`);
+      const outputPath = path.join(workDir, `out.${dstExt}`);
+      let hasInput = false;
+
       if (job.presignedInputUrl && String(job.presignedInputUrl).startsWith('https://')) {
-        const inputPath = path.join(workDir, `in.${String(job.sourceFormat || 'bin').replace(/[^a-z0-9]/gi, '')}`);
-        const outputPath = path.join(workDir, `out.${dstExt}`);
         const resp = await fetch(job.presignedInputUrl);
-        if (!resp.ok) throw new Error(`Failed downloading input: ${resp.status}`);
+        if (!resp.ok) throw new Error(`Failed downloading input from R2: HTTP ${resp.status}`);
         await fs.writeFile(inputPath, Buffer.from(await resp.arrayBuffer()));
+        hasInput = true;
+      } else if (job.base64Input) {
+        await fs.writeFile(inputPath, Buffer.from(job.base64Input, 'base64'));
+        hasInput = true;
+      }
+
+      let uploadedToR2 = false;
+      let outputBase64 = null;
+      let outputBytes = 0;
+
+      if (hasInput) {
         await runCmd('ffmpeg', ['-y', '-i', inputPath, outputPath]);
+        const outBuf = await fs.readFile(outputPath);
+        outputBytes = outBuf.byteLength;
+
         if (job.presignedOutputUrl && String(job.presignedOutputUrl).startsWith('https://')) {
-          const outBuf = await fs.readFile(outputPath);
-          await fetch(job.presignedOutputUrl, { method: 'PUT', body: outBuf });
+          const putRes = await fetch(job.presignedOutputUrl, { method: 'PUT', body: outBuf });
+          if (!putRes.ok) {
+            throw new Error(`Failed uploading converted output to R2: HTTP ${putRes.status}`);
+          }
+          uploadedToR2 = true;
+        } else {
+          // Hand output bytes back to Cloudflare Worker so it writes directly to CONVERT_TEMP_R2.put()
+          outputBase64 = outBuf.toString('base64');
         }
       }
 
@@ -97,7 +123,9 @@ const server = http.createServer(async (req, res) => {
         const callbackBody = JSON.stringify({
           jobId: job.jobId,
           status: 'completed',
-          notes: 'Transcode selesai melalui Media Engine (FFmpeg/SoX).',
+          outputBytes,
+          uploadedToR2,
+          notes: 'Transcode selesai melalui Media Engine (FFmpeg/SoX) dan terunggah ke R2.',
         });
         const sig = CALLBACK_HMAC_SECRET
           ? crypto.createHmac('sha256', CALLBACK_HMAC_SECRET).update(callbackBody).digest('hex')
@@ -106,14 +134,33 @@ const server = http.createServer(async (req, res) => {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${WORKER_SECRET}`,
+            ...(WORKER_SECRET ? { Authorization: `Bearer ${WORKER_SECRET}` } : {}),
             ...(sig ? { 'X-VZ-Signature': sig } : {}),
           },
           body: callbackBody,
         });
       }
-    } catch {
-      // Errors reported via callback or job timeout monitor
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          jobId: job.jobId,
+          status: 'completed',
+          uploadedToR2,
+          outputBytes,
+          ...(outputBase64 ? { outputBase64 } : {}),
+        })
+      );
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          jobId: job.jobId,
+          error: err instanceof Error ? err.message : 'Media transcode error',
+        })
+      );
     } finally {
       await fs.rm(workDir, { recursive: true, force: true });
     }

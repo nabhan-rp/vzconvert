@@ -50,7 +50,11 @@ import type { FfmpegEngineTarget } from './src/types/converter';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
-const TEMP_FILE_RETENTION_MS = 60 * 60 * 1000; // Strict 1-hour server file retention (Smallpdf-style)
+const TEMP_RETENTION_SECONDS = Math.max(
+  300,
+  Number(process.env.TEMP_RETENTION_SECONDS || 10_800)
+); // Strict 3-hour (180-minute) server R2 file retention
+const TEMP_FILE_RETENTION_MS = TEMP_RETENTION_SECONDS * 1000;
 const ffmpegRouterState = createInitialRouterState();
 
 function getAdminEmailsConfig(): string {
@@ -110,8 +114,8 @@ const jobsStore: ServerConversionJob[] = [
     r2InputKey: 'desk/exports/laporan-tahunan-2026.vzdoc',
     r2OutputKey: 'temp/vzc_seed_desk01/laporan-tahunan-2026.pdf',
     durationMs: 1420,
-    notes: 'Service Binding RPC (ConverterRPC) · LibreOffice Container · Auto-hapus server 1 jam',
-    expiresAt: new Date(Date.now() + 12 * 60_000).toISOString(),
+    notes: 'Service Binding RPC (ConverterRPC) · LibreOffice Container · Auto-hapus server 3 jam',
+    expiresAt: new Date(Date.now() + 132 * 60_000).toISOString(),
     createdAt: new Date(Date.now() - 48 * 60_000).toISOString(),
     updatedAt: new Date(Date.now() - 47 * 60_000).toISOString(),
   },
@@ -223,7 +227,7 @@ function purgeExpiredTempReferences() {
   for (const job of jobsStore) {
     if (job.expiresAt && job.r2OutputKey && new Date(job.expiresAt).getTime() <= now) {
       job.r2OutputKey = null;
-      job.notes = `${job.notes ? `${job.notes} · ` : ''}Berkas sementara otomatis dihapus (retensi 1 jam selesai).`;
+      job.notes = `${job.notes ? `${job.notes} · ` : ''}Berkas sementara otomatis dihapus (retensi ${Math.round(TEMP_RETENTION_SECONDS / 3600)} jam selesai).`;
     }
   }
 }
@@ -235,7 +239,7 @@ function buildCapabilities(): SystemCapabilitiesResponse {
     domain: 'convert.vz.gay',
     version: 'v0.2.0-dev',
     runtime: 'node-express-dev',
-    retentionMinutes: 60,
+    retentionMinutes: Math.round(TEMP_RETENTION_SECONDS / 60),
     totalFormats: ALL_FORMATS.length,
     totalCategories: FORMAT_CATEGORIES.length,
     tiers: {
@@ -711,7 +715,7 @@ async function startServer() {
 
           return {
             status: 'offloaded' as const,
-            note: `Dijadwalkan ke Cloudflare MediaFfmpegContainer (basic 1 GiB · sleep 2m) · Mode ${activeMode}`,
+            note: `Dijadwalkan ke Cloudflare MediaFfmpegContainer (standard-2 · 1 vCPU / 6 GiB · sleep 1m) · Mode ${activeMode}`,
           };
         },
       });
@@ -720,18 +724,18 @@ async function startServer() {
         status = outcome.result.status;
         notes = outcome.didFailover
           ? `${outcome.result.note} · Auto-failover instan aktif (cooldown 5m diterapkan).`
-          : `${outcome.result.note} · Auto-hapus server 1 jam.`;
+          : `${outcome.result.note} · Tersimpan di R2 · Auto-hapus server 3 jam.`;
       } else {
         status = 'queued';
         notes = `Antrean retry FFmpeg (${activeMode}): ${outcome.error || 'menunggu engine tersedia'}.`;
       }
     } else if (status === 'queued' && tier === 'cf_container') {
       status = 'offloaded';
-      notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Dijadwalkan ke Tier 2 Cloudflare Container (LibreOffice / Calibre / ImageMagick) · Auto-hapus server 1 jam.`;
+      notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Dijadwalkan ke Tier 2 Cloudflare Container (LibreOffice / Calibre / ImageMagick) · Auto-hapus server 3 jam.`;
     } else if (status === 'queued') {
       status = 'completed';
       outputBytes = Math.max(256, Math.round((inputBytes || 4096) * 0.82));
-      notes = `Job tercatat dari ${sourceApp} melalui REST API v1${ocrEnabled ? ` · OCR (${ocrLanguage})` : ''} · Retensi maks. 1 jam.`;
+      notes = `Job tercatat dari ${sourceApp} melalui REST API v1${ocrEnabled ? ` · OCR (${ocrLanguage})` : ''} · Retensi maks. 3 jam.`;
     }
 
     const durationMs = Math.max(1, Math.round(performance.now() - started));

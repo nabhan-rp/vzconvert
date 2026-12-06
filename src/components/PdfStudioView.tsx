@@ -95,7 +95,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({ lang, onRecordJob 
     }
 
     const pdf1Bytes = await buildPdfFromMarkdown(
-      `# Bagian 1 — Ringkasan Eksekutif\n\nDokumen sampel pertama untuk PDF Studio & OCR di convert.vz.gay.\n\n- Layanan: VZ Convert\n- Retensi Server: Maksimal 1 jam (60 menit) auto-purge\n- Ekosistem: vz.gay (galbay)`,
+      `# Bagian 1 — Ringkasan Eksekutif\n\nDokumen sampel pertama untuk PDF Studio & OCR di convert.vz.gay.\n\n- Layanan: VZ Convert\n- Retensi Server: Maksimal 3 jam (180 menit) auto-purge\n- Ekosistem: vz.gay (galbay)`,
       { title: 'Bagian 1 — VZ Convert' }
     );
     const f1 = new File([uint8ToPdfBlob(pdf1Bytes)], 'bagian-1-vz-convert.pdf', {
@@ -235,7 +235,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({ lang, onRecordJob 
         } else {
           sourceFormat = lowerName.split('.').pop() || 'png';
           extracted = ocrEnabled
-            ? `[OCR Gambar Aktif · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nPada deployment produksi Cloudflare Containers (Tesseract OCR + OCRmyPDF), gambar raster/hasil scan ini akan di-OCR penuh dan dihapus otomatis maksimal 1 jam (60 menit) setelah selesai.`
+            ? `[OCR Gambar Aktif · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nPada deployment produksi Cloudflare Containers (Tesseract OCR + OCRmyPDF), gambar raster/hasil scan ini akan di-OCR penuh, disimpan di R2, dan dihapus otomatis maksimal 3 jam (180 menit) setelah selesai.`
             : `[OCR Nonaktif]\nBerkas gambar ${srcFile.name} tidak memiliki lapisan teks tertanam. Aktifkan sakelar OCR untuk mengekstrak teks dari gambar atau hasil pindaian.`;
         }
 
@@ -312,7 +312,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({ lang, onRecordJob 
     <div className="space-y-6">
       <section className="space-y-1.5">
         <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
-          Pemrosesan Lokal Browser &amp; Cloud OCR · Retensi Server Maksimal 1 Jam
+          Pemrosesan Lokal Browser &amp; Cloud OCR · Retensi Server Maksimal 3 Jam
         </p>
         <h1 className="font-display font-bold text-2xl text-slate-900 dark:text-slate-100">
           PDF Studio & OCR

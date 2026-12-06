@@ -846,7 +846,7 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     if (srcSpec && tgtSpec) {
       return {
         title: `Konversi ${src.toUpperCase()} ke ${tgt.toUpperCase()} Gratis & Cepat · VZ Convert (convert.vz.gay)`,
-        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau Cloudflare Edge dengan OCR opsional dan auto-hapus server 1 jam. Bagian dari ekosistem vz.gay.`,
+        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau Cloudflare Edge dengan OCR opsional dan auto-hapus server 3 jam. Bagian dari ekosistem vz.gay.`,
         canonicalPath: `/${src}-ke-${tgt}`,
         sourceExt: src,
         targetExt: tgt,
@@ -856,7 +856,7 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
   return {
     title: 'VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay',
     description:
-      'Konversi 240+ ekstensi lintas 12 kategori (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon & paket .vz*) dengan dukungan OCR dan retensi server 1 jam di convert.vz.gay.',
+      'Konversi 245 ekstensi lintas 12 kategori (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon & paket .vz*) dengan dukungan OCR dan retensi server 3 jam di convert.vz.gay.',
     canonicalPath: '/',
   };
 }

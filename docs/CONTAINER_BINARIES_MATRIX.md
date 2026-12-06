@@ -6,17 +6,18 @@ Untuk menjaga waktu *cold-start* Cloudflare Containers tetap cepat dan ukuran im
 
 ---
 
-## Ringkasan 3 Container Modular (Ukuran `instance_type` & Auto-Sleep `2m`)
+## Ringkasan 3 Container Modular (Ukuran `instance_type` & Auto-Sleep `1m`)
 
 | Container | Dockerfile | Port | `instance_type` | Spesifikasi | `sleepAfter` | Fokus Kategori |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Container 1** (`OfficeContainer`) | `/containers/office-pdf/Dockerfile` | `8080` | `basic` | 1/4 vCPU · **1 GiB RAM** · 4 GB Disk | `2m` (120 dtk) | Documents (23), Spreadsheets (12), Slides (11), E-books (22), OCR (5 bahasa) |
-| **Container 2** (`AssetRawArchiveContainer`) | `/containers/media-raw-archive/Dockerfile` | `8082` | `lite` | 1/16 vCPU · **256 MiB RAM** · 2 GB Disk | `2m` (120 dtk) | Images & RAW (51), Vector (10), CAD (3), Fonts (5), Archives (39) |
-| **Container 3** (`MediaFfmpegContainer` / External) | `/containers/motion-ffmpeg/Dockerfile` | `8081` | `basic` / Azure Edu | 1/4 vCPU · **1 GiB RAM** · 4 GB Disk | `2m` (120 dtk) | Video (28), Audio (21), `.vzmotion` transcode |
+| **Container 1** (`OfficeContainer`) | `/containers/office-pdf/Dockerfile` | `8080` | `basic` | 1/4 vCPU · **1 GiB RAM** · 4 GB Disk | `1m` (60 dtk) | Documents (23), Spreadsheets (12), Slides (11), E-books (22), OCR (5 bahasa) |
+| **Container 2** (`AssetRawArchiveContainer`) | `/containers/media-raw-archive/Dockerfile` | `8082` | `lite` | 1/16 vCPU · **256 MiB RAM** · 2 GB Disk | `1m` (60 dtk) | Images & RAW (51), Vector (10), CAD (3), Fonts (5), Archives (39) |
+| **Container 3** (`MediaFfmpegContainer` / External) | `/containers/motion-ffmpeg/Dockerfile` | `8081` | `standard-2` / Azure Edu | **1 vCPU** · **6 GiB RAM** · **12 GB Disk** | `1m` (60 dtk) | Video (28), Audio (21), `.vzmotion` transcode |
 
-### Mengapa Container 1 Wajib `basic` (1 GiB RAM) sedangkan Container 2 Cukup `lite` (256 MiB RAM)?
-- **`vzforum` vs `VZ Convert`**: Pada `github.com/nabhan-rp/vzforum`, container memakai `instance_type = "lite"` (1/16 vCPU, 256 MiB RAM, 2 GB Disk) dan `sleepAfter = "2m"`. Ukuran `lite` (256 MiB RAM) sangat ideal untuk beban kerja CLI/API ringan seperti **Container 2 (`AssetRawArchiveContainer`)** karena ImageMagick telah dibatasi di `policy.xml` maksimum `180MiB` RAM, sehingga ekstraksi arsip (`7z`/`unar`/`tar`), font (`woff2`/`fontforge`), vector, dan RAW berjalan aman di dalam 256 MiB RAM.
-- Namun untuk **Container 1 (`OfficeContainer`)**, proses `soffice.bin` (LibreOffice Writer/Calc/Impress headless + font Noto CJK), `tesseract-ocr`, `ocrmypdf` (Ghostscript), dan `calibre` (`ebook-convert`) membutuhkan **350–650 MiB RAM** saat merender PDF/DOCX/OCR. Jika dipaksa memakai `lite` (256 MiB), kernel Linux container akan langsung melakukan **OOM Kill (`SIGKILL` / Exit 137)**. Oleh karena itu Container 1 wajib menggunakan **`instance_type = "basic"` (1/4 vCPU, 1 GiB RAM, 4 GB Disk)**.
+### Mengapa Container 1 `basic`, Container 2 `lite`, dan Container 3 `standard-2` dengan `sleepAfter = "1m"`?
+- **Container 2 (`AssetRawArchiveContainer` = `lite`)**: Sama seperti `github.com/nabhan-rp/vzforum`, ImageMagick dibatasi di `policy.xml` maksimum `180MiB` RAM sehingga ekstraksi arsip (`7z`/`unar`/`tar`), font (`woff2`/`fontforge`), vector, dan RAW berjalan aman di dalam 256 MiB RAM.
+- **Container 1 (`OfficeContainer` = `basic`)**: Proses `soffice.bin` (LibreOffice headless + Noto CJK), `tesseract-ocr`, `ocrmypdf`, dan `calibre` membutuhkan **350–650 MiB RAM** sehingga wajib menggunakan `basic` (1 GiB RAM) agar tidak kena OOM Kill.
+- **Container 3 (`MediaFfmpegContainer` = `standard-2`)**: Transcode video 1080p/4K hingga kuota 768 MB membutuhkan **1 vCPU penuh, 6 GiB RAM, dan 12 GB Disk** agar selesai 2–4× lebih cepat tanpa OOM. Karena semua container menjalankan konversi + upload R2 secara sinkron di dalam request HTTP aktif, timer `sleepAfter = "1m"` baru mulai menghitung setelah hasil tersimpan aman di R2—memangkas biaya RAM idle 50% tanpa risiko kehilangan berkas.
 
 ---
 

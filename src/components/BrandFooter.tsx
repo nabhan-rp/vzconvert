@@ -100,8 +100,8 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) 
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                 {lang === 'id'
-                  ? 'Enkripsi TLS 1.3 · Pemrosesan Lokal & Cloud Terisolasi · Auto-Hapus 1 Jam · Autentikasi Galbay SSO (accounts.vz.gay)'
-                  : 'TLS 1.3 Encryption · Isolated Local & Cloud Processing · 1-Hour Auto-Delete · Galbay SSO (accounts.vz.gay)'}
+                  ? 'Enkripsi TLS 1.3 · Pemrosesan Lokal & Cloud Terisolasi · Auto-Hapus 3 Jam · Autentikasi Galbay SSO (accounts.vz.gay)'
+                  : 'TLS 1.3 Encryption · Isolated Local & Cloud Processing · 3-Hour Auto-Delete · Galbay SSO (accounts.vz.gay)'}
               </p>
             </div>
           </div>
@@ -110,7 +110,7 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) 
         <div className="mt-8 pt-5 border-t border-slate-200 dark:border-[#232732] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <p>{t.footer.compliance}</p>
           <p className="font-mono text-[11px]">
-            Zero Permanent File Retention · Auto-Hapus Server 1 Jam
+            Zero Permanent File Retention · Auto-Hapus Server 3 Jam
           </p>
         </div>
       </div>
