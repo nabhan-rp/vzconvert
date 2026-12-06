@@ -28,12 +28,18 @@ RUN (curl -fsSL "https://ftpmirror.gnu.org/gnu/libredwg/libredwg-${LIBREDWG_VERS
       || curl -fsSL "https://ftp.gnu.org/gnu/libredwg/libredwg-${LIBREDWG_VERSION}.tar.xz" -o libredwg.tar.xz) \
   && tar -xJf libredwg.tar.xz \
   && cd "libredwg-${LIBREDWG_VERSION}" \
-  && ./configure --prefix=/opt/libredwg --disable-bindings --disable-python --disable-werror --enable-static --disable-shared \
-  && make -j"$(nproc)" \
-  && make install \
-  && (strip /opt/libredwg/bin/* 2>/dev/null || true)
+  && CFLAGS="-O1 -pipe" ./configure --prefix=/opt/libredwg --disable-bindings --disable-python --disable-werror --enable-static --disable-shared \
+  && make -j"$(nproc)" -C src \
+  && make -j"$(nproc)" -C programs \
+  && make -C programs install \
+  && (strip /opt/libredwg/bin/* 2>/dev/null || true) \
+  && test -x /opt/libredwg/bin/dwg2dxf \
+  && test -x /opt/libredwg/bin/dwg2SVG \
+  && test -x /opt/libredwg/bin/dxf2dwg
 
 # ── Stage 2: Runtime Container (Calibre + Inkscape + LibreDWG + ezdxf/matplotlib) ──
+# Split into 3 compact layers so each registry blob commits fast on Cloudflare Containers
+# without triggering `net/http: timeout awaiting response headers`.
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -41,12 +47,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MPLBACKEND=Agg \
     XDG_RUNTIME_DIR=/tmp/runtime-niche
 
+# Layer 1: Calibre (Kindle & Legacy E-books)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     calibre \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
+# Layer 2: Inkscape (Proprietary Vectors), Runtime libs, Fonts & Node.js
+RUN apt-get update && apt-get install -y --no-install-recommends \
     inkscape \
-    python3 \
-    python3-pip \
-    python3-matplotlib \
     libpcre2-8-0 \
     libpcre2-16-0 \
     fonts-liberation \
@@ -54,11 +63,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-wqy-microhei \
     ca-certificates \
     nodejs \
-  && pip3 install --no-cache-dir --break-system-packages ezdxf \
-  && apt-get purge -y --auto-remove python3-pip \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
   && mkdir -p /tmp/runtime-niche
+
+# Layer 3: Python CAD renderer (ezdxf + matplotlib wheels — avoids ~850 MB apt gcc/g++/Boost/SciPy bloat)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+  && pip3 install --no-cache-dir --break-system-packages --prefer-binary matplotlib ezdxf \
+  && apt-get purge -y --auto-remove python3-pip \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 COPY --from=libredwg-builder /opt/libredwg/bin/ /usr/local/bin/
 
