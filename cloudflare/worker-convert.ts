@@ -21,6 +21,7 @@ import {
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
+  verifyAdminAccess,
   verifyGalbayBearerToken,
   verifyHmacSha256Hex,
 } from '../src/utils/auth0Verify';
@@ -28,6 +29,19 @@ import {
   resolveQuotaPolicy,
   validateFileAgainstQuota,
 } from '../src/utils/quotaConfig';
+import {
+  buildFfmpegRoutingSnapshot,
+  createInitialRouterState,
+  DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC,
+  DEFAULT_FFMPEG_REQUEST_TIMEOUT_MS,
+  executeWithHybridFfmpegFailover,
+  isValidFfmpegRoutingMode,
+  parseFfmpegRoutingMode,
+  parsePositiveInt,
+  resetFfmpegCircuitBreaker,
+  type HybridFfmpegRouterState,
+} from '../src/utils/ffmpegRouter';
+import type { FfmpegEngineTarget, FfmpegRoutingMode } from '../src/types/converter';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -90,6 +104,10 @@ export interface CfConvertEnv {
   MEDIA_WORKER_SECRET?: string;
   CALLBACK_HMAC_SECRET?: string;
   VZ_ECOSYSTEM_SHARED_SECRET?: string;
+  ADMIN_EMAILS?: string;
+  FFMPEG_ROUTING_MODE?: string;
+  FFMPEG_CIRCUIT_COOLDOWN_SECONDS?: string;
+  FFMPEG_REQUEST_TIMEOUT_MS?: string;
   CLOUDCONVERT_API_KEY?: string;
 }
 
@@ -101,6 +119,75 @@ interface QueueJobMessage {
   r2InputKey: string | null;
   r2OutputKey: string | null;
   executionTier: ServerConversionJob['executionTier'];
+  ffmpegModeOverride?: FfmpegRoutingMode;
+}
+
+const KV_FFMPEG_MODE_KEY = 'config:ffmpeg_routing_mode';
+const KV_FFMPEG_CIRCUIT_PREFIX = 'circuit:ffmpeg:';
+const KV_FFMPEG_ROTATION_KEY = 'counter:ffmpeg_rotation';
+
+const workerFfmpegState: HybridFfmpegRouterState = createInitialRouterState();
+
+async function hydrateWorkerFfmpegStateFromKv(env: CfConvertEnv): Promise<void> {
+  if (!env.CONVERT_KV) return;
+  try {
+    const [kvMode, cfOpenUntil, azOpenUntil, rotRaw] = await Promise.all([
+      env.CONVERT_KV.get(KV_FFMPEG_MODE_KEY),
+      env.CONVERT_KV.get(`${KV_FFMPEG_CIRCUIT_PREFIX}cf_container`),
+      env.CONVERT_KV.get(`${KV_FFMPEG_CIRCUIT_PREFIX}azure_worker`),
+      env.CONVERT_KV.get(KV_FFMPEG_ROTATION_KEY),
+    ]);
+    workerFfmpegState.overrideMode = isValidFfmpegRoutingMode(kvMode) ? kvMode : null;
+    if (cfOpenUntil) {
+      const parsed = JSON.parse(cfOpenUntil) as { openUntilMs?: number; lastError?: string };
+      workerFfmpegState.engines.cf_container.openUntilMs = Number(parsed.openUntilMs || 0);
+      workerFfmpegState.engines.cf_container.lastError = parsed.lastError || null;
+    }
+    if (azOpenUntil) {
+      const parsed = JSON.parse(azOpenUntil) as { openUntilMs?: number; lastError?: string };
+      workerFfmpegState.engines.azure_worker.openUntilMs = Number(parsed.openUntilMs || 0);
+      workerFfmpegState.engines.azure_worker.lastError = parsed.lastError || null;
+    }
+    if (rotRaw) {
+      const rotNum = Number(rotRaw);
+      if (Number.isFinite(rotNum) && rotNum >= 0) {
+        workerFfmpegState.rotationCounter = Math.max(workerFfmpegState.rotationCounter, Math.floor(rotNum));
+      }
+    }
+  } catch {
+    // Fallback gracefully to in-isolate state if KV read fails
+  }
+}
+
+async function persistWorkerCircuitToKv(
+  env: CfConvertEnv,
+  cooldownSec: number
+): Promise<void> {
+  if (!env.CONVERT_KV) return;
+  try {
+    const now = Date.now();
+    const ops: Promise<void>[] = [
+      env.CONVERT_KV.put(KV_FFMPEG_ROTATION_KEY, String(workerFfmpegState.rotationCounter), {
+        expirationTtl: 86_400,
+      }),
+    ];
+    for (const eng of ['cf_container', 'azure_worker'] as FfmpegEngineTarget[]) {
+      const rec = workerFfmpegState.engines[eng];
+      if (rec.openUntilMs > now) {
+        const ttl = Math.max(60, Math.ceil((rec.openUntilMs - now) / 1000) + 15);
+        ops.push(
+          env.CONVERT_KV.put(
+            `${KV_FFMPEG_CIRCUIT_PREFIX}${eng}`,
+            JSON.stringify({ openUntilMs: rec.openUntilMs, lastError: rec.lastError }),
+            { expirationTtl: Math.max(ttl, cooldownSec) }
+          )
+        );
+      }
+    }
+    await Promise.all(ops);
+  } catch {
+    // Non-blocking KV sync
+  }
 }
 
 let ddlInitialized = false;
@@ -148,8 +235,11 @@ function buildCorsHeaders(origin: string | null): Headers {
     headers.set('Access-Control-Allow-Origin', origin);
     headers.set('Vary', 'Origin');
     headers.set('Access-Control-Allow-Credentials', 'true');
-    headers.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature');
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    headers.set(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode'
+    );
   }
   return headers;
 }
@@ -198,6 +288,7 @@ export class ConverterRPC {
     targetFormat: string;
     inputBytes?: number;
     r2InputKey?: string | null;
+    ffmpegModeOverride?: FfmpegRoutingMode;
   }): Promise<ServerConversionJob> {
     await ensureD1Schema(this.env.CONVERT_DB);
     const src = normalizeExtension(params.sourceFormat);
@@ -240,6 +331,7 @@ export class ConverterRPC {
         r2InputKey: safeR2Key,
         r2OutputKey,
         executionTier: tier,
+        ffmpegModeOverride: params.ffmpegModeOverride,
       });
     }
 
@@ -381,9 +473,104 @@ export default {
       const user = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
         auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
         auth0Audience: env.AUTH0_AUDIENCE,
+        adminEmails: env.ADMIN_EMAILS,
         allowLocalDevFallback: false,
       });
       return jsonResponse({ ...user, auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay' }, 200, origin);
+    }
+
+    // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ──────
+    if (
+      url.pathname === '/api/v1/admin/ffmpeg-routing' ||
+      url.pathname === '/api/v1/admin/ffmpeg-routing/reset'
+    ) {
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      if (!adminCheck.authorized) {
+        return jsonResponse(
+          {
+            error:
+              'Akses ditolak (403). Kontrol routing FFmpeg hanya untuk Operator Admin terdaftar di ADMIN_EMAILS atau X-VZ-Admin-Secret.',
+          },
+          403,
+          origin
+        );
+      }
+
+      await hydrateWorkerFfmpegStateFromKv(env);
+      const defaultMode = parseFfmpegRoutingMode(env.FFMPEG_ROUTING_MODE);
+      const cooldownSec = parsePositiveInt(
+        env.FFMPEG_CIRCUIT_COOLDOWN_SECONDS,
+        DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC,
+        30,
+        3600
+      );
+      const timeoutMs = parsePositiveInt(
+        env.FFMPEG_REQUEST_TIMEOUT_MS,
+        DEFAULT_FFMPEG_REQUEST_TIMEOUT_MS,
+        1000,
+        120_000
+      );
+      const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+      const cfConfigured = Boolean(env.MEDIA_CONTAINER);
+      const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
+
+      if (url.pathname === '/api/v1/admin/ffmpeg-routing' && request.method === 'PUT') {
+        const body = (await request.json()) as { mode?: string };
+        if (!isValidFfmpegRoutingMode(body.mode)) {
+          return jsonResponse(
+            {
+              error:
+                'Mode tidak valid. Gunakan: cf_primary_azure_fallback, azure_primary_cf_fallback, auto_rotate_hybrid, cf_only, atau azure_only.',
+            },
+            400,
+            origin
+          );
+        }
+        workerFfmpegState.overrideMode = body.mode;
+        if (env.CONVERT_KV) {
+          await env.CONVERT_KV.put(KV_FFMPEG_MODE_KEY, body.mode);
+        }
+      } else if (url.pathname === '/api/v1/admin/ffmpeg-routing/reset' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { target?: FfmpegEngineTarget | 'all' };
+        const target =
+          body.target === 'cf_container' || body.target === 'azure_worker' ? body.target : 'all';
+        resetFfmpegCircuitBreaker(workerFfmpegState, target);
+        if (env.CONVERT_KV) {
+          const targets: FfmpegEngineTarget[] =
+            target === 'all' ? ['cf_container', 'azure_worker'] : [target];
+          await Promise.all(
+            targets.map((eng) =>
+              env.CONVERT_KV.put(
+                `${KV_FFMPEG_CIRCUIT_PREFIX}${eng}`,
+                JSON.stringify({ openUntilMs: 0, lastError: null }),
+                { expirationTtl: 60 }
+              )
+            )
+          );
+        }
+      }
+
+      const snapshot = buildFfmpegRoutingSnapshot({
+        state: workerFfmpegState,
+        defaultMode,
+        source: workerFfmpegState.overrideMode ? 'kv_override' : 'env_default',
+        cooldownSeconds: cooldownSec,
+        requestTimeoutMs: timeoutMs,
+        cfConfigured,
+        azureConfigured,
+        azureHost: mediaUrl ? mediaUrl.hostname : null,
+      });
+      return jsonResponse({ ok: true, actor: adminCheck.actor, routing: snapshot }, 200, origin);
     }
 
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
@@ -407,8 +594,21 @@ export default {
       const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
         auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
         auth0Audience: env.AUTH0_AUDIENCE,
+        adminEmails: env.ADMIN_EMAILS,
         allowLocalDevFallback: false,
       });
+
+      const headerMode = request.headers.get('X-VZ-FFmpeg-Mode');
+      let ffmpegModeOverride: FfmpegRoutingMode | undefined;
+      if (isValidFfmpegRoutingMode(headerMode)) {
+        const adminSecretHeader = request.headers.get('X-VZ-Admin-Secret');
+        const hasAdminSecret =
+          Boolean(env.VZ_ECOSYSTEM_SHARED_SECRET && adminSecretHeader) &&
+          (await timingSafeStringEqual(env.VZ_ECOSYSTEM_SHARED_SECRET!, adminSecretHeader!.trim()));
+        if (session.isAdmin || hasAdminSecret) {
+          ffmpegModeOverride = headerMode;
+        }
+      }
 
       const inputFileName = String(body.inputFileName || `document.${src}`);
       const inputBytes = Math.max(0, Number(body.inputBytes || 0));
@@ -438,6 +638,7 @@ export default {
         targetFormat: tgt,
         inputBytes,
         r2InputKey: typeof body.r2InputKey === 'string' ? body.r2InputKey : null,
+        ffmpegModeOverride,
       });
       return jsonResponse({ job }, 202, origin);
     }
@@ -519,40 +720,99 @@ export default {
 
   async queue(batch: { messages: Array<{ body: QueueJobMessage; ack(): void; retry(): void }> }, env: CfConvertEnv) {
     await ensureD1Schema(env.CONVERT_DB);
+    await hydrateWorkerFfmpegStateFromKv(env);
     const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+    const defaultMode = parseFfmpegRoutingMode(env.FFMPEG_ROUTING_MODE);
+    const cooldownSec = parsePositiveInt(
+      env.FFMPEG_CIRCUIT_COOLDOWN_SECONDS,
+      DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC,
+      30,
+      3600
+    );
+    const timeoutMs = parsePositiveInt(
+      env.FFMPEG_REQUEST_TIMEOUT_MS,
+      DEFAULT_FFMPEG_REQUEST_TIMEOUT_MS,
+      1000,
+      120_000
+    );
+    const cfConfigured = Boolean(env.MEDIA_CONTAINER);
+    const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
 
     for (const msg of batch.messages) {
       const job = msg.body;
       try {
         if (job.executionTier === 'azure_media_worker') {
-          if (mediaUrl && env.MEDIA_WORKER_SECRET) {
-            const endpoint = new URL('/transcode', mediaUrl);
-            await fetch(endpoint.toString(), {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
-              },
-              body: JSON.stringify({
-                ...job,
-                callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
-              }),
-            });
-            await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?')
-              .bind('offloaded', new Date().toISOString(), job.jobId)
-              .run();
-          } else if (env.MEDIA_CONTAINER) {
-            // Native Cloudflare Container execution (`MediaFfmpegContainer` · basic 1 GiB · sleepAfter = 2m)
-            const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName('media-ffmpeg-pool-1'));
-            await mediaStub.fetch('http://container/transcode', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(job),
-            });
-            await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?')
-              .bind('completed', new Date().toISOString(), job.jobId)
-              .run();
+          const activeMode =
+            job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
+              ? job.ffmpegModeOverride
+              : workerFfmpegState.overrideMode ?? defaultMode;
+
+          const outcome = await executeWithHybridFfmpegFailover({
+            state: workerFfmpegState,
+            mode: activeMode,
+            cfConfigured,
+            azureConfigured,
+            cooldownSeconds: cooldownSec,
+            executor: async (engine) => {
+              if (engine === 'azure_worker') {
+                if (!mediaUrl || !env.MEDIA_WORKER_SECRET) {
+                  throw new Error('Azure MEDIA_WORKER_URL atau MEDIA_WORKER_SECRET belum terkonfigurasi.');
+                }
+                const endpoint = new URL('/transcode', mediaUrl);
+                const res = await fetch(endpoint.toString(), {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
+                  },
+                  body: JSON.stringify({
+                    ...job,
+                    callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
+                  }),
+                  signal: AbortSignal.timeout(timeoutMs),
+                });
+                if (!res.ok) {
+                  throw new Error(`Azure FFmpeg HTTP ${res.status}`);
+                }
+                return { status: 'offloaded' as const, label: `Azure FFmpeg Worker (${mediaUrl.hostname})` };
+              }
+
+              if (!env.MEDIA_CONTAINER) {
+                throw new Error('Cloudflare MediaFfmpegContainer binding tidak tersedia.');
+              }
+              const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName('media-ffmpeg-pool-1'));
+              const cfRes = await mediaStub.fetch('http://container/transcode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(job),
+                signal: AbortSignal.timeout(timeoutMs),
+              });
+              if (!cfRes.ok) {
+                throw new Error(`CF MediaFfmpegContainer HTTP ${cfRes.status}`);
+              }
+              return { status: 'completed' as const, label: 'Cloudflare MediaFfmpegContainer (basic 1 GiB)' };
+            },
+          });
+
+          await persistWorkerCircuitToKv(env, cooldownSec);
+
+          if (!outcome.ok || !outcome.result) {
+            throw new Error(outcome.error || 'Semua engine FFmpeg gagal merespons.');
           }
+
+          const failoverNote = outcome.didFailover
+            ? ` · Auto-failover instan aktif (mode ${activeMode})`
+            : ` · Mode ${activeMode}`;
+          await env.CONVERT_DB.prepare(
+            'UPDATE conversion_jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ?'
+          )
+            .bind(
+              outcome.result.status,
+              `Diproses oleh ${outcome.result.label}${failoverNote}`,
+              new Date().toISOString(),
+              job.jobId
+            )
+            .run();
         } else if (job.executionTier === 'cf_container' && (env.OFFICE_CONTAINER || env.ASSET_CONTAINER)) {
           const spec = getFormatSpec(job.sourceFormat);
           const isLightweightAssetContainerCategory =

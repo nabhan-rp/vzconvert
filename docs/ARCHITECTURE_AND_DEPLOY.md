@@ -90,14 +90,34 @@ Handler `scheduled()` di `/cloudflare/worker-convert.ts` berjalan tiap 15 menit 
 
 ---
 
-## 4. Konfigurasi Secrets (`wrangler secret put`)
+## 4. Hybrid FFmpeg Routing, Auto-Rotation & Circuit Breaker (5 Mode)
+
+Untuk 28 format Video dan 21 format Audio, `cloudflare/worker-convert.ts` dan `server.ts` mendukung **5 mode routing FFmpeg** melalui `FFMPEG_ROUTING_MODE` (default: `cf_primary_azure_fallback`) dengan **Circuit Breaker Cooldown 5 menit (`300 detik`)**:
+
+| Mode (`FFMPEG_ROUTING_MODE`) | Urutan Eksekusi | Failover & Cooldown |
+| :--- | :--- | :--- |
+| `cf_primary_azure_fallback` *(Default)* | `MediaFfmpegContainer` (CF) → `Azure Worker` | Retry instan ke Azure jika CF gagal/timeout + cooldown 5m |
+| `azure_primary_cf_fallback` | `Azure Worker` → `MediaFfmpegContainer` (CF) | Habiskan kredit Azure terlebih dahulu; fallback instan ke CF bila Azure habis/down |
+| `auto_rotate_hybrid` | Rotasi 50:50 Round-Robin (`CF` ↔ `Azure`) | Keduanya ON bersamaan; otomatis bypass engine yang error selama 5m |
+| `cf_only` | Hanya `MediaFfmpegContainer` (CF) | 100% di Cloudflare Containers |
+| `azure_only` | Hanya `MEDIA_WORKER_URL` (Azure/VPS) | 100% di worker eksternal |
+
+### Kontrol Runtime & RBAC Admin (`ADMIN_EMAILS`)
+Karena Galbay SSO (`accounts.vz.gay`) terbuka untuk pendaftaran publik lintas layanan `vz.gay/services`, **pengguna Galbay SSO biasa tidak pernah mendapat akses admin**. Perubahan mode routing secara *live* (tersimpan di Cloudflare KV `CONVERT_KV`) melalui `GET/PUT /api/v1/admin/ffmpeg-routing` dan `POST /api/v1/admin/ffmpeg-routing/reset` hanya diizinkan untuk:
+1. Email operator yang terdaftar di secret **`ADMIN_EMAILS`** (atau token Auth0 JWT yang membawa klaim role `admin` / `convert:admin`), atau
+2. Header **`X-VZ-Admin-Secret`** yang cocok dengan `VZ_ECOSYSTEM_SHARED_SECRET`.
+
+---
+
+## 5. Konfigurasi Secrets (`wrangler secret put`)
 
 Jangan pernah menyimpan secret di `wrangler.toml` atau kode frontend:
 
 ```bash
+wrangler secret put ADMIN_EMAILS               # mis. "nabhanraflipratama.scout@gmail.com,admin@vz.gay"
 wrangler secret put VZ_ECOSYSTEM_SHARED_SECRET
 wrangler secret put AUTH0_AUDIENCE
-wrangler secret put MEDIA_WORKER_URL          # https://vz-ffmpeg.<region>.azurecontainerapps.io
+wrangler secret put MEDIA_WORKER_URL           # https://vz-ffmpeg.<region>.azurecontainerapps.io
 wrangler secret put MEDIA_WORKER_SECRET
 wrangler secret put CALLBACK_HMAC_SECRET
 # Opsional (hanya jika ingin fallback ke CloudConvert API v2 untuk format langka .pages/.key/.dwg):
@@ -106,7 +126,7 @@ wrangler secret put CALLBACK_HMAC_SECRET
 
 ---
 
-## 5. Build & Deploy ke Cloudflare
+## 6. Build & Deploy ke Cloudflare
 
 ```bash
 npm ci
@@ -115,3 +135,4 @@ wrangler deploy
 ```
 
 > Folder `/docs/`, `/containers/`, dan `/cloudflare/` tidak pernah masuk ke bundle statis `dist/` yang dilayani ke browser publik.
+

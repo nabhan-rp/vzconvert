@@ -148,7 +148,55 @@ async function fetchJwksKeys(auth0Domain: string): Promise<JsonWebKey[]> {
 export interface AuthVerifyOptions {
   auth0Domain?: string;
   auth0Audience?: string;
+  adminEmails?: string;
   allowLocalDevFallback?: boolean;
+}
+
+/**
+ * Parses comma/semicolon-separated ADMIN_EMAILS allowlist into a normalized lowercase Set.
+ * Because Galbay SSO (`accounts.vz.gay`) is open for public registration across ~40 vz.gay services,
+ * ONLY emails listed in `ADMIN_EMAILS` (or Auth0 JWTs carrying explicit admin roles/permissions)
+ * receive operator/admin privileges.
+ */
+export function parseAdminEmailAllowlist(raw: string | undefined | null): Set<string> {
+  const out = new Set<string>();
+  if (!raw) return out;
+  for (const part of raw.split(/[,;\s]+/)) {
+    const cleaned = part.trim().toLowerCase();
+    if (cleaned && cleaned.includes('@')) {
+      out.add(cleaned);
+    }
+  }
+  return out;
+}
+
+export function evaluateIsAdmin(
+  email: string | null | undefined,
+  adminEmailsRaw: string | undefined | null,
+  jwtClaims?: Record<string, unknown> | null
+): boolean {
+  if (email) {
+    const allowlist = parseAdminEmailAllowlist(adminEmailsRaw);
+    if (allowlist.has(email.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  if (jwtClaims) {
+    const roleFields = [
+      jwtClaims['https://vz.gay/roles'],
+      jwtClaims.roles,
+      jwtClaims.permissions,
+    ];
+    for (const field of roleFields) {
+      if (Array.isArray(field)) {
+        const lower = field.map((v) => String(v).toLowerCase());
+        if (lower.includes('admin') || lower.includes('convert:admin') || lower.includes('superadmin')) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -161,6 +209,8 @@ export async function verifyGalbayBearerToken(
 ): Promise<AuthSessionUser> {
   const guest: AuthSessionUser = {
     isAuthenticated: false,
+    isAdmin: false,
+    role: 'guest',
     email: null,
     name: null,
     provider: 'guest',
@@ -174,12 +224,30 @@ export async function verifyGalbayBearerToken(
   const token = authHeader.slice(7).trim();
   if (!token) return guest;
 
-  // Explicit local preview session token (ONLY permitted in non-production local dev)
+  // Explicit local preview session tokens (ONLY permitted in non-production local dev)
   if (options.allowLocalDevFallback && token === 'vz-local-dev-preview') {
+    const email = 'member@vz.gay';
+    const isAdmin = evaluateIsAdmin(email, options.adminEmails, null);
     return {
       isAuthenticated: true,
-      email: 'developer@vz.gay',
-      name: 'VZ Ecosystem Developer (Preview)',
+      isAdmin,
+      role: isAdmin ? 'admin' : 'member',
+      email,
+      name: 'Anggota Galbay SSO (Preview Publik)',
+      provider: 'auth0',
+      authMethod: 'local-dev-fallback',
+    };
+  }
+
+  if (options.allowLocalDevFallback && token === 'vz-local-admin-preview') {
+    const allowlist = Array.from(parseAdminEmailAllowlist(options.adminEmails));
+    const adminEmail = allowlist[0] || 'nabhanraflipratama.scout@gmail.com';
+    return {
+      isAuthenticated: true,
+      isAdmin: true,
+      role: 'admin',
+      email: adminEmail,
+      name: 'Operator Admin VZ Convert (Local Dev)',
       provider: 'auth0',
       authMethod: 'local-dev-fallback',
     };
@@ -197,6 +265,7 @@ export async function verifyGalbayBearerToken(
       email?: string;
       name?: string;
       sub?: string;
+      [key: string]: unknown;
     }>(parts[1]);
 
     if (header?.alg === 'RS256' && payload) {
@@ -232,9 +301,14 @@ export async function verifyGalbayBearerToken(
           sigCopy.set(sigBytes);
           const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigCopy.buffer, signedBytes);
           if (valid) {
+            const resolvedEmail = payload.email || `${payload.sub || 'user'}@accounts.vz.gay`;
+            const isAdmin = evaluateIsAdmin(payload.email || null, options.adminEmails, payload);
             return {
               isAuthenticated: true,
-              email: payload.email || `${payload.sub || 'user'}@accounts.vz.gay`,
+              isAdmin,
+              role: isAdmin ? 'admin' : 'member',
+              sub: payload.sub || null,
+              email: resolvedEmail,
               name: payload.name || payload.email || 'Pengguna Galbay SSO',
               provider: 'auth0',
               authMethod: 'jwt-jwks',
@@ -253,10 +327,15 @@ export async function verifyGalbayBearerToken(
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.ok) {
-      const info = (await res.json()) as { email?: string; name?: string; sub?: string };
+      const info = (await res.json()) as { email?: string; name?: string; sub?: string; [key: string]: unknown };
+      const resolvedEmail = info.email || `${info.sub || 'user'}@accounts.vz.gay`;
+      const isAdmin = evaluateIsAdmin(info.email || null, options.adminEmails, info);
       return {
         isAuthenticated: true,
-        email: info.email || `${info.sub || 'user'}@accounts.vz.gay`,
+        isAdmin,
+        role: isAdmin ? 'admin' : 'member',
+        sub: info.sub || null,
+        email: resolvedEmail,
         name: info.name || info.email || 'Pengguna Galbay SSO',
         provider: 'auth0',
         authMethod: 'userinfo',
@@ -268,3 +347,55 @@ export async function verifyGalbayBearerToken(
 
   return guest;
 }
+
+/**
+ * Verifies strict operator/admin access for infrastructure routing mutations.
+ * Grants access ONLY via:
+ *  1. Matching `X-VZ-Admin-Secret` header against server `VZ_ECOSYSTEM_SHARED_SECRET`, OR
+ *  2. Verified Galbay SSO Bearer token whose email is in `ADMIN_EMAILS` or has an Auth0 `admin` role claim.
+ */
+export async function verifyAdminAccess(params: {
+  authHeader: string | null | undefined;
+  adminSecretHeader: string | null | undefined;
+  expectedEcosystemSecret: string | undefined;
+  authOptions: AuthVerifyOptions;
+}): Promise<{ authorized: boolean; actor: string; method: 'admin-secret' | 'admin-sso' | 'denied'; user: AuthSessionUser }> {
+  if (
+    params.expectedEcosystemSecret &&
+    params.adminSecretHeader &&
+    (await timingSafeStringEqual(params.expectedEcosystemSecret, params.adminSecretHeader.trim()))
+  ) {
+    return {
+      authorized: true,
+      actor: 'ecosystem-service-admin',
+      method: 'admin-secret',
+      user: {
+        isAuthenticated: true,
+        isAdmin: true,
+        role: 'admin',
+        email: 'ecosystem-admin@vz.gay',
+        name: 'VZ Ecosystem Operator',
+        provider: 'auth0',
+        authMethod: 'jwt-jwks',
+      },
+    };
+  }
+
+  const user = await verifyGalbayBearerToken(params.authHeader, params.authOptions);
+  if (user.isAuthenticated && user.isAdmin) {
+    return {
+      authorized: true,
+      actor: user.email || 'admin@vz.gay',
+      method: 'admin-sso',
+      user,
+    };
+  }
+
+  return {
+    authorized: false,
+    actor: user.email || 'guest',
+    method: 'denied',
+    user,
+  };
+}
+

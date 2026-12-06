@@ -22,6 +22,7 @@ interface AuthSsoModalProps {
   onLoginWithAuth0: () => Promise<void>;
   onSignupWithAuth0: () => Promise<void>;
   onActivatePreviewSession: () => Promise<void>;
+  onActivateAdminPreviewSession?: () => Promise<void>;
   onSignOut: () => void;
   lang: Language;
 }
@@ -35,10 +36,11 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
   onLoginWithAuth0,
   onSignupWithAuth0,
   onActivatePreviewSession,
+  onActivateAdminPreviewSession,
   onSignOut,
   lang,
 }) => {
-  const [loading, setLoading] = useState<'login' | 'signup' | 'preview' | null>(null);
+  const [loading, setLoading] = useState<'login' | 'signup' | 'preview' | 'admin-preview' | null>(null);
 
   if (!open) return null;
 
@@ -64,6 +66,17 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
     setLoading('preview');
     try {
       await onActivatePreviewSession();
+      onClose();
+    } finally {
+      setLoading(null);
+    }
+  };
+
+  const handleAdminPreviewSignIn = async () => {
+    if (!onActivateAdminPreviewSession) return;
+    setLoading('admin-preview');
+    try {
+      await onActivateAdminPreviewSession();
       onClose();
     } finally {
       setLoading(null);
@@ -118,7 +131,7 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                 {authUser.name}
               </p>
               <p className="font-mono text-xs text-slate-600 dark:text-slate-400">
-                {authUser.email} · method: {authUser.authMethod}
+                {authUser.email} · role: {authUser.role || (authUser.isAdmin ? 'admin' : 'member')} · method: {authUser.authMethod}
               </p>
               <pre className="mt-2 p-2.5 rounded-md bg-slate-900 text-slate-100 font-mono text-[11px] overflow-x-auto">
                 {JSON.stringify(
@@ -126,6 +139,8 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                     sub: authUser.sub || 'galbay|user',
                     email: authUser.email,
                     name: authUser.name,
+                    role: authUser.role || (authUser.isAdmin ? 'admin' : 'member'),
+                    isAdmin: Boolean(authUser.isAdmin),
                     provider: authUser.provider,
                     issuer: `https://${auth0Config.domain}/`,
                   },
@@ -218,7 +233,7 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                   type="button"
                   disabled={loading !== null}
                   onClick={handlePreviewSignIn}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1218] hover:bg-slate-100 dark:hover:bg-[#1C212B] text-xs font-medium text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1218] hover:bg-slate-100 dark:hover:bg-[#1C212B] text-xs font-medium text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
                 >
                   <KeyRound className="w-3.5 h-3.5 text-slate-500" />
                   <span>
@@ -227,16 +242,36 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                         ? 'Memverifikasi...'
                         : 'Verifying...'
                       : lang === 'id'
-                        ? 'Aktifkan Sesi Pratinjau Sandbox (Lokal)'
-                        : 'Enable Sandbox Preview Session (Local)'}
+                        ? 'Pratinjau Anggota SSO (Lokal)'
+                        : 'Member SSO Preview (Local)'}
                   </span>
                 </button>
+
+                {onActivateAdminPreviewSession && !import.meta.env.PROD ? (
+                  <button
+                    type="button"
+                    disabled={loading !== null}
+                    onClick={handleAdminPreviewSignIn}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50/60 dark:bg-blue-500/10 hover:bg-blue-100/70 dark:hover:bg-blue-500/20 text-xs font-medium text-[#2563EB] dark:text-blue-300 transition-colors cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>
+                      {loading === 'admin-preview'
+                        ? lang === 'id'
+                          ? 'Memverifikasi...'
+                          : 'Verifying...'
+                        : lang === 'id'
+                          ? 'Pratinjau Operator Admin (Lokal)'
+                          : 'Operator Admin Preview (Local)'}
+                    </span>
+                  </button>
+                ) : null}
 
                 <a
                   href={`https://${auth0Config.domain}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-[#232732] text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-[#1C212B]"
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg border border-slate-200 dark:border-[#232732] text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-[#1C212B]"
                 >
                   <span>{auth0Config.domain}</span>
                   <ExternalLink className="w-3.5 h-3.5" />

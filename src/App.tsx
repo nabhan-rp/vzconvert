@@ -67,6 +67,8 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthSessionUser>({
     isAuthenticated: false,
+    isAdmin: false,
+    role: 'guest',
     email: null,
     name: null,
     provider: 'guest',
@@ -149,7 +151,7 @@ export default function App() {
   // Initialize official Auth0 SPA SDK (@auth0/auth0-spa-js) for accounts.vz.gay on client mount
   useEffect(() => {
     let active = true;
-    initVzAuth0Client().then((res) => {
+    initVzAuth0Client().then(async (res) => {
       if (!active) return;
       if (res.error) {
         setAuthError(res.error);
@@ -158,8 +160,30 @@ export default function App() {
       }
       if (res.isAuthenticated && res.user) {
         setAuthBearerToken(res.accessToken);
+        // Verify authoritative server-side admin allowlist (`ADMIN_EMAILS` / JWT role claims)
+        let serverRole: AuthSessionUser['role'] = 'member';
+        let serverIsAdmin = false;
+        if (res.accessToken) {
+          try {
+            const verifyRes = await fetch('/api/auth/session', {
+              headers: { Authorization: `Bearer ${res.accessToken}` },
+            });
+            if (verifyRes.ok) {
+              const verified = (await verifyRes.json()) as AuthSessionUser;
+              if (verified.isAuthenticated) {
+                serverIsAdmin = Boolean(verified.isAdmin);
+                serverRole = verified.role || (serverIsAdmin ? 'admin' : 'member');
+              }
+            }
+          } catch {
+            // Default safely to regular non-admin member on network error
+          }
+        }
+        if (!active) return;
         setAuthUser({
           isAuthenticated: true,
+          isAdmin: serverIsAdmin,
+          role: serverRole,
           sub: res.user.sub || null,
           email: res.user.email || 'user@vz.gay',
           name: res.user.name || res.user.nickname || res.user.email || 'Galbay SSO User',
@@ -173,8 +197,8 @@ export default function App() {
     };
   }, []);
 
-  const handleActivatePreviewSession = useCallback(async () => {
-    const token = 'vz-local-dev-preview';
+  const handleActivatePreviewSession = useCallback(async (asAdmin = false) => {
+    const token = asAdmin ? 'vz-local-admin-preview' : 'vz-local-dev-preview';
     const res = await fetch('/api/auth/session', {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -204,6 +228,8 @@ export default function App() {
     setAuthError(null);
     setAuthUser({
       isAuthenticated: false,
+      isAdmin: false,
+      role: 'guest',
       email: null,
       name: null,
       provider: 'guest',
@@ -638,6 +664,7 @@ export default function App() {
             <EcosystemIntegrationView
               lang={lang}
               capabilities={capabilities}
+              authUser={authUser}
               authBearerToken={authBearerToken}
               onJobDispatched={fetchJobs}
               onNavigateToJobs={() => setActiveView('jobs')}
@@ -658,7 +685,8 @@ export default function App() {
         auth0Config={resolveVzAuth0Config()}
         onLoginWithAuth0={handleLoginWithAuth0}
         onSignupWithAuth0={handleSignupWithAuth0}
-        onActivatePreviewSession={handleActivatePreviewSession}
+        onActivatePreviewSession={() => handleActivatePreviewSession(false)}
+        onActivateAdminPreviewSession={() => handleActivatePreviewSession(true)}
         onSignOut={handleSignOut}
         lang={lang}
       />

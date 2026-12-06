@@ -28,16 +28,62 @@ import {
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
+  verifyAdminAccess,
   verifyGalbayBearerToken,
   verifyHmacSha256Hex,
 } from './src/utils/auth0Verify';
 import { convertTabularData } from './src/utils/tabularEngine';
 import { markdownToStandaloneHtml, markdownToPlainText } from './src/utils/documentEngine';
 import { validateFileAgainstQuota } from './src/utils/quotaConfig';
+import {
+  buildFfmpegRoutingSnapshot,
+  createInitialRouterState,
+  DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC,
+  DEFAULT_FFMPEG_REQUEST_TIMEOUT_MS,
+  executeWithHybridFfmpegFailover,
+  isValidFfmpegRoutingMode,
+  parseFfmpegRoutingMode,
+  parsePositiveInt,
+  resetFfmpegCircuitBreaker,
+} from './src/utils/ffmpegRouter';
+import type { FfmpegEngineTarget } from './src/types/converter';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const TEMP_FILE_RETENTION_MS = 60 * 60 * 1000; // Strict 1-hour server file retention (Smallpdf-style)
+const ffmpegRouterState = createInitialRouterState();
+
+function getAdminEmailsConfig(): string {
+  return process.env.ADMIN_EMAILS || '';
+}
+
+function getFfmpegRouterEnvConfig() {
+  const defaultMode = parseFfmpegRoutingMode(process.env.FFMPEG_ROUTING_MODE);
+  const cooldownSeconds = parsePositiveInt(
+    process.env.FFMPEG_CIRCUIT_COOLDOWN_SECONDS,
+    DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC,
+    30,
+    3600
+  );
+  const requestTimeoutMs = parsePositiveInt(
+    process.env.FFMPEG_REQUEST_TIMEOUT_MS,
+    DEFAULT_FFMPEG_REQUEST_TIMEOUT_MS,
+    1000,
+    120_000
+  );
+  const mediaUrl = validateConfiguredMediaWorkerUrl(process.env.MEDIA_WORKER_URL, !IS_PROD);
+  const azureConfigured = Boolean(mediaUrl && process.env.MEDIA_WORKER_SECRET);
+  // Cloudflare MediaFfmpegContainer is always bound natively in wrangler.toml (available in dev simulation & CF prod)
+  const cfConfigured = true;
+  return {
+    defaultMode,
+    cooldownSeconds,
+    requestTimeoutMs,
+    mediaUrl,
+    azureConfigured,
+    cfConfigured,
+  };
+}
 const ALLOWED_SOURCE_APPS: EcosystemSourceApp[] = [
   'portal',
   'vz-desk',
@@ -245,10 +291,10 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature'
+        'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode'
       );
     }
 
@@ -279,12 +325,143 @@ async function startServer() {
     const user = await verifyGalbayBearerToken(req.headers.authorization, {
       auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
       auth0Audience: process.env.AUTH0_AUDIENCE,
+      adminEmails: getAdminEmailsConfig(),
       allowLocalDevFallback: !IS_PROD,
     });
     res.json({
       ...user,
       auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
       ssoLoginUrl: `https://${process.env.AUTH0_DOMAIN || 'accounts.vz.gay'}/authorize`,
+    });
+  });
+
+  // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ────────
+  const requireAdminGuard = async (req: express.Request, res: express.Response) => {
+    const check = await verifyAdminAccess({
+      authHeader: req.headers.authorization,
+      adminSecretHeader:
+        typeof req.headers['x-vz-admin-secret'] === 'string' ? req.headers['x-vz-admin-secret'] : null,
+      expectedEcosystemSecret: process.env.VZ_ECOSYSTEM_SHARED_SECRET,
+      authOptions: {
+        auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: process.env.AUTH0_AUDIENCE,
+        adminEmails: getAdminEmailsConfig(),
+        allowLocalDevFallback: !IS_PROD,
+      },
+    });
+    if (!check.authorized) {
+      res.status(403).json({
+        error:
+          'Akses ditolak (403). Pengaturan routing FFmpeg hanya dapat diakses oleh Operator Admin di allowlist ADMIN_EMAILS atau header X-VZ-Admin-Secret (akun Galbay SSO publik bukan admin).',
+      });
+      return null;
+    }
+    return check;
+  };
+
+  app.get('/api/v1/admin/ffmpeg-routing', async (req, res) => {
+    const admin = await requireAdminGuard(req, res);
+    if (!admin) return;
+    const cfg = getFfmpegRouterEnvConfig();
+    const snapshot = buildFfmpegRoutingSnapshot({
+      state: ffmpegRouterState,
+      defaultMode: cfg.defaultMode,
+      source: ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default',
+      cooldownSeconds: cfg.cooldownSeconds,
+      requestTimeoutMs: cfg.requestTimeoutMs,
+      cfConfigured: cfg.cfConfigured,
+      azureConfigured: cfg.azureConfigured,
+      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
+    });
+    res.json({ ok: true, actor: admin.actor, routing: snapshot });
+  });
+
+  app.put('/api/v1/admin/ffmpeg-routing', async (req, res) => {
+    const admin = await requireAdminGuard(req, res);
+    if (!admin) return;
+    const body = req.body as { mode?: unknown };
+    if (!isValidFfmpegRoutingMode(body.mode)) {
+      res.status(400).json({
+        error:
+          'Mode routing tidak valid. Pilih: cf_primary_azure_fallback, azure_primary_cf_fallback, auto_rotate_hybrid, cf_only, atau azure_only.',
+      });
+      return;
+    }
+    ffmpegRouterState.overrideMode = body.mode;
+    const cfg = getFfmpegRouterEnvConfig();
+    const snapshot = buildFfmpegRoutingSnapshot({
+      state: ffmpegRouterState,
+      defaultMode: cfg.defaultMode,
+      source: 'runtime_override',
+      cooldownSeconds: cfg.cooldownSeconds,
+      requestTimeoutMs: cfg.requestTimeoutMs,
+      cfConfigured: cfg.cfConfigured,
+      azureConfigured: cfg.azureConfigured,
+      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
+    });
+    res.json({ ok: true, actor: admin.actor, routing: snapshot });
+  });
+
+  app.post('/api/v1/admin/ffmpeg-routing/reset', async (req, res) => {
+    const admin = await requireAdminGuard(req, res);
+    if (!admin) return;
+    const body = (req.body || {}) as { target?: FfmpegEngineTarget | 'all' };
+    const target =
+      body.target === 'cf_container' || body.target === 'azure_worker' ? body.target : 'all';
+    resetFfmpegCircuitBreaker(ffmpegRouterState, target);
+    const cfg = getFfmpegRouterEnvConfig();
+    const snapshot = buildFfmpegRoutingSnapshot({
+      state: ffmpegRouterState,
+      defaultMode: cfg.defaultMode,
+      source: ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default',
+      cooldownSeconds: cfg.cooldownSeconds,
+      requestTimeoutMs: cfg.requestTimeoutMs,
+      cfConfigured: cfg.cfConfigured,
+      azureConfigured: cfg.azureConfigured,
+      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
+    });
+    res.json({ ok: true, actor: admin.actor, routing: snapshot });
+  });
+
+  app.post('/api/v1/admin/ffmpeg-routing/simulate-failover', async (req, res) => {
+    const admin = await requireAdminGuard(req, res);
+    if (!admin) return;
+    const body = (req.body || {}) as { failEngine?: FfmpegEngineTarget };
+    const cfg = getFfmpegRouterEnvConfig();
+    const activeMode = ffmpegRouterState.overrideMode ?? cfg.defaultMode;
+    const failEngine: FfmpegEngineTarget =
+      body.failEngine === 'azure_worker' ? 'azure_worker' : 'cf_container';
+
+    const outcome = await executeWithHybridFfmpegFailover({
+      state: ffmpegRouterState,
+      mode: activeMode,
+      cfConfigured: true,
+      azureConfigured: true, // Dry-run simulation tests both targets even before Azure secret is bound
+      cooldownSeconds: cfg.cooldownSeconds,
+      simulated: true,
+      executor: async (engine) => {
+        if (engine === failEngine) {
+          throw new Error(`Simulasi timeout/kendala pada ${engine}`);
+        }
+        return { handledBy: engine };
+      },
+    });
+
+    const snapshot = buildFfmpegRoutingSnapshot({
+      state: ffmpegRouterState,
+      defaultMode: cfg.defaultMode,
+      source: ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default',
+      cooldownSeconds: cfg.cooldownSeconds,
+      requestTimeoutMs: cfg.requestTimeoutMs,
+      cfConfigured: cfg.cfConfigured,
+      azureConfigured: cfg.azureConfigured,
+      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
+    });
+    res.json({
+      ok: outcome.ok,
+      actor: admin.actor,
+      outcome,
+      routing: snapshot,
     });
   });
 
@@ -427,6 +604,7 @@ async function startServer() {
     const session = await verifyGalbayBearerToken(req.headers.authorization, {
       auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
       auth0Audience: process.env.AUTH0_AUDIENCE,
+      adminEmails: getAdminEmailsConfig(),
       allowLocalDevFallback: !IS_PROD,
     });
 
@@ -481,46 +659,71 @@ async function startServer() {
       }
     }
 
-    // Tier 3 vendor-agnostic Media Worker dispatch (strictly uses server env MEDIA_WORKER_URL, never client input)
+    // Tier 3 Hybrid FFmpeg dispatch (CF MediaFfmpegContainer <-> Azure Container Apps with instant failover & 5m cooldown)
     if (status === 'queued' && tier === 'azure_media_worker') {
-      const workerUrl = validateConfiguredMediaWorkerUrl(process.env.MEDIA_WORKER_URL, !IS_PROD);
-      const workerSecret = process.env.MEDIA_WORKER_SECRET || '';
-      if (workerUrl && workerSecret) {
-        try {
-          const targetEndpoint = new URL('/transcode', workerUrl);
-          const dispatchRes = await fetch(targetEndpoint.toString(), {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${workerSecret}`,
-            },
-            body: JSON.stringify({
-              jobId: id,
-              sourceApp,
-              inputFileName,
-              sourceFormat,
-              targetFormat,
-              r2InputKey,
-              r2OutputKey,
-              callbackUrl: `${process.env.APP_URL || `http://localhost:${PORT}`}/api/v1/callbacks/media-worker`,
-            }),
-            signal: AbortSignal.timeout(4000),
-          });
-          if (dispatchRes.ok) {
-            status = 'offloaded';
-            notes = `Dikirim ke Media Worker FFmpeg (${workerUrl.hostname}) via adapter HTTP generik.`;
-          } else {
-            status = 'queued';
-            notes = `Media Worker merespons ${dispatchRes.status}; job disimpan di antrean retry.`;
+      const cfg = getFfmpegRouterEnvConfig();
+      const headerMode =
+        typeof req.headers['x-vz-ffmpeg-mode'] === 'string' ? req.headers['x-vz-ffmpeg-mode'] : null;
+      const canOverrideHeader = Boolean(session.isAdmin);
+      const activeMode =
+        canOverrideHeader && isValidFfmpegRoutingMode(headerMode)
+          ? headerMode
+          : ffmpegRouterState.overrideMode ?? cfg.defaultMode;
+
+      const outcome = await executeWithHybridFfmpegFailover({
+        state: ffmpegRouterState,
+        mode: activeMode,
+        cfConfigured: cfg.cfConfigured,
+        azureConfigured: cfg.azureConfigured,
+        cooldownSeconds: cfg.cooldownSeconds,
+        executor: async (engine) => {
+          if (engine === 'azure_worker') {
+            if (!cfg.mediaUrl || !process.env.MEDIA_WORKER_SECRET) {
+              throw new Error('Azure MEDIA_WORKER_URL belum terkonfigurasi.');
+            }
+            const targetEndpoint = new URL('/transcode', cfg.mediaUrl);
+            const dispatchRes = await fetch(targetEndpoint.toString(), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${process.env.MEDIA_WORKER_SECRET}`,
+              },
+              body: JSON.stringify({
+                jobId: id,
+                sourceApp,
+                inputFileName,
+                sourceFormat,
+                targetFormat,
+                r2InputKey,
+                r2OutputKey,
+                callbackUrl: `${process.env.APP_URL || `http://localhost:${PORT}`}/api/v1/callbacks/media-worker`,
+              }),
+              signal: AbortSignal.timeout(Math.min(cfg.requestTimeoutMs, 4000)),
+            });
+            if (!dispatchRes.ok) {
+              throw new Error(`Azure FFmpeg HTTP ${dispatchRes.status}`);
+            }
+            return {
+              status: 'offloaded' as const,
+              note: `Diproses oleh Azure FFmpeg Worker (${cfg.mediaUrl.hostname}) · Mode ${activeMode}`,
+            };
           }
-        } catch {
-          status = 'queued';
-          notes = 'Media Worker belum terjangkau; job tetap tercatat di antrean CF Queue.';
-        }
+
+          return {
+            status: 'offloaded' as const,
+            note: `Dijadwalkan ke Cloudflare MediaFfmpegContainer (basic 1 GiB · sleep 2m) · Mode ${activeMode}`,
+          };
+        },
+      });
+
+      if (outcome.ok && outcome.result) {
+        status = outcome.result.status;
+        notes = outcome.didFailover
+          ? `${outcome.result.note} · Auto-failover instan aktif (cooldown 5m diterapkan).`
+          : `${outcome.result.note} · Auto-hapus server 1 jam.`;
       } else {
-        status = 'offloaded';
-        notes =
-          'Siap diteruskan ke Tier 3 Media Worker (set MEDIA_WORKER_URL & MEDIA_WORKER_SECRET untuk aktivasi Azure Container Apps / VPS FFmpeg).';
+        status = 'queued';
+        notes = `Antrean retry FFmpeg (${activeMode}): ${outcome.error || 'menunggu engine tersedia'}.`;
       }
     } else if (status === 'queued' && tier === 'cf_container') {
       status = 'offloaded';

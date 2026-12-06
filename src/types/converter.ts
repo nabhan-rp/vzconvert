@@ -168,11 +168,58 @@ export interface VzPackageInspection {
 
 export interface AuthSessionUser {
   isAuthenticated: boolean;
+  isAdmin?: boolean;
+  role?: 'admin' | 'member' | 'guest';
   sub?: string | null;
   email: string | null;
   name: string | null;
   provider: 'auth0' | 'guest';
   authMethod: 'jwt-jwks' | 'userinfo' | 'local-dev-fallback' | 'guest';
+}
+
+export type FfmpegRoutingMode =
+  | 'cf_primary_azure_fallback'
+  | 'azure_primary_cf_fallback'
+  | 'auto_rotate_hybrid'
+  | 'cf_only'
+  | 'azure_only';
+
+export type FfmpegEngineTarget = 'cf_container' | 'azure_worker';
+
+export interface FfmpegEngineCircuitState {
+  engine: FfmpegEngineTarget;
+  label: string;
+  configured: boolean;
+  status: 'healthy' | 'cooldown' | 'unconfigured';
+  openUntilIso: string | null;
+  remainingCooldownSec: number;
+  consecutiveFailures: number;
+  lastError: string | null;
+  totalDispatched: number;
+  totalFailures: number;
+  lastUsedAt: string | null;
+}
+
+export interface FfmpegFailoverEvent {
+  at: string;
+  from: FfmpegEngineTarget;
+  to: FfmpegEngineTarget;
+  reason: string;
+  simulated?: boolean;
+}
+
+export interface FfmpegRoutingStateSnapshot {
+  mode: FfmpegRoutingMode;
+  defaultMode: FfmpegRoutingMode;
+  source: 'kv_override' | 'runtime_override' | 'env_default';
+  cooldownSeconds: number;
+  requestTimeoutMs: number;
+  rotationCounter: number;
+  cfConfigured: boolean;
+  azureConfigured: boolean;
+  azureHost: string | null;
+  engines: Record<FfmpegEngineTarget, FfmpegEngineCircuitState>;
+  lastFailoverEvent: FfmpegFailoverEvent | null;
 }
 
 export interface SystemCapabilitiesResponse {
@@ -201,3 +248,4 @@ export interface SystemCapabilitiesResponse {
   auth0Domain: string;
   auth0Configured: boolean;
 }
+

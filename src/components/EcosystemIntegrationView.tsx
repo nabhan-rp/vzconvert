@@ -16,14 +16,17 @@ import {
   type PublicApiLangId,
 } from '../data/integrationSnippets';
 import type {
+  AuthSessionUser,
   Language,
   OcrLanguageCode,
   SystemCapabilitiesResponse,
 } from '../types/converter';
+import { AdminFfmpegRoutingPanel } from './AdminFfmpegRoutingPanel';
 
 interface EcosystemIntegrationViewProps {
   lang: Language;
   capabilities: SystemCapabilitiesResponse | null;
+  authUser: AuthSessionUser;
   authBearerToken: string | null;
   onJobDispatched: () => Promise<void>;
   onNavigateToJobs: () => void;
@@ -32,6 +35,7 @@ interface EcosystemIntegrationViewProps {
 export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> = ({
   lang,
   capabilities,
+  authUser,
   authBearerToken,
   onJobDispatched,
   onNavigateToJobs,
@@ -419,6 +423,16 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
           </pre>
         ) : null}
       </section>
+
+      {/* Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Control (never rendered for Guests or public Galbay SSO members) */}
+      {authUser.isAuthenticated && authUser.isAdmin ? (
+        <AdminFfmpegRoutingPanel
+          lang={lang}
+          authBearerToken={authBearerToken}
+          adminEmail={authUser.email}
+        />
+      ) : null}
     </div>
   );
 };
+

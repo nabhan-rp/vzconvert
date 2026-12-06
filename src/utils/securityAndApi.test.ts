@@ -157,4 +157,132 @@ test('N-to-M cross-conversion matrix provides expanded cross-category targets ac
   assert.ok(mp4Targets.includes('webp'));
 });
 
+test('Hybrid FFmpeg Router supports all 5 modes, 50:50 rotation, instant failover, and 5-minute circuit breaker cooldown', async () => {
+  const {
+    buildFfmpegExecutionPlan,
+    createInitialRouterState,
+    executeWithHybridFfmpegFailover,
+    resetFfmpegCircuitBreaker,
+  } = await import('./ffmpegRouter');
+
+  const state = createInitialRouterState();
+  const t0 = 1_770_000_000_000;
+
+  // 1. Default mode: cf_primary_azure_fallback -> CF fails -> instant retry to Azure + 5m cooldown on CF
+  const failoverRes = await executeWithHybridFfmpegFailover({
+    state,
+    mode: 'cf_primary_azure_fallback',
+    cfConfigured: true,
+    azureConfigured: true,
+    cooldownSeconds: 300,
+    nowMs: t0,
+    executor: async (engine) => {
+      if (engine === 'cf_container') throw new Error('CF cold-start timeout');
+      return 'ok-azure';
+    },
+  });
+  assert.equal(failoverRes.ok, true);
+  assert.equal(failoverRes.engineUsed, 'azure_worker');
+  assert.equal(failoverRes.didFailover, true);
+  assert.equal(state.engines.cf_container.openUntilMs, t0 + 300_000);
+  assert.equal(state.lastFailoverEvent?.from, 'cf_container');
+  assert.equal(state.lastFailoverEvent?.to, 'azure_worker');
+
+  // 2. Subsequent job 60s later bypasses cooling CF immediately and routes directly to Azure
+  const planDuringCooldown = buildFfmpegExecutionPlan({
+    mode: 'cf_primary_azure_fallback',
+    cfConfigured: true,
+    azureConfigured: true,
+    engines: state.engines,
+    rotationCounter: state.rotationCounter,
+    nowMs: t0 + 60_000,
+  });
+  assert.deepEqual(planDuringCooldown.plan, ['azure_worker']);
+  assert.deepEqual(planDuringCooldown.skippedByCooldown, ['cf_container']);
+
+  // 3. After 5 minutes (301s), CF automatically recovers to healthy primary
+  const planAfterCooldown = buildFfmpegExecutionPlan({
+    mode: 'cf_primary_azure_fallback',
+    cfConfigured: true,
+    azureConfigured: true,
+    engines: state.engines,
+    rotationCounter: state.rotationCounter,
+    nowMs: t0 + 301_000,
+  });
+  assert.deepEqual(planAfterCooldown.plan, ['cf_container', 'azure_worker']);
+
+  // 4. Auto-rotate hybrid (50:50 Round-Robin) alternates CF -> Azure -> CF
+  resetFfmpegCircuitBreaker(state, 'all');
+  state.rotationCounter = 0;
+  const r1 = await executeWithHybridFfmpegFailover({
+    state,
+    mode: 'auto_rotate_hybrid',
+    cfConfigured: true,
+    azureConfigured: true,
+    nowMs: t0,
+    executor: async (eng) => eng,
+  });
+  const r2 = await executeWithHybridFfmpegFailover({
+    state,
+    mode: 'auto_rotate_hybrid',
+    cfConfigured: true,
+    azureConfigured: true,
+    nowMs: t0 + 1000,
+    executor: async (eng) => eng,
+  });
+  assert.equal(r1.engineUsed, 'cf_container');
+  assert.equal(r2.engineUsed, 'azure_worker');
+
+  // 5. cf_only and azure_only strictly honor single-engine boundary
+  const cfOnlyPlan = buildFfmpegExecutionPlan({
+    mode: 'cf_only',
+    cfConfigured: true,
+    azureConfigured: true,
+    engines: state.engines,
+    rotationCounter: 0,
+    nowMs: t0,
+  });
+  assert.deepEqual(cfOnlyPlan.plan, ['cf_container']);
+
+  const azureOnlyPlan = buildFfmpegExecutionPlan({
+    mode: 'azure_only',
+    cfConfigured: true,
+    azureConfigured: true,
+    engines: state.engines,
+    rotationCounter: 0,
+    nowMs: t0,
+  });
+  assert.deepEqual(azureOnlyPlan.plan, ['azure_worker']);
+});
+
+test('Admin RBAC denies public Galbay SSO members and permits only ADMIN_EMAILS allowlist or X-VZ-Admin-Secret', async () => {
+  const { evaluateIsAdmin, verifyAdminAccess } = await import('./auth0Verify');
+
+  assert.equal(evaluateIsAdmin('random-public-user@gmail.com', 'nabhanraflipratama.scout@gmail.com', null), false);
+  assert.equal(evaluateIsAdmin('nabhanraflipratama.scout@gmail.com', 'nabhanraflipratama.scout@gmail.com,admin@vz.gay', null), true);
+  assert.equal(evaluateIsAdmin('ops@vz.gay', '', { 'https://vz.gay/roles': ['admin'] }), true);
+
+  // Public SSO member preview token is authenticated (for 4x quota) but DENIED admin routing access
+  const memberAccess = await verifyAdminAccess({
+    authHeader: 'Bearer vz-local-dev-preview',
+    adminSecretHeader: null,
+    expectedEcosystemSecret: 'super-secret-vz',
+    authOptions: { adminEmails: 'nabhanraflipratama.scout@gmail.com', allowLocalDevFallback: true },
+  });
+  assert.equal(memberAccess.user.isAuthenticated, true);
+  assert.equal(memberAccess.user.isAdmin, false);
+  assert.equal(memberAccess.authorized, false);
+
+  // Valid X-VZ-Admin-Secret grants operator admin access
+  const secretAccess = await verifyAdminAccess({
+    authHeader: null,
+    adminSecretHeader: 'super-secret-vz',
+    expectedEcosystemSecret: 'super-secret-vz',
+    authOptions: { adminEmails: 'nabhanraflipratama.scout@gmail.com', allowLocalDevFallback: false },
+  });
+  assert.equal(secretAccess.authorized, true);
+  assert.equal(secretAccess.method, 'admin-secret');
+});
+
+
 
