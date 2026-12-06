@@ -1,0 +1,122 @@
+# ==============================================================================
+# VZ Convert (convert.vz.gay) — Cloudflare Workers Paid Deployment Configuration
+# Aligned with desk.vz.gay (nabhan-rp/vzdesk) & builder.vz.gay (nabhan-rp/vzbuilder)
+# Operator: PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia
+# ==============================================================================
+name = "vz-converter"
+main = "cloudflare/worker-convert.ts"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Workers Paid plan: allows up to 300s (5 minutes) CPU time for heavy edge/WASM pipelines
+[limits]
+cpu_ms = 30000
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = true
+
+[[routes]]
+pattern = "convert.vz.gay/*"
+custom_domain = true
+
+# ── D1 Database (Job Queue Metadata, Rate Limits & Abuse Reports) ─────────────
+[[d1_databases]]
+binding = "CONVERT_DB"
+database_name = "vz-convert-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# ── KV Namespace (Sliding Rate Limits & Short-TTL Download Tokens) ────────────
+[[kv_namespaces]]
+binding = "CONVERT_KV"
+id = "00000000000000000000000000000000"
+
+# ── R2 Buckets (Zero-Egress Shared Ecosystem Storage + 24h Lifecycle Temp) ────
+[[r2_buckets]]
+binding = "CONVERT_TEMP_R2"
+bucket_name = "vz-convert-temp"
+
+[[r2_buckets]]
+binding = "DESK_R2"
+bucket_name = "vz-desk-assets"
+
+[[r2_buckets]]
+binding = "BUILDER_MEDIA_R2"
+bucket_name = "vzbuilder-media"
+
+# ── Cloudflare Queues (Async Job Fan-out for Tier 2 & Tier 3 Offloading) ──────
+[[queues.producers]]
+binding = "CONVERT_QUEUE"
+queue = "vz-convert-jobs"
+
+[[queues.consumers]]
+queue = "vz-convert-jobs"
+max_batch_size = 5
+max_batch_timeout = 10
+max_retries = 3
+
+# ── Durable Objects (Real-time Job Progress Coordination) ─────────────────────
+[[durable_objects.bindings]]
+name = "JOB_TRACKER_DO"
+class_name = "ConvertJobTrackerDO"
+
+# ── Cloudflare Containers (Modular Split for Fast Cold-Start & Optimal RAM Sizing) ──
+# Container 1: Office (LibreOffice), Slides, Tesseract OCR (5 langs), OCRmyPDF, Pandoc, DjVu, Calibre
+# Requires `basic` (1/4 vCPU, 1 GiB RAM, 4 GB disk) because headless LibreOffice + Tesseract OCR + Calibre OOM inside 256 MiB (`lite`).
+# Auto-sleeps to 0 instances after 2 minutes of inactivity (`sleepAfter = "2m"`).
+[[containers]]
+class_name = "OfficeContainer"
+image = "./containers/office-pdf/Dockerfile"
+instance_type = "basic"
+max_instances = 4
+
+# Container 2: Images/Camera RAW (ImageMagick capped at 180MiB, LibRaw, HEIF, JXL), Vector (Inkscape), CAD (ezdxf), Fonts (FontForge/woff2), Archives (7z/unar/tar/zstd)
+# Uses lightweight `lite` (1/16 vCPU, 256 MiB RAM, 2 GB disk) matching vzforum's low-footprint tier, with `sleepAfter = "2m"`.
+[[containers]]
+class_name = "AssetRawArchiveContainer"
+image = "./containers/media-raw-archive/Dockerfile"
+instance_type = "lite"
+max_instances = 4
+
+# Container 3: FFmpeg + SoX + FluidSynth running natively on Cloudflare Containers (`instance_type = "basic"`, 1 GiB RAM, 4 GB Disk, `sleepAfter = "2m"`)
+# Handles all 28 Video and 21 Audio formats directly on CF Containers without requiring Azure!
+# (If MEDIA_WORKER_URL secret is set, the Worker can optionally offload to an external Azure/VPS worker.)
+[[containers]]
+class_name = "MediaFfmpegContainer"
+image = "./containers/motion-ffmpeg/Dockerfile"
+instance_type = "basic"
+max_instances = 2
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConvertJobTrackerDO", "OfficeContainer", "AssetRawArchiveContainer", "MediaFfmpegContainer"]
+
+# ── Cron Trigger (Strict 1-Hour Smallpdf-style Auto-Purge on vz-convert-temp) ──
+[triggers]
+crons = ["*/15 * * * *"]
+
+# ── Public Non-Secret Environment Variables ───────────────────────────────────
+[vars]
+APP_URL = "https://convert.vz.gay"
+AUTH0_DOMAIN = "accounts.vz.gay"
+AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
+DESK_ORIGIN = "https://desk.vz.gay"
+BUILDER_ORIGIN = "https://builder.vz.gay"
+WORK_ORIGIN = "https://work.vz.gay"
+TEMP_RETENTION_SECONDS = "3600"
+MAX_MB_IMAGE_SSO = "128"
+MAX_MB_OFFICE_SSO = "64"
+MAX_MB_ARCHIVE_SSO = "256"
+MAX_MB_MEDIA_SSO = "768"
+GUEST_QUOTA_DIVISOR = "4"
+MAX_BATCH_FILES_GUEST = "20"
+MAX_BATCH_FILES_SSO = "50"
+
+# Secrets (configure via `wrangler secret put <KEY>` — NEVER commit values):
+# - VZ_ECOSYSTEM_SHARED_SECRET
+# - MEDIA_WORKER_URL        (e.g. https://vz-ffmpeg.<region>.azurecontainerapps.io or portable VPS)
+# - MEDIA_WORKER_SECRET
+# - CALLBACK_HMAC_SECRET
+# - AUTH0_AUDIENCE
+# - CLOUDCONVERT_API_KEY    (optional fallback ONLY for exotic proprietary formats like .pages/.key/.dwg)

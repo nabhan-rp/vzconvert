@@ -1,0 +1,862 @@
+import type {
+  CommonConversionPair,
+  ExecutionTier,
+  FileFormatSpec,
+  FormatCategory,
+} from '../types/converter';
+
+interface CompactFormatSeed {
+  ext: string;
+  label?: string;
+  mime?: string;
+  idDesc?: string;
+  enDesc?: string;
+  ocr?: boolean;
+  output?: boolean;
+}
+
+function buildCategoryFormats(
+  category: FormatCategory,
+  defaultMimePrefix: string,
+  defaultIdDesc: string,
+  defaultEnDesc: string,
+  seeds: Array<string | CompactFormatSeed>
+): FileFormatSpec[] {
+  return seeds.map((entry) => {
+    if (typeof entry === 'string') {
+      const upper = entry.toUpperCase();
+      return {
+        ext: entry,
+        label: `${upper} (.${entry})`,
+        mimeType: `${defaultMimePrefix}/${entry.replace(/\./g, '-')}`,
+        category,
+        description: {
+          id: `${defaultIdDesc} (.${entry})`,
+          en: `${defaultEnDesc} (.${entry})`,
+        },
+        supportsInput: true,
+        supportsOutput: true,
+      };
+    }
+    const upper = entry.ext.toUpperCase();
+    return {
+      ext: entry.ext,
+      label: entry.label || `${upper} (.${entry.ext})`,
+      mimeType: entry.mime || `${defaultMimePrefix}/${entry.ext.replace(/\./g, '-')}`,
+      category,
+      description: {
+        id: entry.idDesc || `${defaultIdDesc} (.${entry.ext})`,
+        en: entry.enDesc || `${defaultEnDesc} (.${entry.ext})`,
+      },
+      supportsInput: true,
+      supportsOutput: entry.output ?? true,
+      supportsOcr: entry.ocr,
+    };
+  });
+}
+
+// ── 1. Documents (23 CloudConvert formats) ──────────────────────────────────
+export const DOCUMENT_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'document',
+  'application',
+  'Format dokumen teks & publikasi',
+  'Text & publishing document format',
+  [
+    { ext: 'abw', label: 'AbiWord (.abw)', mime: 'application/x-abiword' },
+    { ext: 'djvu', label: 'DjVu (.djvu)', mime: 'image/vnd.djvu', ocr: true, idDesc: 'Dokumen pindaian DjVu (mendukung OCR)', enDesc: 'DjVu scanned document (OCR supported)' },
+    { ext: 'doc', label: 'Word 97-2003 (.doc)', mime: 'application/msword' },
+    { ext: 'docm', label: 'Word Macro (.docm)', mime: 'application/vnd.ms-word.document.macroEnabled.12' },
+    { ext: 'docx', label: 'Word (.docx)', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', idDesc: 'Dokumen Microsoft Word OOXML', enDesc: 'Microsoft Word OOXML document' },
+    { ext: 'dot', label: 'Word Template (.dot)', mime: 'application/msword' },
+    { ext: 'dotx', label: 'Word Template (.dotx)', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.template' },
+    { ext: 'html', label: 'HTML (.html)', mime: 'text/html', idDesc: 'Halaman web HTML5 mandiri', enDesc: 'Standalone HTML5 web document' },
+    { ext: 'hwp', label: 'Hancom HWP (.hwp)', mime: 'application/x-hwp' },
+    { ext: 'hwpx', label: 'Hancom HWPX (.hwpx)', mime: 'application/hwp+zip' },
+    { ext: 'lwp', label: 'Lotus Word Pro (.lwp)', mime: 'application/vnd.lotus-wordpro' },
+    { ext: 'md', label: 'Markdown (.md)', mime: 'text/markdown', idDesc: 'Dokumen teks terstruktur Markdown', enDesc: 'Structured Markdown text document' },
+    { ext: 'odt', label: 'OpenDocument (.odt)', mime: 'application/vnd.oasis.opendocument.text', idDesc: 'Dokumen standar terbuka LibreOffice Writer', enDesc: 'OpenDocument text format (LibreOffice)' },
+    { ext: 'pages', label: 'Apple Pages (.pages)', mime: 'application/vnd.apple.pages' },
+    { ext: 'pdf', label: 'PDF (.pdf)', mime: 'application/pdf', ocr: true, idDesc: 'Portable Document Format (mendukung OCR & PDF Studio)', enDesc: 'Portable Document Format (OCR & PDF Studio supported)' },
+    { ext: 'rst', label: 'reStructuredText (.rst)', mime: 'text/x-rst' },
+    { ext: 'rtf', label: 'Rich Text (.rtf)', mime: 'application/rtf', idDesc: 'Dokumen Rich Text Format lintas platform', enDesc: 'Cross-platform Rich Text document' },
+    { ext: 'sdw', label: 'StarWriter (.sdw)', mime: 'application/vnd.stardivision.writer' },
+    { ext: 'tex', label: 'LaTeX (.tex)', mime: 'application/x-tex' },
+    { ext: 'txt', label: 'Plain Text (.txt)', mime: 'text/plain', idDesc: 'Teks polos UTF-8 universal', enDesc: 'Universal UTF-8 plain text' },
+    { ext: 'wpd', label: 'WordPerfect (.wpd)', mime: 'application/vnd.wordperfect' },
+    { ext: 'wps', label: 'WPS Writer (.wps)', mime: 'application/vnd.ms-works' },
+    { ext: 'zabw', label: 'Compressed AbiWord (.zabw)', mime: 'application/x-abiword' },
+  ]
+);
+
+// ── 2. Images (51 CloudConvert formats including Camera RAW & Design) ───────
+export const IMAGE_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'image',
+  'image',
+  'Format gambar raster / kamera RAW (mendukung OCR)',
+  'Raster image / camera RAW format (OCR supported)',
+  [
+    { ext: '3fr', label: 'Hasselblad RAW (.3fr)', ocr: true },
+    { ext: 'arw', label: 'Sony Alpha RAW (.arw)', ocr: true },
+    { ext: 'avif', label: 'AVIF (.avif)', mime: 'image/avif', ocr: true, idDesc: 'Kompresi gambar modern berbasis AV1', enDesc: 'Next-gen AV1 image format' },
+    { ext: 'bmp', label: 'BMP (.bmp)', mime: 'image/bmp', ocr: true },
+    { ext: 'cr2', label: 'Canon RAW 2 (.cr2)', ocr: true },
+    { ext: 'cr3', label: 'Canon RAW 3 (.cr3)', ocr: true },
+    { ext: 'crw', label: 'Canon RAW (.crw)', ocr: true },
+    { ext: 'dcr', label: 'Kodak RAW (.dcr)', ocr: true },
+    { ext: 'dng', label: 'Adobe Digital Negative (.dng)', ocr: true },
+    { ext: 'eps', label: 'Encapsulated PostScript (.eps)', mime: 'application/postscript', ocr: true },
+    { ext: 'erf', label: 'Epson RAW (.erf)', ocr: true },
+    { ext: 'gif', label: 'GIF (.gif)', mime: 'image/gif', ocr: true },
+    { ext: 'heic', label: 'HEIC (.heic)', mime: 'image/heic', ocr: true, idDesc: 'Foto efisien iPhone/Apple HEIF', enDesc: 'High-efficiency Apple HEIC photo' },
+    { ext: 'heif', label: 'HEIF (.heif)', mime: 'image/heif', ocr: true },
+    { ext: 'icns', label: 'macOS Icon (.icns)', ocr: false },
+    { ext: 'ico', label: 'Favicon (.ico)', mime: 'image/x-icon', ocr: false },
+    { ext: 'iiq', label: 'Phase One RAW (.iiq)', ocr: true },
+    { ext: 'j2k', label: 'JPEG 2000 (.j2k)', ocr: true },
+    { ext: 'jfif', label: 'JFIF (.jfif)', mime: 'image/jpeg', ocr: true },
+    { ext: 'jp2', label: 'JPEG 2000 (.jp2)', mime: 'image/jp2', ocr: true },
+    { ext: 'jpe', label: 'JPEG (.jpe)', mime: 'image/jpeg', ocr: true },
+    { ext: 'jpeg', label: 'JPEG (.jpeg)', mime: 'image/jpeg', ocr: true },
+    { ext: 'jpf', label: 'JPEG 2000 Extended (.jpf)', ocr: true },
+    { ext: 'jpg', label: 'JPG (.jpg)', mime: 'image/jpeg', ocr: true, idDesc: 'Foto terkompresi universal kompatibel penuh', enDesc: 'Universal compressed photo format' },
+    { ext: 'jxl', label: 'JPEG XL (.jxl)', mime: 'image/jxl', ocr: true },
+    { ext: 'kdc', label: 'Kodak DC RAW (.kdc)', ocr: true },
+    { ext: 'mos', label: 'Leaf RAW (.mos)', ocr: true },
+    { ext: 'mrw', label: 'Minolta RAW (.mrw)', ocr: true },
+    { ext: 'nef', label: 'Nikon RAW (.nef)', ocr: true },
+    { ext: 'odd', label: 'OpenDocument Drawing (.odd)', ocr: true },
+    { ext: 'odg', label: 'OpenDocument Graphics (.odg)', mime: 'application/vnd.oasis.opendocument.graphics', ocr: true },
+    { ext: 'orf', label: 'Olympus RAW (.orf)', ocr: true },
+    { ext: 'pcd', label: 'Kodak Photo CD (.pcd)', ocr: true },
+    { ext: 'pcx', label: 'PCX Bitmap (.pcx)', ocr: true },
+    { ext: 'pef', label: 'Pentax RAW (.pef)', ocr: true },
+    { ext: 'png', label: 'PNG (.png)', mime: 'image/png', ocr: true, idDesc: 'Gambar lossless dengan kanal transparansi', enDesc: 'Lossless raster image with alpha transparency' },
+    { ext: 'ppm', label: 'Portable Pixmap (.ppm)', ocr: true },
+    { ext: 'ps', label: 'PostScript (.ps)', mime: 'application/postscript', ocr: true },
+    { ext: 'psb', label: 'Photoshop Large (.psb)', ocr: true },
+    { ext: 'psd', label: 'Adobe Photoshop (.psd)', mime: 'image/vnd.adobe.photoshop', ocr: true },
+    { ext: 'pub', label: 'Microsoft Publisher (.pub)', mime: 'application/x-mspublisher', ocr: true },
+    { ext: 'raf', label: 'Fujifilm RAW (.raf)', ocr: true },
+    { ext: 'raw', label: 'Camera RAW (.raw)', ocr: true },
+    { ext: 'rw2', label: 'Panasonic RAW (.rw2)', ocr: true },
+    { ext: 'tga', label: 'Truevision TGA (.tga)', ocr: true },
+    { ext: 'tif', label: 'TIFF (.tif)', mime: 'image/tiff', ocr: true },
+    { ext: 'tiff', label: 'TIFF (.tiff)', mime: 'image/tiff', ocr: true, idDesc: 'Gambar pindaian resolusi tinggi & cetak', enDesc: 'High-resolution print & scan image' },
+    { ext: 'webp', label: 'WebP (.webp)', mime: 'image/webp', ocr: true, idDesc: 'Format gambar web modern berukuran ringkas', enDesc: 'Compact modern web image format' },
+    { ext: 'x3f', label: 'Sigma RAW (.x3f)', ocr: true },
+    { ext: 'xcf', label: 'GIMP Canvas (.xcf)', ocr: true },
+    { ext: 'xps', label: 'OpenXPS (.xps)', mime: 'application/vnd.ms-xpsdocument', ocr: true },
+  ]
+);
+
+// ── 3. Video (28 CloudConvert formats) ──────────────────────────────────────
+export const VIDEO_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'video',
+  'video',
+  'Format video produksi & pemutaran web (FFmpeg Media Worker)',
+  'Production & web playback video format (FFmpeg Media Worker)',
+  [
+    '3g2', '3gp', '3gpp', 'avi', 'cavs', 'dv', 'dvr', 'flv', 'm2ts', 'm4v',
+    'mkv', 'mod', 'mov',
+    { ext: 'mp4', label: 'MP4 Video (.mp4)', mime: 'video/mp4', idDesc: 'Video H.264/AAC universal untuk web & perangkat', enDesc: 'Universal H.264/AAC web & device video' },
+    'mpeg', 'mpg', 'mts', 'mxf', 'ogg', 'ogv', 'rm', 'rmvb', 'swf', 'ts', 'vob',
+    { ext: 'webm', label: 'WebM Video (.webm)', mime: 'video/webm', idDesc: 'Video web terbuka VP9/AV1 ringan', enDesc: 'Open VP9/AV1 web video container' },
+    'wmv', 'wtv',
+  ]
+);
+
+// ── 4. Audio (21 CloudConvert formats) ──────────────────────────────────────
+export const AUDIO_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'audio',
+  'audio',
+  'Format audio (WAV lokal browser · kompresi penuh via FFmpeg)',
+  'Audio format (local browser WAV · full transcoding via FFmpeg)',
+  [
+    'aac', 'ac3', 'aif', 'aifc', 'aiff', 'amr', 'au', 'caf', 'dss',
+    { ext: 'flac', label: 'FLAC Lossless (.flac)', mime: 'audio/flac', idDesc: 'Audio lossless kualitas studio', enDesc: 'Studio-grade lossless audio' },
+    'm4a', 'm4b',
+    { ext: 'mp3', label: 'MP3 Audio (.mp3)', mime: 'audio/mpeg', idDesc: 'Audio terkompresi paling kompatibel', enDesc: 'Most widely compatible compressed audio' },
+    'oga', 'opus', 'sf2', 'sfark', 'voc',
+    { ext: 'wav', label: 'WAV PCM (.wav)', mime: 'audio/wav', idDesc: 'Audio PCM 16-bit tanpa kompresi (konversi lokal browser)', enDesc: 'Uncompressed 16-bit PCM audio (local browser decode)' },
+    'weba', 'wma',
+  ]
+);
+
+// ── 5. Spreadsheets & Structured Data (8 CloudConvert + 4 dev formats = 12) ─
+export const SPREADSHEET_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'spreadsheet',
+  'application',
+  'Format lembar kerja spreadsheet & data terstruktur',
+  'Spreadsheet & structured tabular data format',
+  [
+    { ext: 'csv', label: 'CSV (.csv)', mime: 'text/csv', idDesc: 'Tabel teks dipisahkan koma (RFC 4180)', enDesc: 'Comma-separated tabular text (RFC 4180)' },
+    { ext: 'et', label: 'WPS Spreadsheets (.et)', mime: 'application/vnd.ms-excel' },
+    { ext: 'numbers', label: 'Apple Numbers (.numbers)', mime: 'application/vnd.apple.numbers' },
+    { ext: 'ods', label: 'OpenDocument Calc (.ods)', mime: 'application/vnd.oasis.opendocument.spreadsheet', idDesc: 'Spreadsheet standar terbuka LibreOffice Calc', enDesc: 'OpenDocument LibreOffice Calc workbook' },
+    { ext: 'sdc', label: 'StarCalc (.sdc)', mime: 'application/vnd.stardivision.calc' },
+    { ext: 'xls', label: 'Excel 97-2003 (.xls)', mime: 'application/vnd.ms-excel' },
+    { ext: 'xlsm', label: 'Excel Macro (.xlsm)', mime: 'application/vnd.ms-excel.sheet.macroEnabled.12' },
+    { ext: 'xlsx', label: 'Excel (.xlsx)', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', idDesc: 'Spreadsheet Microsoft Excel OOXML', enDesc: 'Microsoft Excel OOXML workbook' },
+    { ext: 'tsv', label: 'TSV (.tsv)', mime: 'text/tab-separated-values', idDesc: 'Tabel teks dipisahkan tab', enDesc: 'Tab-separated tabular text' },
+    { ext: 'json', label: 'JSON / JSONL (.json)', mime: 'application/json', idDesc: 'JavaScript Object Notation terstruktur', enDesc: 'Structured JavaScript Object Notation' },
+    { ext: 'yaml', label: 'YAML (.yaml)', mime: 'application/x-yaml', idDesc: 'Konfigurasi & data YAML mudah baca', enDesc: 'Human-readable YAML data' },
+    { ext: 'xml', label: 'XML (.xml)', mime: 'application/xml', idDesc: 'Extensible Markup Language terstruktur', enDesc: 'Structured Extensible Markup Language' },
+  ]
+);
+
+// ── 6. Presentations / Slides (11 CloudConvert formats — all OCR-toggleable) ─
+export const PRESENTATION_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'presentation',
+  'application',
+  'Dek presentasi slide (mendukung ekstraksi teks & OCR)',
+  'Presentation slide deck (text extraction & OCR supported)',
+  [
+    { ext: 'dps', label: 'WPS Presentation (.dps)', ocr: true },
+    { ext: 'key', label: 'Apple Keynote (.key)', mime: 'application/vnd.apple.keynote', ocr: true },
+    { ext: 'odp', label: 'OpenDocument Impress (.odp)', mime: 'application/vnd.oasis.opendocument.presentation', ocr: true },
+    { ext: 'pot', label: 'PowerPoint Template (.pot)', ocr: true },
+    { ext: 'potx', label: 'PowerPoint Template (.potx)', ocr: true },
+    { ext: 'pps', label: 'PowerPoint Show (.pps)', ocr: true },
+    { ext: 'ppsx', label: 'PowerPoint Show (.ppsx)', ocr: true },
+    { ext: 'ppt', label: 'PowerPoint 97-2003 (.ppt)', mime: 'application/vnd.ms-powerpoint', ocr: true },
+    { ext: 'pptm', label: 'PowerPoint Macro (.pptm)', ocr: true },
+    { ext: 'pptx', label: 'PowerPoint (.pptx)', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', ocr: true, idDesc: 'Presentasi Microsoft PowerPoint OOXML (ekstrak slide lokal + OCR)', enDesc: 'Microsoft PowerPoint OOXML deck (local slide extraction + OCR)' },
+    { ext: 'sda', label: 'StarDraw / Impress (.sda)', ocr: true },
+  ]
+);
+
+// ── 7. E-books (22 CloudConvert formats) ────────────────────────────────────
+export const EBOOK_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'ebook',
+  'application',
+  'Format buku elektronik & komik digital (Calibre / Edge)',
+  'E-book & digital comic format (Calibre / Edge)',
+  [
+    'azw', 'azw3', 'azw4', 'cbc',
+    { ext: 'cbr', label: 'Comic Book RAR (.cbr)', ocr: true },
+    { ext: 'cbz', label: 'Comic Book ZIP (.cbz)', ocr: true },
+    'chm',
+    { ext: 'epub', label: 'EPUB (.epub)', mime: 'application/epub+zip', ocr: true, idDesc: 'Standar buku digital terbuka (ekstraksi lokal browser)', enDesc: 'Open e-book standard (local browser extraction)' },
+    'fb2', 'htm', 'htmlz', 'lit', 'lrf',
+    { ext: 'mobi', label: 'Kindle MOBI (.mobi)', mime: 'application/x-mobipocket-ebook' },
+    'oeb', 'pdb', 'pml', 'prc', 'rb', 'snb', 'tcr', 'txtz',
+  ]
+);
+
+// ── 8. Archives (39 CloudConvert formats including compound .tar.*) ─────────
+export const ARCHIVE_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'archive',
+  'application',
+  'Arsip kompresi & bundel berkas (Anti Zip-Slip)',
+  'Compressed archive & container bundle (Anti Zip-Slip)',
+  [
+    '7z', 'ace', 'alz', 'arc', 'arj', 'bz', 'bz2', 'cab', 'cpio', 'deb', 'dmg',
+    'eml', 'gz', 'img', 'iso', 'jar', 'lha', 'lz', 'lzma', 'lzo', 'rar', 'rpm',
+    'rz', 'tar', 'tar.7z', 'tar.bz', 'tar.bz2', 'tar.gz', 'tar.lzo', 'tar.xz',
+    'tar.z', 'tbz', 'tbz2', 'tgz', 'tz', 'tzo', 'xz', 'z',
+    { ext: 'zip', label: 'ZIP Archive (.zip)', mime: 'application/zip', idDesc: 'Arsip kompresi DEFLATE standar PKZIP (lokal browser)', enDesc: 'Standard PKZIP DEFLATE archive (local browser)' },
+  ]
+);
+
+// ── 9. Vector (10 CloudConvert formats) ─────────────────────────────────────
+export const VECTOR_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'vector',
+  'image',
+  'Grafik vektor skalabel untuk cetak & web',
+  'Scalable vector graphics for print & web',
+  [
+    { ext: 'ai', label: 'Adobe Illustrator (.ai)', mime: 'application/postscript' },
+    { ext: 'cdr', label: 'CorelDRAW (.cdr)', mime: 'application/vnd.corel-draw' },
+    'cgm', 'emf', 'sk', 'sk1',
+    { ext: 'svg', label: 'SVG (.svg)', mime: 'image/svg+xml', idDesc: 'Grafik vektor skalabel XML (konversi lokal browser)', enDesc: 'XML scalable vector graphics (local browser conversion)' },
+    { ext: 'svgz', label: 'Compressed SVG (.svgz)', mime: 'image/svg+xml' },
+    { ext: 'vsd', label: 'Microsoft Visio (.vsd)', mime: 'application/vnd.visio' },
+    'wmf',
+  ]
+);
+
+// ── 10. CAD (3 CloudConvert formats) ────────────────────────────────────────
+export const CAD_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'cad',
+  'application',
+  'Gambar teknik CAD 2D/3D',
+  '2D/3D engineering CAD drawing',
+  [
+    { ext: 'dwf', label: 'Design Web Format (.dwf)', mime: 'model/vnd.dwf' },
+    { ext: 'dwg', label: 'AutoCAD Drawing (.dwg)', mime: 'image/vnd.dwg' },
+    { ext: 'dxf', label: 'Drawing Exchange Format (.dxf)', mime: 'image/vnd.dxf' },
+  ]
+);
+
+// ── 11. Fonts (5 CloudConvert formats) ──────────────────────────────────────
+export const FONT_FORMATS: FileFormatSpec[] = buildCategoryFormats(
+  'font',
+  'font',
+  'Format fon web & tipografi desktop',
+  'Web & desktop typography font format',
+  [
+    { ext: 'eot', label: 'Embedded OpenType (.eot)', mime: 'application/vnd.ms-fontobject' },
+    { ext: 'otf', label: 'OpenType Font (.otf)', mime: 'font/otf' },
+    { ext: 'ttf', label: 'TrueType Font (.ttf)', mime: 'font/ttf' },
+    { ext: 'woff', label: 'Web Open Font (.woff)', mime: 'font/woff' },
+    { ext: 'woff2', label: 'Web Open Font 2 (.woff2)', mime: 'font/woff2' },
+  ]
+);
+
+// ── 12. VZ Native Ecosystem Packages (20 formats: 17 .vz* + .vzcite + .vzdesk + .vzbk) ─
+export const VZ_NATIVE_FORMATS: FileFormatSpec[] = [
+  { ext: 'vzdoc', label: 'VZ Docs (.vzdoc)', mimeType: 'application/vnd.vzdesk.doc+zip', category: 'vz_native', vzSubdomain: 'docs.vz.gay', description: { id: 'Paket dokumen pengolah kata VZ Open Package v2.0.0', en: 'VZ Docs Open Package v2.0.0 word processor container' }, supportsInput: true, supportsOutput: true },
+  { ext: 'vzsheet', label: 'VZ Sheets (.vzsheet)', mimeType: 'application/vnd.vzdesk.sheet+zip', category: 'vz_native', vzSubdomain: 'sheets.vz.gay', description: { id: 'Buku kerja spreadsheet VZ Desk (sel, formula & gaya)', en: 'VZ Desk spreadsheet workbook container (cells, formulas & styles)' }, supportsInput: true, supportsOutput: true },
+  { ext: 'vzslide', label: 'VZ Presentations (.vzslide)', mimeType: 'application/vnd.vzdesk.slide+zip', category: 'vz_native', vzSubdomain: 'presentations.vz.gay', description: { id: 'Dek presentasi multi-slide VZ Desk', en: 'VZ Desk multi-slide presentation deck' }, supportsInput: true, supportsOutput: false, supportsOcr: true },
+  { ext: 'vzform', label: 'VZ Forms (.vzform)', mimeType: 'application/vnd.vzdesk.form+zip', category: 'vz_native', vzSubdomain: 'forms.vz.gay', description: { id: 'Skema formulir survei & rekap respons VZ Desk', en: 'VZ Desk survey form schema & response summary' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzdiary', label: 'VZ Diary (.vzdiary)', mimeType: 'application/vnd.vzdesk.diary+zip', category: 'vz_native', vzSubdomain: 'diary.vz.gay', description: { id: 'Buku catatan & jurnal digital multi-entri VZ Desk', en: 'VZ Desk multi-entry digital journal container' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzpress', label: 'VZ Press (.vzpress)', mimeType: 'application/vnd.vzdesk.press+zip', category: 'vz_native', vzSubdomain: 'press.vz.gay', description: { id: 'Tata letak publikasi cetak A4 & buletin VZ Desk', en: 'VZ Desk A4 print layout & newsletter publication' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzflow', label: 'VZ Flowcharts (.vzflow)', mimeType: 'application/vnd.vzdesk.flow+zip', category: 'vz_native', vzSubdomain: 'flowcharts.vz.gay', description: { id: 'Diagram alir & arsitektur sistem VZ Desk', en: 'VZ Desk flowchart & system architecture diagram' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzdraw', label: 'VZ Draw (.vzdraw)', mimeType: 'application/vnd.vzdesk.draw+zip', category: 'vz_native', vzSubdomain: 'draw.vz.gay', description: { id: 'Kanvas ilustrasi vektor SVG portabel VZ Desk', en: 'VZ Desk portable SVG vector drawing canvas' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzcraft', label: 'VZ Craft 3D (.vzcraft)', mimeType: 'application/vnd.vzdesk.craft+zip', category: 'vz_native', vzSubdomain: 'craft.vz.gay', description: { id: 'Adegan pemodelan 3D parametrik VZ Desk', en: 'VZ Desk parametric 3D modeling scene' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzdesign', label: 'VZ Design (.vzdesign)', mimeType: 'application/vnd.vzdesk.design+zip', category: 'vz_native', vzSubdomain: 'design.vz.gay', description: { id: 'Kanvas desain grafis multi-lapisan VZ Desk', en: 'VZ Desk multi-layer graphic design canvas' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzmotion', label: 'VZ Motion (.vzmotion)', mimeType: 'application/vnd.vzdesk.motion+zip', category: 'vz_native', vzSubdomain: 'motion.vz.gay', description: { id: 'Linimasa animasi keyframe VZ Desk (siap render MP4/WebM/GIF)', en: 'VZ Desk keyframe motion timeline (MP4/WebM/GIF export)' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzmath', label: 'VZ Math (.vzmath)', mimeType: 'application/vnd.vzdesk.math+zip', category: 'vz_native', vzSubdomain: 'math.vz.gay', description: { id: 'Lembar kalkulasi ilmiah & grafik fungsi VZ Desk', en: 'VZ Desk scientific computation & plotting notebook' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzekon', label: 'VZ Ekonometrics (.vzekon)', mimeType: 'application/vnd.vzdesk.ekon+zip', category: 'vz_native', vzSubdomain: 'ekonometrics.vz.gay', description: { id: 'Dataset deret waktu & model regresi OLS VZ Desk', en: 'VZ Desk econometric time-series & OLS regression dataset' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzmetric', label: 'VZ Metrics (.vzmetric)', mimeType: 'application/vnd.vzdesk.metric+zip', category: 'vz_native', vzSubdomain: 'metrics.vz.gay', description: { id: 'Dasbor KPI & seri metrik analitik VZ Desk', en: 'VZ Desk KPI dashboard & analytics series' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzchat', label: 'VZ Chat (.vzchat)', mimeType: 'application/vnd.vzdesk.chat+zip', category: 'vz_native', vzSubdomain: 'chat.vz.gay', description: { id: 'Arsip percakapan tim terstruktur VZ Desk', en: 'VZ Desk structured team chat archive' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzgroup', label: 'VZ Groups (.vzgroup)', mimeType: 'application/vnd.vzdesk.group+zip', category: 'vz_native', vzSubdomain: 'groups.vz.gay', description: { id: 'Direktori grup kolaborasi & peran SSO VZ Desk', en: 'VZ Desk collaboration group & SSO directory' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzcontact', label: 'VZ Contacts (.vzcontact)', mimeType: 'application/vnd.vzdesk.contact+zip', category: 'vz_native', vzSubdomain: 'contacts.vz.gay', description: { id: 'Buku alamat & vCard terstruktur VZ Desk', en: 'VZ Desk structured address book & vCard package' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzcite', label: 'VZ Cite (.vzcite)', mimeType: 'application/vnd.vzdesk.cite+zip', category: 'vz_native', vzSubdomain: 'cite.vz.gay', description: { id: 'Pustaka referensi & sitasi akademik VZ Cite', en: 'VZ Cite academic citation & bibliography library' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzdesk', label: 'VZ Shortcut (.vzdesk)', mimeType: 'application/vnd.vzdesk.shortcut+json', category: 'vz_native', vzSubdomain: 'desk.vz.gay', description: { id: 'Pintasan cloud universal untuk 17 aplikasi VZ Desk', en: 'Universal cloud shortcut across all 17 VZ Desk apps' }, supportsInput: true, supportsOutput: false },
+  { ext: 'vzbk', label: 'VZ Builder Backup (.vzbk)', mimeType: 'application/vnd.vzbuilder.backup+json', category: 'vz_native', vzSubdomain: 'builder.vz.gay', description: { id: 'Berkas cadangan situs terverifikasi SHA-256 dari VZ Builder', en: 'SHA-256 verified VZ Builder site backup file' }, supportsInput: true, supportsOutput: false },
+];
+
+export const ALL_FORMATS: FileFormatSpec[] = [
+  ...DOCUMENT_FORMATS,
+  ...IMAGE_FORMATS,
+  ...VIDEO_FORMATS,
+  ...AUDIO_FORMATS,
+  ...SPREADSHEET_FORMATS,
+  ...PRESENTATION_FORMATS,
+  ...EBOOK_FORMATS,
+  ...ARCHIVE_FORMATS,
+  ...VECTOR_FORMATS,
+  ...CAD_FORMATS,
+  ...FONT_FORMATS,
+  ...VZ_NATIVE_FORMATS,
+];
+
+const FORMAT_MAP = new Map<string, FileFormatSpec>(ALL_FORMATS.map((f) => [f.ext, f]));
+
+const COMPOUND_EXTENSIONS = [
+  'tar.bz2',
+  'tar.gz',
+  'tar.xz',
+  'tar.7z',
+  'tar.bz',
+  'tar.lzo',
+  'tar.z',
+];
+
+export function normalizeExtension(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/^\./, '');
+  if (cleaned === 'markdown') return 'md';
+  if (cleaned === 'yml') return 'yaml';
+  if (cleaned === 'jsonl' || cleaned === 'jsonl.txt') return 'json';
+  return cleaned;
+}
+
+export function detectFormatFromFileName(fileName: string): string {
+  const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith('.jsonl.txt')) return 'json';
+  for (const compound of COMPOUND_EXTENSIONS) {
+    if (lower.endsWith(`.${compound}`)) return compound;
+  }
+  const dotIndex = lower.lastIndexOf('.');
+  if (dotIndex === -1) return 'txt';
+  return normalizeExtension(lower.slice(dotIndex + 1));
+}
+
+export function getFormatSpec(ext: string): FileFormatSpec | undefined {
+  return FORMAT_MAP.get(normalizeExtension(ext));
+}
+
+export function supportsOcrForFormat(extRaw: string): boolean {
+  const ext = normalizeExtension(extRaw);
+  const spec = getFormatSpec(ext);
+  if (!spec) return false;
+  if (spec.supportsOcr) return true;
+  return spec.category === 'presentation' || spec.category === 'image' || ext === 'pdf' || ext === 'djvu';
+}
+
+export function getSupportedTargets(sourceExtRaw: string): string[] {
+  const ext = normalizeExtension(sourceExtRaw);
+  const spec = getFormatSpec(ext);
+  if (!spec) return ['pdf', 'txt', 'zip'];
+
+  switch (spec.category) {
+    case 'document': {
+      return [
+        'pdf',
+        'docx',
+        'odt',
+        'doc',
+        'rtf',
+        'html',
+        'md',
+        'txt',
+        'rst',
+        'tex',
+        'abw',
+        'djvu',
+        'epub',
+        'png',
+        'jpg',
+        'webp',
+        'vzdoc',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'spreadsheet': {
+      return [
+        'xlsx',
+        'csv',
+        'ods',
+        'xls',
+        'tsv',
+        'json',
+        'yaml',
+        'xml',
+        'html',
+        'md',
+        'txt',
+        'pdf',
+        'vzsheet',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'presentation': {
+      return [
+        'pdf',
+        'pptx',
+        'odp',
+        'ppt',
+        'ppsx',
+        'html',
+        'md',
+        'txt',
+        'docx',
+        'png',
+        'jpg',
+        'webp',
+        'vzdoc',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'image': {
+      return [
+        'webp',
+        'png',
+        'jpg',
+        'jpeg',
+        'avif',
+        'jxl',
+        'tiff',
+        'tif',
+        'bmp',
+        'gif',
+        'ico',
+        'icns',
+        'psd',
+        'tga',
+        'eps',
+        'ps',
+        'svg',
+        'pdf',
+        'txt',
+        'md',
+        'docx',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'vector': {
+      return [
+        'svg',
+        'svgz',
+        'pdf',
+        'png',
+        'webp',
+        'jpg',
+        'eps',
+        'ps',
+        'emf',
+        'wmf',
+        'dxf',
+        'ico',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'ebook': {
+      return [
+        'epub',
+        'pdf',
+        'mobi',
+        'azw3',
+        'fb2',
+        'htmlz',
+        'txtz',
+        'lit',
+        'lrf',
+        'pdb',
+        'rtf',
+        'docx',
+        'html',
+        'md',
+        'txt',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'archive': {
+      return [
+        'zip',
+        '7z',
+        'tar.gz',
+        'tar.xz',
+        'tar.bz2',
+        'tar',
+        'tgz',
+        'tbz2',
+        'gz',
+        'xz',
+        'bz2',
+        'json',
+        'txt',
+        'html',
+      ].filter((t) => t !== ext);
+    }
+    case 'video': {
+      return [
+        'mp4',
+        'webm',
+        'mkv',
+        'mov',
+        'avi',
+        'flv',
+        'ts',
+        'wmv',
+        'm4v',
+        '3gp',
+        'mpg',
+        'mpeg',
+        'ogv',
+        'gif',
+        'webp',
+        'png',
+        'mp3',
+        'wav',
+        'flac',
+        'm4a',
+        'aac',
+        'opus',
+      ].filter((t) => t !== ext);
+    }
+    case 'audio': {
+      return [
+        'mp3',
+        'wav',
+        'flac',
+        'm4a',
+        'aac',
+        'opus',
+        'oga',
+        'aiff',
+        'wma',
+        'ac3',
+        'amr',
+        'caf',
+        'au',
+        'voc',
+        'zip',
+      ].filter((t) => t !== ext);
+    }
+    case 'cad': {
+      return ['dxf', 'pdf', 'svg', 'png', 'webp', 'jpg', 'eps', 'dwg', 'zip'].filter((t) => t !== ext);
+    }
+    case 'font': {
+      return ['woff2', 'woff', 'ttf', 'otf', 'eot', 'zip'].filter((t) => t !== ext);
+    }
+    case 'vz_native': {
+      if (ext === 'vzsheet' || ext === 'vzekon' || ext === 'vzmetric') {
+        return ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'zip'];
+      }
+      if (ext === 'vzmotion') {
+        return ['mp4', 'webm', 'gif', 'mov', 'mkv', 'mp3', 'wav', 'json', 'zip'];
+      }
+      if (ext === 'vzbk') {
+        return ['zip', 'tar.gz', '7z', 'json', 'html', 'md', 'txt'];
+      }
+      if (ext === 'vzdraw' || ext === 'vzdesign' || ext === 'vzflow') {
+        return ['svg', 'png', 'webp', 'jpg', 'pdf', 'json', 'html', 'zip'];
+      }
+      return ['pdf', 'docx', 'odt', 'rtf', 'html', 'md', 'txt', 'epub', 'json', 'zip'].filter((t) => t !== ext);
+    }
+    default:
+      return ['pdf', 'txt', 'zip'];
+  }
+}
+
+export interface GroupedTargetFormats {
+  category: FormatCategory;
+  extensions: string[];
+}
+
+export function getGroupedSupportedTargets(sourceExtRaw: string): GroupedTargetFormats[] {
+  const targets = getSupportedTargets(sourceExtRaw);
+  const byCategory = new Map<FormatCategory, string[]>();
+  for (const tgt of targets) {
+    const spec = getFormatSpec(tgt);
+    const cat: FormatCategory = spec?.category || 'document';
+    const list = byCategory.get(cat) || [];
+    list.push(tgt);
+    byCategory.set(cat, list);
+  }
+  return Array.from(byCategory.entries()).map(([category, extensions]) => ({
+    category,
+    extensions,
+  }));
+}
+
+const LOCAL_BROWSER_IMAGE_INPUTS = new Set(['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'avif', 'bmp', 'gif', 'ico', 'svg']);
+const LOCAL_BROWSER_IMAGE_OUTPUTS = new Set(['png', 'jpg', 'webp', 'avif', 'bmp', 'ico', 'svg', 'pdf', 'txt', 'zip']);
+const LOCAL_BROWSER_DOC_INPUTS = new Set(['md', 'html', 'txt', 'rtf', 'docx', 'odt', 'pdf']);
+const LOCAL_BROWSER_DATA_INPUTS = new Set(['csv', 'tsv', 'json', 'yaml', 'xml', 'xlsx', 'ods']);
+const LOCAL_BROWSER_AUDIO_INPUTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'weba', 'flac', 'aac', 'opus']);
+
+/**
+ * Determines which execution tier handles a given conversion pair in the
+ * Cloudflare Workers Paid + CF Containers (LibreOffice/Tesseract/Calibre/ImageMagick) + Optional Azure FFmpeg stack.
+ */
+export function resolveExecutionTier(
+  sourceExtRaw: string,
+  targetExtRaw: string,
+  inputBytes = 0,
+  ocrEnabled = false
+): ExecutionTier {
+  const src = normalizeExtension(sourceExtRaw);
+  const tgt = normalizeExtension(targetExtRaw);
+  const srcSpec = getFormatSpec(src);
+  const tgtSpec = getFormatSpec(tgt);
+
+  // Heavy video / audio transcoding -> Tier 3 (Optional Azure Edu Container Apps FFmpeg via MEDIA_WORKER_URL)
+  if (
+    srcSpec?.category === 'video' ||
+    tgtSpec?.category === 'video' ||
+    (src === 'vzmotion' && (tgt === 'mp4' || tgt === 'webm' || tgt === 'gif')) ||
+    (srcSpec?.category === 'audio' && tgt !== 'wav' && tgt !== 'zip') ||
+    (tgtSpec?.category === 'audio' && tgt !== 'wav')
+  ) {
+    return 'azure_media_worker';
+  }
+
+  // OCR on scanned binary PDFs/DjVu/RAW images or exotic non-browser containers -> Tier 2 CF Container (Tesseract OCR / LibreOffice / Calibre / ImageMagick)
+  if (
+    ocrEnabled &&
+    (src === 'djvu' || src === 'xps' || (src === 'pdf' && tgt === 'docx') || srcSpec?.category === 'image' && !LOCAL_BROWSER_IMAGE_INPUTS.has(src))
+  ) {
+    return 'cf_container';
+  }
+
+  // Local instant Tier 1 Browser/Edge pipelines
+  if (tgt === 'zip') return 'browser_edge';
+  if (srcSpec?.category === 'vz_native' && tgt !== 'mp4' && tgt !== 'webm' && tgt !== 'gif') {
+    return 'browser_edge';
+  }
+  if (src === 'pptx' && ['txt', 'md', 'html', 'pdf', 'docx', 'odt'].includes(tgt)) {
+    return 'browser_edge';
+  }
+  if (src === 'epub' && ['txt', 'md', 'html', 'pdf', 'docx'].includes(tgt)) {
+    return 'browser_edge';
+  }
+  if (LOCAL_BROWSER_DOC_INPUTS.has(src) && !(src === 'pdf' && (tgt === 'png' || tgt === 'jpg' || tgt === 'docx'))) {
+    return inputBytes > 10 * 1024 * 1024 ? 'cf_worker' : 'browser_edge';
+  }
+  if (LOCAL_BROWSER_DATA_INPUTS.has(src) && ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'vzsheet'].includes(tgt)) {
+    return inputBytes > 10 * 1024 * 1024 ? 'cf_worker' : 'browser_edge';
+  }
+  if (LOCAL_BROWSER_IMAGE_INPUTS.has(src) && LOCAL_BROWSER_IMAGE_OUTPUTS.has(tgt) && !(src === 'svg' && tgt === 'txt')) {
+    return 'browser_edge';
+  }
+  if (src === 'zip' && ['json', 'txt', 'html'].includes(tgt)) {
+    return 'browser_edge';
+  }
+  if (LOCAL_BROWSER_AUDIO_INPUTS.has(src) && tgt === 'wav') {
+    return 'browser_edge';
+  }
+
+  // Everything else (Camera RAW, CAD, Fonts, Legacy Office doc/ppt/xls/pages/key/numbers, RAR/7z/TAR, MOBI/AZW, Vector AI/CDR) -> Tier 2 CF Container
+  return 'cf_container';
+}
+
+export interface CategoryMeta {
+  id: FormatCategory;
+  label: { id: string; en: string };
+  summary: { id: string; en: string };
+  commonConversions: CommonConversionPair[];
+}
+
+export const FORMAT_CATEGORIES: CategoryMeta[] = [
+  {
+    id: 'document',
+    label: { id: 'Dokumen', en: 'Documents' },
+    summary: { id: 'Word, PDF, OpenDocument, Markdown, LaTeX & DjVu (OCR)', en: 'Word, PDF, OpenDocument, Markdown, LaTeX & DjVu (OCR)' },
+    commonConversions: [
+      { from: 'pdf', to: 'docx', caption: { id: 'Dokumen Word siap edit (OCR opsional)', en: 'Editable Word document (optional OCR)' } },
+      { from: 'docx', to: 'pdf', caption: { id: 'PDF siap cetak & arsip', en: 'Print-ready PDF' } },
+      { from: 'html', to: 'txt', caption: { id: 'Ekspor teks polos bersih', en: 'Plain text export' } },
+    ],
+  },
+  {
+    id: 'image',
+    label: { id: 'Gambar & RAW', en: 'Images' },
+    summary: { id: 'WebP, AVIF, PNG, JPG, HEIC, PSD & Camera RAW (CR3/NEF/ARW/DNG)', en: 'WebP, AVIF, PNG, JPG, HEIC, PSD & Camera RAW (CR3/NEF/ARW/DNG)' },
+    commonConversions: [
+      { from: 'heic', to: 'jpg', caption: { id: 'Kompatibilitas galeri kamera', en: 'Camera roll compatibility' } },
+      { from: 'png', to: 'webp', caption: { id: 'Optimasi ukuran gambar web', en: 'Smaller web image' } },
+      { from: 'tiff', to: 'webp', caption: { id: 'Kompresi pindaian resolusi tinggi', en: 'Compact high-res scan output' } },
+    ],
+  },
+  {
+    id: 'video',
+    label: { id: 'Video', en: 'Video' },
+    summary: { id: 'MP4, WebM, MOV, MKV, AVI, TS, MXF & produksi media (FFmpeg)', en: 'MP4, WebM, MOV, MKV, AVI, TS, MXF & production media (FFmpeg)' },
+    commonConversions: [
+      { from: 'mov', to: 'mp4', caption: { id: 'Video ramah browser', en: 'Browser-friendly video' } },
+      { from: 'mkv', to: 'webm', caption: { id: 'Pemutaran web ringan', en: 'Web playback' } },
+      { from: 'avi', to: 'mp4', caption: { id: 'Kompatibilitas semua perangkat', en: 'Device compatibility' } },
+    ],
+  },
+  {
+    id: 'audio',
+    label: { id: 'Audio', en: 'Audio' },
+    summary: { id: 'WAV, MP3, FLAC, M4A, AAC, OGG, OPUS & audio profesional', en: 'WAV, MP3, FLAC, M4A, AAC, OGG, OPUS & pro audio' },
+    commonConversions: [
+      { from: 'wav', to: 'mp3', caption: { id: 'Audio terkompresi ringkas', en: 'Compressed audio' } },
+      { from: 'flac', to: 'm4a', caption: { id: 'Pustaka portabel berkualitas tinggi', en: 'Portable lossless library' } },
+      { from: 'oga', to: 'aac', caption: { id: 'Pemutaran perangkat seluler', en: 'Mobile playback' } },
+    ],
+  },
+  {
+    id: 'spreadsheet',
+    label: { id: 'Spreadsheet & Data', en: 'Spreadsheets' },
+    summary: { id: 'XLSX, ODS, CSV, Numbers, XLS + JSON, YAML, TSV, XML', en: 'XLSX, ODS, CSV, Numbers, XLS + JSON, YAML, TSV, XML' },
+    commonConversions: [
+      { from: 'xlsx', to: 'csv', caption: { id: 'Ekspor data tabel universal', en: 'Data export' } },
+      { from: 'ods', to: 'xlsx', caption: { id: 'Alur kerja Excel lintas tim', en: 'Excel workflow' } },
+      { from: 'numbers', to: 'pdf', caption: { id: 'Laporan siap bagikan', en: 'Shareable report' } },
+    ],
+  },
+  {
+    id: 'presentation',
+    label: { id: 'Presentasi (Slide)', en: 'Slides' },
+    summary: { id: 'PPTX, PPT, KEY, ODP, PPSX, DPS (mendukung OCR & ekstrak teks)', en: 'PPTX, PPT, KEY, ODP, PPSX, DPS (OCR & text extraction supported)' },
+    commonConversions: [
+      { from: 'pptx', to: 'pdf', caption: { id: 'Handover dek presentasi', en: 'Deck handoff' } },
+      { from: 'key', to: 'pptx', caption: { id: 'Edit lanjut di PowerPoint', en: 'PowerPoint editing' } },
+      { from: 'odp', to: 'pdf', caption: { id: 'Salinan ulasan siap baca', en: 'Review copy' } },
+    ],
+  },
+  {
+    id: 'ebook',
+    label: { id: 'E-book', en: 'E-books' },
+    summary: { id: 'EPUB, MOBI, AZW3, CBZ, CBR, FB2, CHM & komik digital', en: 'EPUB, MOBI, AZW3, CBZ, CBR, FB2, CHM & digital comics' },
+    commonConversions: [
+      { from: 'epub', to: 'pdf', caption: { id: 'Bacaan tata letak tetap', en: 'Fixed-layout reading' } },
+      { from: 'mobi', to: 'epub', caption: { id: 'Format e-reader modern', en: 'Modern ereader format' } },
+      { from: 'azw', to: 'pdf', caption: { id: 'Arsip dokumen buku digital', en: 'Document archive' } },
+    ],
+  },
+  {
+    id: 'archive',
+    label: { id: 'Arsip', en: 'Archives' },
+    summary: { id: 'ZIP, RAR, 7Z, TAR.GZ, TAR.XZ, ISO, DMG, DEB, RPM & lainnya', en: 'ZIP, RAR, 7Z, TAR.GZ, TAR.XZ, ISO, DMG, DEB, RPM & more' },
+    commonConversions: [
+      { from: 'rar', to: 'zip', caption: { id: 'Arsip standar universal', en: 'Standard archive' } },
+      { from: '7z', to: 'tar', caption: { id: 'Alur kerja server Linux', en: 'Server workflow' } },
+      { from: 'tar.gz', to: 'zip', caption: { id: 'Berbagi lintas desktop', en: 'Desktop sharing' } },
+    ],
+  },
+  {
+    id: 'vector',
+    label: { id: 'Vektor', en: 'Vector' },
+    summary: { id: 'SVG, SVGZ, AI, CDR, EMF, WMF, VSD & CGM', en: 'SVG, SVGZ, AI, CDR, EMF, WMF, VSD & CGM' },
+    commonConversions: [
+      { from: 'svg', to: 'png', caption: { id: 'Pratinjau raster web', en: 'Web preview' } },
+      { from: 'ai', to: 'svg', caption: { id: 'Serah terima aset vektor', en: 'Vector handoff' } },
+      { from: 'eps', to: 'pdf', caption: { id: 'Bukti cetak vektor', en: 'Print proof' } },
+    ],
+  },
+  {
+    id: 'cad',
+    label: { id: 'CAD', en: 'CAD' },
+    summary: { id: 'DWG, DXF & DWF gambar teknik arsitektur/mesin', en: 'DWG, DXF & DWF engineering drawings' },
+    commonConversions: [
+      { from: 'dwg', to: 'dxf', caption: { id: 'Pertukaran CAD lintas perangkat', en: 'CAD interchange' } },
+      { from: 'dxf', to: 'pdf', caption: { id: 'Ulasan gambar teknik', en: 'Review drawing' } },
+      { from: 'dwf', to: 'pdf', caption: { id: 'Distribusi dokumen cetak biru', en: 'Blueprint sharing' } },
+    ],
+  },
+  {
+    id: 'font',
+    label: { id: 'Fon', en: 'Fonts' },
+    summary: { id: 'WOFF2, WOFF, TTF, OTF & EOT untuk web & desktop', en: 'WOFF2, WOFF, TTF, OTF & EOT for web & desktop' },
+    commonConversions: [
+      { from: 'ttf', to: 'woff2', caption: { id: 'Optimasi fon web modern', en: 'Modern web font optimization' } },
+      { from: 'otf', to: 'ttf', caption: { id: 'Kompatibilitas OS & Office', en: 'OS & Office compatibility' } },
+      { from: 'woff', to: 'woff2', caption: { id: 'Kompresi Brotli lebih ringan', en: 'Smaller Brotli font payload' } },
+    ],
+  },
+  {
+    id: 'vz_native',
+    label: { id: 'Paket VZ', en: 'VZ Native' },
+    summary: { id: '17 .vz* Open Package v2 · .vzcite · .vzdesk · .vzbk', en: '17 .vz* Open Package v2 · .vzcite · .vzdesk · .vzbk' },
+    commonConversions: [
+      { from: 'vzdoc', to: 'pdf', caption: { id: 'Ekspor dokumen VZ Docs ke PDF', en: 'VZ Docs export to PDF' } },
+      { from: 'vzsheet', to: 'xlsx', caption: { id: 'Ekspor VZ Sheets ke Excel', en: 'VZ Sheets export to Excel' } },
+      { from: 'vzbk', to: 'zip', caption: { id: 'Bongkar cadangan VZ Builder', en: 'Unpack VZ Builder backup' } },
+    ],
+  },
+];
+
+export interface DynamicSeoMeta {
+  title: string;
+  description: string;
+  canonicalPath: string;
+  sourceExt?: string;
+  targetExt?: string;
+}
+
+/**
+ * Shared SEO route resolver used both by the SPA router and Cloudflare Worker HTMLRewriter
+ * so URLs like /docx-ke-pdf, /tar.gz-ke-zip, or /vzdoc-ke-pdf get rich dynamic <title>, <meta>, and OG tags!
+ */
+export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  const match = cleanPath.match(/^\/([a-z0-9.]+)-(?:ke|to)-([a-z0-9.]+)$/i);
+  if (match) {
+    const src = normalizeExtension(match[1]);
+    const tgt = normalizeExtension(match[2]);
+    const srcSpec = getFormatSpec(src);
+    const tgtSpec = getFormatSpec(tgt);
+    if (srcSpec && tgtSpec) {
+      return {
+        title: `Konversi ${src.toUpperCase()} ke ${tgt.toUpperCase()} Gratis & Cepat · VZ Convert (convert.vz.gay)`,
+        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau Cloudflare Edge dengan OCR opsional dan auto-hapus server 1 jam. Bagian dari ekosistem vz.gay.`,
+        canonicalPath: `/${src}-ke-${tgt}`,
+        sourceExt: src,
+        targetExt: tgt,
+      };
+    }
+  }
+  return {
+    title: 'VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay',
+    description:
+      'Konversi 240+ ekstensi lintas 12 kategori (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon & paket .vz*) dengan dukungan OCR dan retensi server 1 jam di convert.vz.gay.',
+    canonicalPath: '/',
+  };
+}

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="VZ Convert" />
+    <title>VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay</title>
+    <meta
+      name="description"
+      content="Konversi berkas multi-ekstensi cepat di convert.vz.gay untuk dokumen (DOCX, ODT, PDF, MD, HTML, TXT), data (CSV, XLSX, ODS, JSON, YAML), gambar (WebP, AVIF, PNG, JPG, SVG), arsip ZIP, serta paket native .vz* ekosistem vz.gay."
+    />
+    <meta name="theme-color" content="#FAFAFA" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0B0D11" media="(prefers-color-scheme: dark)" />
+    <meta property="og:title" content="VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay" />
+    <meta
+      property="og:description"
+      content="Layanan konversi file multi-ekstensi ekosistem vz.gay dengan pemrosesan cepat sisi-klien & Cloudflare Workers Paid, terintegrasi dengan VZ Desk, VZ Builder, dan VZ Work."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://convert.vz.gay/" />
+    <meta property="og:site_name" content="VZ Convert · convert.vz.gay" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://convert.vz.gay/" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('vz_theme') || 'system';
+          var prefersDark =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = saved === 'dark' || (saved === 'system' && prefersDark);
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#FAFAFA] text-slate-900 dark:bg-[#0B0D11] dark:text-slate-100 antialiased selection:bg-blue-600 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

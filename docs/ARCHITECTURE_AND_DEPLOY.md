@@ -1,0 +1,117 @@
+# Panduan Arsitektur & Deployment — VZ Convert (`convert.vz.gay`)
+
+> **Internal Developer Doc (`/docs/`)** — Hanya untuk tim pengembang internal `galbay` / `vz.gay`. Folder `/docs` tidak di-bundle oleh Vite ke `dist/` saat deploy ke Cloudflare.
+
+---
+
+## 1. Arsitektur 3-Tier (Cloudflare Workers Paid + Modular Containers)
+
+VZ Convert dirancang untuk layanan SaaS publik (`convert.vz.gay`) sekaligus tulang punggung konversi untuk **40+ layanan di bawah ekosistem `*.vz.gay`**.
+
+1. **Tier 1 — Browser WASM/JS & Cloudflare Workers Paid (Edge)**
+   - Menangani konversi ringan (Markdown, HTML, TXT, CSV, TSV, XLSX, ODS, JSON, YAML, XML, PNG/JPG/WebP/SVG, PDF Merge/Split/Watermark, ekstraksi teks PPTX/EPUB, dan 20 paket `.vz*`) langsung di browser atau Edge Worker (limit CPU Workers Paid hingga 300 detik).
+   - **Nol retensi berkas** di server.
+2. **Tier 2 — Cloudflare Containers (Office & Asset/RAW/Archive, Scale-to-Zero `2m`)**
+   - **`OfficeContainer`** (`/containers/office-pdf/Dockerfile`): **`instance_type = "basic"` (1/4 vCPU, 1 GiB RAM, 4 GB Disk)**, `sleepAfter = "2m"`. Menangani LibreOffice headless, Pandoc, DjVuLibre, Poppler, Ghostscript, Tesseract OCR (5 bahasa), OCRmyPDF, Calibre E-book.
+   - **`AssetRawArchiveContainer`** (`/containers/media-raw-archive/Dockerfile`): **`instance_type = "lite"` (1/16 vCPU, 256 MiB RAM, 2 GB Disk)**, `sleepAfter = "2m"`. Menangani ImageMagick (memory policy dibatasi 180 MiB), LibHEIF, LibJXL, LibRaw/dcraw, MuPDF, Inkscape, librsvg2, FontForge/woff2, ezdxf, p7zip + unar + tar/zstd/cabextract/rpm2cpio.
+3. **Tier 3 — Media Worker FFmpeg/SoX/FluidSynth (Native di Cloudflare Containers `MediaFfmpegContainer` atau Eksternal Opsional)**
+   - **`MediaFfmpegContainer`** (`/containers/motion-ffmpeg/Dockerfile`): **`instance_type = "basic"` (1/4 vCPU, 1 GiB RAM, 4 GB Disk)**, `sleepAfter = "2m"`.
+   - **Berjalan Native di Cloudflare Containers**: FFmpeg (`ffmpeg` + `ffprobe`), SoX (`sox` + `libsox-fmt-all`), dan FluidSynth (`fluidsynth`) **100% bisa dan sudah dikonfigurasi langsung di Cloudflare Containers (`MediaFfmpegContainer`)** pada `wrangler.toml`. Anda **tidak wajib** menggunakan Azure/VPS eksternal.
+   - Jika suatu saat Anda ingin mengalihkan beban transcode video ke Azure for Students ($100/12 bln) atau VPS eksternal, cukup isi secret `MEDIA_WORKER_URL`; jika dibiarkan kosong, Worker otomatis memakai `MediaFfmpegContainer` di Cloudflare Containers.
+
+---
+
+## 1B. Audit Lifecycle Container & Kuota Berkas (SSO vs Guest `÷ 4`)
+
+Selaras dengan konfigurasi `github.com/nabhan-rp/vzforum` (`sleepAfter = "2m"`):
+
+1. **Berapa Container yang Dibutuhkan (`create container`)?**
+   - **3 Cloudflare Containers modular** yang dideploy otomatis oleh `wrangler deploy` dari `wrangler.toml` (semuanya *scale-to-zero* 2 menit, $0 biaya saat idle):
+     1. `OfficeContainer` (`instance_type = "basic"`, 1 GiB RAM, 4 GB Disk, `sleepAfter = "2m"`)
+     2. `AssetRawArchiveContainer` (`instance_type = "lite"`, 256 MiB RAM, 2 GB Disk, `sleepAfter = "2m"`)
+     3. `MediaFfmpegContainer` (`instance_type = "basic"`, 1 GiB RAM, 4 GB Disk, `sleepAfter = "2m"`)
+2. **Tabel Kuota Ukuran per 1 Berkas & Batch (Dapat Diubah via Variabel Lingkungan)**:
+   - **Login Galbay SSO (`accounts.vz.gay`)**:
+     - Gambar / Camera RAW / Vektor / CAD / Fon (`MAX_MB_IMAGE_SSO`): **128 MB**
+     - Office / Dokumen / Spreadsheet / Slide / E-book / Paket VZ (`MAX_MB_OFFICE_SSO`): **64 MB**
+     - Arsip Kompresi (`MAX_MB_ARCHIVE_SSO`): **256 MB**
+     - Video & Audio FFmpeg (`MAX_MB_MEDIA_SSO`): **768 MB** *(catatan: dalam satuan MB agar muat di dalam 4 GB Disk Cloudflare Container `basic`)*
+     - Maksimum Berkas per Batch (`MAX_BATCH_FILES_SSO`): **50 berkas**
+   - **Non-Login / Guest Publik (`LOGIN ÷ GUEST_QUOTA_DIVISOR = 4`)**:
+     - Gambar / Camera RAW / Vektor / CAD / Fon: **32 MB**
+     - Office / Dokumen / Spreadsheet / Slide / E-book / Paket VZ: **16 MB**
+     - Arsip Kompresi: **64 MB**
+     - Video & Audio FFmpeg: **192 MB**
+     - Maksimum Berkas per Batch (`MAX_BATCH_FILES_GUEST`): **20 berkas**
+3. **Kapan Container Start & Auto-Sleep (`sleepAfter = '2m'`)?**
+   - Saat tidak ada trafik Tier 2/3, jumlah instance yang berjalan adalah **0 instance (`$0` biaya idle)**.
+   - Ketika pengguna mengunggah semua konversi Tier 1 di browser, **container sama sekali TIDAK dinyalakan**.
+   - Begitu tidak ada request selama **2 menit penuh (120 detik)**, Cloudflare mengirim sinyal `SIGTERM`, mematikan VM kembali ke **0 instance (scale-to-zero)**, dan menghentikan billing detik itu juga.
+
+---
+
+## 2. Sumber Daya Cloudflare yang Dibutuhkan
+
+Pastikan akun Cloudflare menggunakan **Workers Paid Plan ($5/bln)** dan buat resource berikut sebelum menjalankan `wrangler deploy`:
+
+```bash
+# 1. Buat D1 Database (metadata job, rate limit audit, laporan abuse)
+wrangler d1 create vz-convert-db
+
+# 2. Buat KV Namespace (sliding rate limits & short-TTL download tokens)
+wrangler kv namespace create CONVERT_KV
+
+# 3. Buat R2 Bucket sementara (strict 1-hour auto-purge via Cron Trigger)
+wrangler r2 bucket create vz-convert-temp
+# Shared bucket ekosistem (sudah ada dari vzdesk & vzbuilder):
+# - vz-desk-assets
+# - vzbuilder-media
+
+# 4. Buat Cloudflare Queue untuk antrean asinkron Tier 2 & Tier 3
+wrangler queues create vz-convert-jobs
+```
+
+Salin `database_id` dan `kv namespace id` ke `/wrangler.toml`.
+
+---
+
+## 3. Kebijakan Retensi Server Ketat 1 Jam (Ala Smallpdf)
+
+Native R2 Object Lifecycle hanya mendukung granularitas minimum 1 hari (24 jam). Oleh karena itu, retensi ketat **1 jam (3.600 detik)** ditegakkan melalui **Cloudflare Workers Cron Trigger** yang sudah terpasang di `wrangler.toml`:
+
+```toml
+[triggers]
+crons = ["*/15 * * * *"]
+```
+
+Handler `scheduled()` di `/cloudflare/worker-convert.ts` berjalan tiap 15 menit untuk:
+1. Menghapus semua objek di bucket `CONVERT_TEMP_R2` dengan prefix `temp/` yang usianya `> 3600` detik.
+2. Membersihkan kolom `r2_output_key` pada baris D1 `conversion_jobs` yang telah melewati `expires_at`.
+
+---
+
+## 4. Konfigurasi Secrets (`wrangler secret put`)
+
+Jangan pernah menyimpan secret di `wrangler.toml` atau kode frontend:
+
+```bash
+wrangler secret put VZ_ECOSYSTEM_SHARED_SECRET
+wrangler secret put AUTH0_AUDIENCE
+wrangler secret put MEDIA_WORKER_URL          # https://vz-ffmpeg.<region>.azurecontainerapps.io
+wrangler secret put MEDIA_WORKER_SECRET
+wrangler secret put CALLBACK_HMAC_SECRET
+# Opsional (hanya jika ingin fallback ke CloudConvert API v2 untuk format langka .pages/.key/.dwg):
+# wrangler secret put CLOUDCONVERT_API_KEY
+```
+
+---
+
+## 5. Build & Deploy ke Cloudflare
+
+```bash
+npm ci
+npm run build
+wrangler deploy
+```
+
+> Folder `/docs/`, `/containers/`, dan `/cloudflare/` tidak pernah masuk ke bundle statis `dist/` yang dilayani ke browser publik.

@@ -1,0 +1,620 @@
+/**
+ * VZ Convert (convert.vz.gay) — Cloudflare Workers Paid Production Entrypoint.
+ * Exports:
+ *  - default { fetch, queue } : Static SPA + HTMLRewriter Dynamic SEO + REST v1 API + Queue consumer
+ *  - ConverterRPC             : Zero-latency Service Binding RPC for desk.vz.gay & builder.vz.gay
+ *  - ConvertJobTrackerDO      : Durable Object for real-time job status coordination
+ *  - OfficeContainer          : Cloudflare Container binding (LibreOffice + ImageMagick + Poppler)
+ *
+ * NOTE: Designed for Wrangler deployment (`npx wrangler deploy`). Uses self-contained ambient types
+ * so the local Vite TypeScript build compiles cleanly without requiring @cloudflare/workers-types.
+ */
+import {
+  getFormatSpec,
+  normalizeExtension,
+  resolveDynamicSeoMeta,
+  resolveExecutionTier,
+} from '../src/data/formats';
+import type { EcosystemSourceApp, ServerConversionJob } from '../src/types/converter';
+import {
+  isAllowedVzOrigin,
+  sanitizeR2ObjectKey,
+  timingSafeStringEqual,
+  validateConfiguredMediaWorkerUrl,
+  verifyGalbayBearerToken,
+  verifyHmacSha256Hex,
+} from '../src/utils/auth0Verify';
+import {
+  resolveQuotaPolicy,
+  validateFileAgainstQuota,
+} from '../src/utils/quotaConfig';
+
+interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  all<T = Record<string, unknown>>(): Promise<{ results?: T[] }>;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<{ success: boolean }>;
+}
+
+interface D1DatabaseLike {
+  prepare(sql: string): D1PreparedStatementLike;
+  exec(sql: string): Promise<unknown>;
+}
+
+interface KVNamespaceLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>;
+}
+
+interface R2BucketLike {
+  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; size: number } | null>;
+  put(key: string, value: ArrayBuffer | Uint8Array | string, opts?: Record<string, unknown>): Promise<unknown>;
+  list?(opts?: { prefix?: string; cursor?: string }): Promise<{ objects: Array<{ key: string; uploaded: Date }>; truncated: boolean; cursor?: string }>;
+  delete?(keys: string | string[]): Promise<void>;
+}
+
+interface QueueLike<T = unknown> {
+  send(message: T): Promise<void>;
+}
+
+interface DurableObjectNamespaceLike {
+  idFromName(name: string): unknown;
+  get(id: unknown): { fetch(input: Request | string, init?: RequestInit): Promise<Response> };
+}
+
+export interface CfConvertEnv {
+  ASSETS: { fetch(req: Request): Promise<Response> };
+  CONVERT_DB: D1DatabaseLike;
+  CONVERT_KV: KVNamespaceLike;
+  CONVERT_TEMP_R2: R2BucketLike;
+  DESK_R2?: R2BucketLike;
+  BUILDER_MEDIA_R2?: R2BucketLike;
+  CONVERT_QUEUE?: QueueLike<QueueJobMessage>;
+  JOB_TRACKER_DO?: DurableObjectNamespaceLike;
+  OFFICE_CONTAINER?: DurableObjectNamespaceLike;
+  ASSET_CONTAINER?: DurableObjectNamespaceLike;
+  MEDIA_CONTAINER?: DurableObjectNamespaceLike;
+  APP_URL?: string;
+  AUTH0_DOMAIN?: string;
+  AUTH0_CLIENT_ID?: string;
+  AUTH0_AUDIENCE?: string;
+  TEMP_RETENTION_SECONDS?: string;
+  MAX_MB_IMAGE_SSO?: string;
+  MAX_MB_OFFICE_SSO?: string;
+  MAX_MB_ARCHIVE_SSO?: string;
+  MAX_MB_MEDIA_SSO?: string;
+  GUEST_QUOTA_DIVISOR?: string;
+  MAX_BATCH_FILES_GUEST?: string;
+  MAX_BATCH_FILES_SSO?: string;
+  MEDIA_WORKER_URL?: string;
+  MEDIA_WORKER_SECRET?: string;
+  CALLBACK_HMAC_SECRET?: string;
+  VZ_ECOSYSTEM_SHARED_SECRET?: string;
+  CLOUDCONVERT_API_KEY?: string;
+}
+
+interface QueueJobMessage {
+  jobId: string;
+  sourceApp: EcosystemSourceApp;
+  sourceFormat: string;
+  targetFormat: string;
+  r2InputKey: string | null;
+  r2OutputKey: string | null;
+  executionTier: ServerConversionJob['executionTier'];
+}
+
+let ddlInitialized = false;
+
+async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
+  if (ddlInitialized) return;
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS conversion_jobs (
+      id TEXT PRIMARY KEY,
+      source_app TEXT NOT NULL DEFAULT 'portal',
+      actor_email TEXT,
+      input_file_name TEXT NOT NULL,
+      source_format TEXT NOT NULL,
+      target_format TEXT NOT NULL,
+      input_bytes INTEGER NOT NULL DEFAULT 0,
+      output_bytes INTEGER,
+      execution_tier TEXT NOT NULL DEFAULT 'browser_edge',
+      status TEXT NOT NULL DEFAULT 'queued',
+      r2_input_key TEXT,
+      r2_output_key TEXT,
+      duration_ms INTEGER,
+      notes TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS abuse_reports (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      reporter_email TEXT NOT NULL,
+      reference_url TEXT,
+      details TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+  ddlInitialized = true;
+}
+
+function buildCorsHeaders(origin: string | null): Headers {
+  const headers = new Headers({
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  });
+  if (origin && isAllowedVzOrigin(origin, false)) {
+    headers.set('Access-Control-Allow-Origin', origin);
+    headers.set('Vary', 'Origin');
+    headers.set('Access-Control-Allow-Credentials', 'true');
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature');
+  }
+  return headers;
+}
+
+function jsonResponse(payload: unknown, status: number, origin: string | null): Response {
+  const headers = buildCorsHeaders(origin);
+  headers.set('Content-Type', 'application/json; charset=utf-8');
+  return new Response(JSON.stringify(payload), { status, headers });
+}
+
+function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
+  return {
+    id: String(row.id),
+    sourceApp: (row.source_app as EcosystemSourceApp) || 'portal',
+    actorEmail: row.actor_email ? String(row.actor_email) : null,
+    inputFileName: String(row.input_file_name),
+    sourceFormat: String(row.source_format),
+    targetFormat: String(row.target_format),
+    inputBytes: Number(row.input_bytes || 0),
+    outputBytes: row.output_bytes === null || row.output_bytes === undefined ? null : Number(row.output_bytes),
+    executionTier: (row.execution_tier as ServerConversionJob['executionTier']) || 'browser_edge',
+    status: (row.status as ServerConversionJob['status']) || 'queued',
+    r2InputKey: row.r2_input_key ? String(row.r2_input_key) : null,
+    r2OutputKey: row.r2_output_key ? String(row.r2_output_key) : null,
+    durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
+    notes: row.notes ? String(row.notes) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+/**
+ * Service Binding RPC Class for zero-latency calls from desk.vz.gay (React) and builder.vz.gay (Next.js).
+ */
+export class ConverterRPC {
+  private readonly env: CfConvertEnv;
+  constructor(_ctx: unknown, env: CfConvertEnv) {
+    this.env = env;
+  }
+
+  async enqueueEcosystemJob(params: {
+    sourceApp: EcosystemSourceApp;
+    actorEmail?: string | null;
+    inputFileName: string;
+    sourceFormat: string;
+    targetFormat: string;
+    inputBytes?: number;
+    r2InputKey?: string | null;
+  }): Promise<ServerConversionJob> {
+    await ensureD1Schema(this.env.CONVERT_DB);
+    const src = normalizeExtension(params.sourceFormat);
+    const tgt = normalizeExtension(params.targetFormat);
+    const safeR2Key = sanitizeR2ObjectKey(params.r2InputKey);
+    const tier = resolveExecutionTier(src, tgt, params.inputBytes || 0);
+    const id = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    const now = new Date().toISOString();
+    const r2OutputKey = `temp/${id}/${params.inputFileName.replace(/\.[^/.]+$/, '')}.${tgt}`;
+
+    await this.env.CONVERT_DB.prepare(
+      `INSERT INTO conversion_jobs
+       (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, r2_input_key, r2_output_key, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        id,
+        params.sourceApp,
+        params.actorEmail || null,
+        params.inputFileName.slice(0, 180),
+        src,
+        tgt,
+        Math.max(0, Number(params.inputBytes || 0)),
+        tier,
+        'queued',
+        safeR2Key,
+        r2OutputKey,
+        `Diterima via Cloudflare Service Binding RPC (${params.sourceApp})`,
+        now,
+        now
+      )
+      .run();
+
+    if (this.env.CONVERT_QUEUE) {
+      await this.env.CONVERT_QUEUE.send({
+        jobId: id,
+        sourceApp: params.sourceApp,
+        sourceFormat: src,
+        targetFormat: tgt,
+        r2InputKey: safeR2Key,
+        r2OutputKey,
+        executionTier: tier,
+      });
+    }
+
+    return {
+      id,
+      sourceApp: params.sourceApp,
+      actorEmail: params.actorEmail || null,
+      inputFileName: params.inputFileName,
+      sourceFormat: src,
+      targetFormat: tgt,
+      inputBytes: params.inputBytes || 0,
+      outputBytes: null,
+      executionTier: tier,
+      status: 'queued',
+      r2InputKey: safeR2Key,
+      r2OutputKey,
+      durationMs: null,
+      notes: `Diterima via Cloudflare Service Binding RPC (${params.sourceApp})`,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+}
+
+/**
+ * Durable Object coordinating real-time progress updates per job ID.
+ */
+export class ConvertJobTrackerDO {
+  private progress = 0;
+  private status = 'queued';
+
+  async fetch(request: Request): Promise<Response> {
+    if (request.method === 'POST') {
+      const body = (await request.json()) as { progress?: number; status?: string };
+      if (typeof body.progress === 'number') this.progress = body.progress;
+      if (typeof body.status === 'string') this.status = body.status;
+    }
+    return new Response(JSON.stringify({ status: this.status, progress: this.progress }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+}
+
+/**
+ * Cloudflare Container 1 (`instance_type = "basic"`, 1/4 vCPU, 1 GiB RAM, 4 GB Disk):
+ * Handles LibreOffice headless, Pandoc, DjVu, Poppler, Ghostscript, Tesseract OCR (5 langs), OCRmyPDF, and Calibre E-book.
+ * Scales to zero after 2 minutes of inactivity (`sleepAfter = '2m'`), matching vzforum's idle auto-sleep policy.
+ */
+export class OfficeContainer {
+  defaultPort = 8080;
+  sleepAfter = '2m';
+}
+
+/**
+ * Cloudflare Container 2 (`instance_type = "lite"`, 1/16 vCPU, 256 MiB RAM, 2 GB Disk):
+ * Handles ImageMagick (capped at 180MiB), LibRaw/dcraw, LibHEIF, LibJXL, MuPDF, Inkscape, librsvg2, FontForge/woff2, ezdxf, and 39 archive formats (7z/unar/tar/zstd).
+ * Scales to zero after 2 minutes of inactivity (`sleepAfter = '2m'`).
+ */
+export class AssetRawArchiveContainer {
+  defaultPort = 8082;
+  sleepAfter = '2m';
+}
+
+/**
+ * Cloudflare Container 3 (Optional fallback when migrating off Azure Container Apps / VPS `MEDIA_WORKER_URL`):
+ * Handles FFmpeg, SoX, and FluidSynth (`instance_type = "basic"`, 1 GiB RAM, `sleepAfter = '2m'`).
+ */
+export class MediaFfmpegContainer {
+  defaultPort = 8081;
+  sleepAfter = '2m';
+}
+
+export default {
+  async fetch(request: Request, env: CfConvertEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const origin = request.headers.get('Origin');
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: buildCorsHeaders(origin) });
+    }
+
+    if (url.pathname === '/api/health') {
+      return jsonResponse(
+        {
+          ok: true,
+          service: 'vz-converter',
+          domain: 'convert.vz.gay',
+          version: 'v0.1.0-dev',
+          runtime: 'cloudflare-workers-paid',
+        },
+        200,
+        origin
+      );
+    }
+
+    if (url.pathname === '/api/v1/capabilities') {
+      const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+      return jsonResponse(
+        {
+          service: 'vz-converter',
+          domain: 'convert.vz.gay',
+          version: 'v0.2.0-dev',
+          runtime: 'cloudflare-workers-paid',
+          tiers: {
+            tier1EdgeWasm: { enabled: true, maxInputMb: 32, cpuLimitSec: 30 },
+            tier2CfContainer: {
+              enabled: true,
+              engines: [
+                'OfficeContainer (basic 1 GiB · LibreOffice + Tesseract OCR + Calibre)',
+                'AssetRawArchiveContainer (lite 256 MiB · ImageMagick 180MiB + LibRaw + 7z/unar)',
+              ],
+              configured: Boolean(env.OFFICE_CONTAINER || env.ASSET_CONTAINER),
+            },
+            tier3MediaWorker: {
+              enabled: true,
+              configured: Boolean(env.MEDIA_CONTAINER || mediaUrl),
+              provider: mediaUrl
+                ? `External HTTP Worker (${mediaUrl.hostname})`
+                : 'Cloudflare Container Native (MediaFfmpegContainer · basic 1 GiB · FFmpeg + SoX)',
+            },
+          },
+          bindings: {
+            d1: Boolean(env.CONVERT_DB),
+            r2: Boolean(env.CONVERT_TEMP_R2),
+            kv: Boolean(env.CONVERT_KV),
+            queues: Boolean(env.CONVERT_QUEUE),
+            durableObjects: Boolean(env.JOB_TRACKER_DO),
+            serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
+          },
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Configured: Boolean(env.AUTH0_DOMAIN),
+        },
+        200,
+        origin
+      );
+    }
+
+    if (url.pathname === '/api/auth/session') {
+      const user = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
+        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: env.AUTH0_AUDIENCE,
+        allowLocalDevFallback: false,
+      });
+      return jsonResponse({ ...user, auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay' }, 200, origin);
+    }
+
+    if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
+      await ensureD1Schema(env.CONVERT_DB);
+      const { results } = await env.CONVERT_DB.prepare(
+        'SELECT * FROM conversion_jobs ORDER BY created_at DESC LIMIT 100'
+      ).all();
+      const jobs = (results || []).map(mapDbRowToJob);
+      return jsonResponse({ jobs, total: jobs.length }, 200, origin);
+    }
+
+    if (url.pathname === '/api/v1/convert/jobs' && request.method === 'POST') {
+      await ensureD1Schema(env.CONVERT_DB);
+      const body = (await request.json()) as Record<string, unknown>;
+      const src = normalizeExtension(String(body.sourceFormat || ''));
+      const tgt = normalizeExtension(String(body.targetFormat || ''));
+      if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
+        return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
+      }
+
+      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
+        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: env.AUTH0_AUDIENCE,
+        allowLocalDevFallback: false,
+      });
+
+      const inputFileName = String(body.inputFileName || `document.${src}`);
+      const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+      const policy = resolveQuotaPolicy({
+        MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
+        MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
+        MAX_MB_ARCHIVE_SSO: env.MAX_MB_ARCHIVE_SSO,
+        MAX_MB_MEDIA_SSO: env.MAX_MB_MEDIA_SSO,
+        GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
+      });
+      const quotaCheck = validateFileAgainstQuota(
+        inputFileName,
+        inputBytes,
+        session.isAuthenticated,
+        policy
+      );
+      if (!quotaCheck.allowed) {
+        return jsonResponse({ error: quotaCheck.reasonId }, 413, origin);
+      }
+
+      const rpc = new ConverterRPC(null, env);
+      const job = await rpc.enqueueEcosystemJob({
+        sourceApp: (String(body.sourceApp || 'portal') as EcosystemSourceApp),
+        actorEmail: session.email,
+        inputFileName,
+        sourceFormat: src,
+        targetFormat: tgt,
+        inputBytes,
+        r2InputKey: typeof body.r2InputKey === 'string' ? body.r2InputKey : null,
+      });
+      return jsonResponse({ job }, 202, origin);
+    }
+
+    if (url.pathname === '/api/v1/callbacks/media-worker' && request.method === 'POST') {
+      const rawText = await request.text();
+      const sig = request.headers.get('X-VZ-Signature') || '';
+      const auth = request.headers.get('Authorization') || '';
+      let ok = false;
+      if (env.CALLBACK_HMAC_SECRET && sig) {
+        ok = await verifyHmacSha256Hex(env.CALLBACK_HMAC_SECRET, rawText, sig);
+      } else if (env.MEDIA_WORKER_SECRET && auth.startsWith('Bearer ')) {
+        ok = await timingSafeStringEqual(env.MEDIA_WORKER_SECRET, auth.slice(7).trim());
+      }
+      if (!ok) {
+        return jsonResponse({ error: 'Unauthorized callback signature.' }, 401, origin);
+      }
+      await ensureD1Schema(env.CONVERT_DB);
+      const payload = JSON.parse(rawText) as {
+        jobId: string;
+        status?: string;
+        outputBytes?: number;
+        durationMs?: number;
+        notes?: string;
+      };
+      await env.CONVERT_DB.prepare(
+        'UPDATE conversion_jobs SET status = ?, output_bytes = ?, duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
+      )
+        .bind(
+          payload.status === 'failed' ? 'failed' : 'completed',
+          payload.outputBytes ?? null,
+          payload.durationMs ?? null,
+          payload.notes ?? 'Selesai oleh Media Worker FFmpeg',
+          new Date().toISOString(),
+          payload.jobId
+        )
+        .run();
+      return jsonResponse({ ok: true, jobId: payload.jobId }, 200, origin);
+    }
+
+    // Serve Vite SPA assets & apply Cloudflare HTMLRewriter for dynamic format-pair SEO (`/<src>-ke-<tgt>`)
+    const assetResponse = await env.ASSETS.fetch(request);
+    const contentType = assetResponse.headers.get('Content-Type') || '';
+    if (contentType.includes('text/html')) {
+      const seo = resolveDynamicSeoMeta(url.pathname);
+      const HTMLRewriterCtor = (globalThis as unknown as {
+        HTMLRewriter?: new () => {
+          on(selector: string, handlers: Record<string, (el: { setInnerContent(s: string): void; setAttribute(k: string, v: string): void }) => void>): unknown;
+          transform(res: Response): Response;
+        };
+      }).HTMLRewriter;
+      if (HTMLRewriterCtor) {
+        const rewriter = new HTMLRewriterCtor();
+        rewriter.on('title', {
+          element(el) {
+            el.setInnerContent(seo.title);
+          },
+        });
+        rewriter.on('meta[name="description"]', {
+          element(el) {
+            el.setAttribute('content', seo.description);
+          },
+        });
+        rewriter.on('meta[property="og:title"]', {
+          element(el) {
+            el.setAttribute('content', seo.title);
+          },
+        });
+        rewriter.on('meta[property="og:description"]', {
+          element(el) {
+            el.setAttribute('content', seo.description);
+          },
+        });
+        return rewriter.transform(assetResponse);
+      }
+    }
+    return assetResponse;
+  },
+
+  async queue(batch: { messages: Array<{ body: QueueJobMessage; ack(): void; retry(): void }> }, env: CfConvertEnv) {
+    await ensureD1Schema(env.CONVERT_DB);
+    const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+
+    for (const msg of batch.messages) {
+      const job = msg.body;
+      try {
+        if (job.executionTier === 'azure_media_worker') {
+          if (mediaUrl && env.MEDIA_WORKER_SECRET) {
+            const endpoint = new URL('/transcode', mediaUrl);
+            await fetch(endpoint.toString(), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
+              },
+              body: JSON.stringify({
+                ...job,
+                callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
+              }),
+            });
+            await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?')
+              .bind('offloaded', new Date().toISOString(), job.jobId)
+              .run();
+          } else if (env.MEDIA_CONTAINER) {
+            // Native Cloudflare Container execution (`MediaFfmpegContainer` · basic 1 GiB · sleepAfter = 2m)
+            const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName('media-ffmpeg-pool-1'));
+            await mediaStub.fetch('http://container/transcode', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(job),
+            });
+            await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?')
+              .bind('completed', new Date().toISOString(), job.jobId)
+              .run();
+          }
+        } else if (job.executionTier === 'cf_container' && (env.OFFICE_CONTAINER || env.ASSET_CONTAINER)) {
+          const spec = getFormatSpec(job.sourceFormat);
+          const isLightweightAssetContainerCategory =
+            spec?.category === 'image' ||
+            spec?.category === 'vector' ||
+            spec?.category === 'cad' ||
+            spec?.category === 'font' ||
+            spec?.category === 'archive';
+          const targetNamespace =
+            isLightweightAssetContainerCategory && env.ASSET_CONTAINER
+              ? env.ASSET_CONTAINER
+              : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
+          const poolName = isLightweightAssetContainerCategory ? 'asset-lite-pool-1' : 'office-basic-pool-1';
+          const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
+          await containerStub.fetch('http://container/convert', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(job),
+          });
+          await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?')
+            .bind('completed', new Date().toISOString(), job.jobId)
+            .run();
+        }
+        msg.ack();
+      } catch {
+        msg.retry();
+      }
+    }
+  },
+
+  /**
+   * Cron Trigger (runs every 15 minutes via wrangler.toml) enforcing strict 1-hour
+   * server temporary file deletion (Smallpdf-style) on `vz-convert-temp` R2 bucket.
+   */
+  async scheduled(_controller: { cron: string; scheduledTime: number }, env: CfConvertEnv) {
+    const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || 3600));
+    const cutoffMs = Date.now() - retentionSeconds * 1000;
+
+    if (env.CONVERT_TEMP_R2.list && env.CONVERT_TEMP_R2.delete) {
+      let cursor: string | undefined;
+      do {
+        const listed = await env.CONVERT_TEMP_R2.list({ prefix: 'temp/', cursor });
+        const expiredKeys = listed.objects
+          .filter((obj) => new Date(obj.uploaded).getTime() < cutoffMs)
+          .map((obj) => obj.key);
+        if (expiredKeys.length > 0) {
+          await env.CONVERT_TEMP_R2.delete(expiredKeys);
+        }
+        cursor = listed.truncated ? listed.cursor : undefined;
+      } while (cursor);
+    }
+
+    if (env.CONVERT_DB) {
+      await ensureD1Schema(env.CONVERT_DB);
+      const cutoffIso = new Date(cutoffMs).toISOString();
+      await env.CONVERT_DB.prepare(
+        `UPDATE conversion_jobs
+         SET r2_output_key = NULL, updated_at = ?
+         WHERE r2_output_key IS NOT NULL AND created_at < ?`
+      )
+        .bind(new Date().toISOString(), cutoffIso)
+        .run();
+    }
+  },
+};

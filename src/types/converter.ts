@@ -1,0 +1,203 @@
+export type Language = 'id' | 'en';
+export type ThemeMode = 'light' | 'dark';
+
+export type AppView =
+  | 'converter'
+  | 'pdf-studio'
+  | 'vz-package'
+  | 'jobs'
+  | 'ecosystem'
+  | 'legal';
+
+export type FormatCategory =
+  | 'document'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'spreadsheet'
+  | 'presentation'
+  | 'ebook'
+  | 'archive'
+  | 'vector'
+  | 'cad'
+  | 'font'
+  | 'vz_native';
+
+export type ExecutionTier =
+  | 'browser_edge'
+  | 'cf_worker'
+  | 'cf_container'
+  | 'azure_media_worker';
+
+export type EcosystemSourceApp =
+  | 'portal'
+  | 'vz-desk'
+  | 'vz-builder'
+  | 'vz-work'
+  | 'vz-files';
+
+export type JobStatus =
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'offloaded'
+  | 'failed';
+
+export type OcrLanguageCode = 'ind+eng' | 'ind' | 'eng' | 'jpn' | 'ara' | 'chi_sim';
+export type OcrMode = 'extract_text' | 'searchable_pdf';
+
+export interface FileFormatSpec {
+  ext: string; // lowercase without leading dot, e.g. 'docx', 'tar.gz', 'vzdoc'
+  label: string;
+  mimeType: string;
+  category: FormatCategory;
+  description: { id: string; en: string };
+  supportsInput: boolean;
+  supportsOutput: boolean;
+  supportsOcr?: boolean;
+  vzSubdomain?: string;
+}
+
+export interface CommonConversionPair {
+  from: string;
+  to: string;
+  caption: { id: string; en: string };
+}
+
+export interface ConversionOptions {
+  // OCR options (PDF, PPT/PPTX, DjVu, Images)
+  ocrEnabled?: boolean;
+  ocrLanguage?: OcrLanguageCode;
+  ocrMode?: OcrMode;
+  // Image options
+  quality?: number; // 10 - 100
+  maxWidth?: number; // optional resize max width px
+  maxHeight?: number; // optional resize max height px
+  stripMetadata?: boolean;
+  backgroundHex?: string; // for JPG/BMP flattening from PNG/SVG
+  // Data / Spreadsheet options
+  delimiter?: ',' | ';' | '\t';
+  prettyJson?: boolean;
+  sheetName?: string;
+  // Document / PDF options
+  pageSize?: 'A4' | 'Letter';
+  pdfTitle?: string;
+  pdfWatermark?: string;
+  pdfRotation?: 0 | 90 | 180 | 270;
+  // Audio options
+  sampleRate?: 22050 | 44100 | 48000;
+  mono?: boolean;
+  // Packaging options
+  vzDocTitle?: string;
+  vzAuthor?: string;
+}
+
+export interface ConversionResultPayload {
+  blob: Blob;
+  outputFileName: string;
+  outputMime: string;
+  outputBytes: number;
+  durationMs: number;
+  tier: ExecutionTier;
+  ocrApplied?: boolean;
+  notes?: string;
+  previewText?: string;
+  previewDataUrl?: string;
+  sha256?: string;
+}
+
+export interface ConversionQueueItem {
+  id: string;
+  file: File;
+  sourceExt: string;
+  targetExt: string;
+  status: 'ready' | 'converting' | 'completed' | 'offloaded' | 'error';
+  progress: number;
+  tier: ExecutionTier;
+  options: ConversionOptions;
+  result?: ConversionResultPayload;
+  remoteJobId?: string;
+  error?: string;
+}
+
+export interface ServerConversionJob {
+  id: string;
+  sourceApp: EcosystemSourceApp;
+  actorEmail: string | null;
+  inputFileName: string;
+  sourceFormat: string;
+  targetFormat: string;
+  inputBytes: number;
+  outputBytes: number | null;
+  executionTier: ExecutionTier;
+  status: JobStatus;
+  ocrEnabled?: boolean;
+  ocrLanguage?: OcrLanguageCode | null;
+  r2InputKey: string | null;
+  r2OutputKey: string | null;
+  durationMs: number | null;
+  notes: string | null;
+  expiresAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VzPackageEntryInfo {
+  path: string;
+  sizeBytes: number;
+  isDirectory: boolean;
+}
+
+export interface VzPackageInspection {
+  fileName: string;
+  extension: string;
+  packageKind: 'vz-open-package-v2' | 'vz-shortcut-v1' | 'vz-builder-backup' | 'standard-zip';
+  mimeType: string;
+  schemaVersion: string | null;
+  docTitle: string;
+  appName: string;
+  subdomain: string | null;
+  sha256: string;
+  totalBytes: number;
+  entries: VzPackageEntryInfo[];
+  manifestRaw: Record<string, unknown> | null;
+  contentPreview: string;
+  extractedMarkdown: string;
+  extractedRows: string[][] | null;
+}
+
+export interface AuthSessionUser {
+  isAuthenticated: boolean;
+  sub?: string | null;
+  email: string | null;
+  name: string | null;
+  provider: 'auth0' | 'guest';
+  authMethod: 'jwt-jwks' | 'userinfo' | 'local-dev-fallback' | 'guest';
+}
+
+export interface SystemCapabilitiesResponse {
+  service: string;
+  domain: string;
+  version: string;
+  runtime: 'node-express-dev' | 'cloudflare-workers-paid';
+  retentionMinutes: number;
+  totalFormats: number;
+  totalCategories: number;
+  tiers: {
+    tier1EdgeWasm: { enabled: boolean; maxInputMb: number; cpuLimitSec: number };
+    tier2CfContainer: { enabled: boolean; engines: string[]; ocrEngines: string[]; configured: boolean };
+    tier3MediaWorker: { enabled: boolean; configured: boolean; provider: string };
+    optionalCloudConvertApi: { configured: boolean; freeCreditsPerDay: number; paidStartUsd: number };
+  };
+  bindings: {
+    d1: boolean;
+    r2: boolean;
+    kv: boolean;
+    queues: boolean;
+    durableObjects: boolean;
+    cronRetentionCleanup: string;
+    serviceBindings: string[];
+  };
+  auth0Domain: string;
+  auth0Configured: boolean;
+}
