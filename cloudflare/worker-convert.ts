@@ -29,6 +29,7 @@ import type {
 } from '../src/types/converter';
 import {
   buildContentSecurityPolicyHeader,
+  buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
   evictSessionCacheByBearer,
   isAllowedVzOrigin,
@@ -376,64 +377,27 @@ async function persistWorkerCircuitToKv(
 
 let ddlInitialized = false;
 
+const D1_SCHEMA_STATEMENTS: readonly string[] = [
+  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE TABLE IF NOT EXISTS abuse_reports (id TEXT PRIMARY KEY, category TEXT NOT NULL, reporter_email TEXT NOT NULL, reference_url TEXT, details TEXT NOT NULL, created_at TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS shared_files (token TEXT PRIMARY KEY, job_id TEXT, actor_email TEXT, file_name TEXT NOT NULL, source_format TEXT, target_format TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT, r2_key TEXT NOT NULL, revoke_hash TEXT NOT NULL, downloads_count INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER NOT NULL DEFAULT 10800, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)',
+];
+
+const D1_MIGRATION_STATEMENTS: readonly string[] = [
+  'ALTER TABLE conversion_jobs ADD COLUMN ocr_enabled INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE conversion_jobs ADD COLUMN ocr_language TEXT',
+  'ALTER TABLE conversion_jobs ADD COLUMN expires_at TEXT',
+];
+
 async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
   if (ddlInitialized) return;
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS conversion_jobs (
-      id TEXT PRIMARY KEY,
-      source_app TEXT NOT NULL DEFAULT 'portal',
-      actor_email TEXT,
-      input_file_name TEXT NOT NULL,
-      source_format TEXT NOT NULL,
-      target_format TEXT NOT NULL,
-      input_bytes INTEGER NOT NULL DEFAULT 0,
-      output_bytes INTEGER,
-      execution_tier TEXT NOT NULL DEFAULT 'browser_edge',
-      status TEXT NOT NULL DEFAULT 'queued',
-      ocr_enabled INTEGER NOT NULL DEFAULT 0,
-      ocr_language TEXT,
-      r2_input_key TEXT,
-      r2_output_key TEXT,
-      duration_ms INTEGER,
-      notes TEXT,
-      expires_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS abuse_reports (
-      id TEXT PRIMARY KEY,
-      category TEXT NOT NULL,
-      reporter_email TEXT NOT NULL,
-      reference_url TEXT,
-      details TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS shared_files (
-      token TEXT PRIMARY KEY,
-      job_id TEXT,
-      actor_email TEXT,
-      file_name TEXT NOT NULL,
-      source_format TEXT,
-      target_format TEXT,
-      mime_type TEXT NOT NULL,
-      size_bytes INTEGER NOT NULL DEFAULT 0,
-      sha256 TEXT,
-      r2_key TEXT NOT NULL,
-      revoke_hash TEXT NOT NULL,
-      downloads_count INTEGER NOT NULL DEFAULT 0,
-      retention_seconds INTEGER NOT NULL DEFAULT 10800,
-      created_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL
-    );
-  `);
+  for (const sql of D1_SCHEMA_STATEMENTS) {
+    await db.prepare(sql).run();
+  }
   // Non-fatal schema migration for databases provisioned before ocr/expires columns existed
-  for (const alterSql of [
-    'ALTER TABLE conversion_jobs ADD COLUMN ocr_enabled INTEGER NOT NULL DEFAULT 0',
-    'ALTER TABLE conversion_jobs ADD COLUMN ocr_language TEXT',
-    'ALTER TABLE conversion_jobs ADD COLUMN expires_at TEXT',
-  ]) {
+  for (const alterSql of D1_MIGRATION_STATEMENTS) {
     try {
-      await db.exec(alterSql);
+      await db.prepare(alterSql).run();
     } catch {
       // Column already exists
     }
@@ -602,6 +566,7 @@ function canActorAccessJob(
 async function enqueueConversionJobRecord(
   env: CfConvertEnv,
   params: {
+    jobIdOverride?: string;
     sourceApp: EcosystemSourceApp;
     actorEmail?: string | null;
     inputFileName: string;
@@ -628,7 +593,10 @@ async function enqueueConversionJobRecord(
         : null;
   const inputBytes = Math.max(0, Math.min(Number(params.inputBytes || 0), 2 * 1024 * 1024 * 1024));
   const tier = resolveExecutionTier(src, tgt, inputBytes, ocrEnabled);
-  const id = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  const id =
+    params.jobIdOverride && /^vzc_[a-zA-Z0-9_-]{6,32}$/.test(params.jobIdOverride)
+      ? params.jobIdOverride
+      : `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const now = new Date().toISOString();
   const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
   const expiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
@@ -870,11 +838,12 @@ export class SpecializedNicheContainer extends BaseVzContainer {
   readonly defaultPort = 8083;
 }
 
-export default {
-  async fetch(request: Request, env: CfConvertEnv): Promise<Response> {
-    const url = new URL(request.url);
-    const origin = request.headers.get('Origin');
-
+async function handleWorkerFetch(
+  request: Request,
+  env: CfConvertEnv,
+  url: URL,
+  origin: string | null
+): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: buildSecurityHeaders(origin, true) });
     }
@@ -1246,6 +1215,54 @@ export default {
       return jsonResponse({ jobs, total: jobs.length }, 200, origin);
     }
 
+    // ── Download Completed Cloud Job Output (Strict Ownership Enforcement) ──
+    const downloadJobMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})\/download$/);
+    if (downloadJobMatch && request.method === 'GET') {
+      const jobId = downloadJobMatch[1];
+      await ensureD1Schema(env.CONVERT_DB);
+      const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jobId).first();
+      if (!row) {
+        return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
+      }
+      const job = mapDbRowToJob(row);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+      if (!canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+        return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
+      }
+      if (job.status !== 'completed') {
+        return jsonResponse({ error: `Output belum siap diunduh (status saat ini: ${job.status}).` }, 409, origin);
+      }
+      const safeKey = sanitizeR2ObjectKey(job.r2OutputKey);
+      if (!safeKey || !env.CONVERT_TEMP_R2) {
+        return jsonResponse({ error: 'Berkas hasil konversi sementara sudah kedaluwarsa atau tidak tersedia di R2.' }, 404, origin);
+      }
+      const r2Obj = await env.CONVERT_TEMP_R2.get(safeKey);
+      if (!r2Obj) {
+        return jsonResponse({ error: 'Berkas hasil konversi tidak ditemukan di penyimpanan sementara R2 (retensi 3 jam).' }, 404, origin);
+      }
+      const targetSpec = getFormatSpec(job.targetFormat);
+      const safeBaseName = sanitizeShareFileName(
+        `${job.inputFileName.replace(/\.[^/.]+$/, '') || 'converted'}.${job.targetFormat}`
+      );
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', targetSpec?.mimeType || 'application/octet-stream');
+      headers.set('Content-Disposition', `attachment; filename="${safeBaseName}"`);
+      headers.set('Cache-Control', 'private, no-store');
+      const bodyPayload = r2Obj.body ?? (await r2Obj.arrayBuffer());
+      return new Response(bodyPayload, { status: 200, headers });
+    }
+
     // ── Inspect or Delete Single Job (Strict Ownership Enforcement) ──────
     const singleJobMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})$/);
     if (singleJobMatch && (request.method === 'GET' || request.method === 'DELETE')) {
@@ -1362,17 +1379,58 @@ export default {
       return jsonResponse({ job: record }, 201, origin);
     }
 
-    // ── Enqueue Server Conversion Job ────────────────────────────────────
+    // ── Enqueue Server Conversion Job (Supports both multipart/form-data file upload & application/json) ──
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'POST') {
       const allowedRate = await checkKvRateLimit(env.CONVERT_KV, `jobs:${getClientIp(request)}`, 60, 60);
       if (!allowedRate) {
         return jsonResponse({ error: 'Batas antrean sementara tercapai (rate limit).' }, 429, origin);
       }
-      const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
-      if (!parsed.ok) {
-        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+
+      const reqContentType = (request.headers.get('Content-Type') || '').toLowerCase();
+      let body: Record<string, unknown> = {};
+      let uploadedFileBytes: Uint8Array | null = null;
+      let uploadedFileMime = 'application/octet-stream';
+      let uploadedFileNameFromForm = '';
+
+      if (reqContentType.includes('multipart/form-data')) {
+        const contentLength = Number(request.headers.get('Content-Length') || '0');
+        const hardUploadCap = 96 * 1024 * 1024;
+        if (Number.isFinite(contentLength) && contentLength > hardUploadCap) {
+          return jsonResponse({ error: 'Ukuran berkas unggahan melebihi batas unggahan langsung Worker (96 MB).' }, 413, origin);
+        }
+        let form: FormData;
+        try {
+          form = await request.formData();
+        } catch {
+          return jsonResponse({ error: 'Format unggahan multipart/form-data tidak valid.' }, 400, origin);
+        }
+        const rawFile = form.get('file');
+        if (rawFile && typeof rawFile === 'object' && 'arrayBuffer' in rawFile) {
+          const blob = rawFile as Blob & { name?: string; type?: string };
+          if (blob.size > hardUploadCap) {
+            return jsonResponse({ error: 'Ukuran berkas unggahan melebihi batas unggahan langsung Worker (96 MB).' }, 413, origin);
+          }
+          uploadedFileBytes = new Uint8Array(await blob.arrayBuffer());
+          uploadedFileMime = blob.type || 'application/octet-stream';
+          uploadedFileNameFromForm = typeof blob.name === 'string' ? blob.name : '';
+        }
+        body = {
+          sourceApp: form.get('sourceApp') || 'portal',
+          inputFileName: form.get('inputFileName') || uploadedFileNameFromForm,
+          sourceFormat: form.get('sourceFormat') || '',
+          targetFormat: form.get('targetFormat') || '',
+          inputBytes: uploadedFileBytes ? uploadedFileBytes.byteLength : Number(form.get('inputBytes') || 0),
+          ocrEnabled: String(form.get('ocrEnabled') || '') === 'true',
+          ocrLanguage: form.get('ocrLanguage') || 'ind+eng',
+        };
+      } else {
+        const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
+        if (!parsed.ok) {
+          return jsonResponse({ error: parsed.error }, parsed.status, origin);
+        }
+        body = parsed.data;
       }
-      const body = parsed.data;
+
       const src = normalizeExtension(String(body.sourceFormat || ''));
       const tgt = normalizeExtension(String(body.targetFormat || ''));
       if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
@@ -1426,8 +1484,10 @@ export default {
           : 'ind+eng'
         : null;
 
-      const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
-      const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+      const inputFileName = String(body.inputFileName || uploadedFileNameFromForm || `document.${src}`).trim().slice(0, 180);
+      const inputBytes = uploadedFileBytes
+        ? uploadedFileBytes.byteLength
+        : Math.max(0, Number(body.inputBytes || 0));
       const policy = resolveQuotaPolicy({
         MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
         MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
@@ -1445,7 +1505,24 @@ export default {
         return jsonResponse({ error: quotaCheck.reasonId }, 413, origin);
       }
 
+      const jobId = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      if (uploadedFileBytes && uploadedFileBytes.byteLength > 0 && env.CONVERT_TEMP_R2) {
+        const confinedInputKey = buildSafeTempR2InputKey(jobId, inputFileName, src);
+        await env.CONVERT_TEMP_R2.put(confinedInputKey, uploadedFileBytes, {
+          httpMetadata: { contentType: uploadedFileMime },
+          customMetadata: {
+            jobId,
+            sourceFormat: src,
+            targetFormat: tgt,
+            expiresAt: new Date(Date.now() + retentionSeconds * 1000).toISOString(),
+          },
+        });
+        r2InputKey = confinedInputKey;
+      }
+
       const job = await enqueueConversionJobRecord(env, {
+        jobIdOverride: jobId,
         sourceApp,
         actorEmail: session.email,
         inputFileName,
@@ -1456,9 +1533,10 @@ export default {
         ocrLanguage,
         r2InputKey,
         ffmpegModeOverride,
-        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS)) / 3600)} jam`,
+        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`,
       });
-      return jsonResponse({ job }, 202, origin);
+      const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
+      return jsonResponse({ job: safeJob }, 202, origin);
     }
 
     // ── Legal Abuse / DMCA Reporting Endpoint ────────────────────────────
@@ -1997,9 +2075,36 @@ export default {
       statusText: sharePathStatus === 404 ? 'Not Found' : finalResponse.statusText,
       headers: securedHeaders,
     });
+}
+
+export default {
+  async fetch(request: Request, env: CfConvertEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const origin = request.headers.get('Origin');
+    try {
+      return await handleWorkerFetch(request, env, url, origin);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Internal Worker Error';
+      console.error('[vzconvert fetch error]', url.pathname, msg);
+      if (url.pathname.startsWith('/api/')) {
+        return jsonResponse(
+          {
+            error: `Kendala sementara pada server cloud (${msg.slice(0, 180)}). Berkas Anda tidak rusak — silakan coba kembali.`,
+          },
+          500,
+          origin
+        );
+      }
+      const headers = buildSecurityHeaders(origin, false);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      return new Response(`VZ Convert temporary service error: ${msg.slice(0, 180)}`, { status: 500, headers });
+    }
   },
 
-  async queue(batch: { messages: Array<{ body: QueueJobMessage; ack(): void; retry(): void }> }, env: CfConvertEnv) {
+  async queue(
+    batch: { messages: Array<{ body: QueueJobMessage; attempts?: number; ack(): void; retry(): void }> },
+    env: CfConvertEnv
+  ) {
     await ensureD1Schema(env.CONVERT_DB);
     await hydrateWorkerFfmpegStateFromKv(env);
     const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
@@ -2022,14 +2127,22 @@ export default {
 
     for (const msg of batch.messages) {
       const job = msg.body;
+      const startedAt = Date.now();
       try {
+        await env.CONVERT_DB.prepare(
+          'UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?'
+        )
+          .bind('processing', new Date().toISOString(), job.jobId)
+          .run();
+
         // Pre-load input object from R2 when available so containers run synchronously and return/upload output before sleep
         let base64Input: string | undefined;
+        let safeInputKey: string | null = null;
         if (job.r2InputKey && env.CONVERT_TEMP_R2) {
-          const safeInputKey = sanitizeR2ObjectKey(job.r2InputKey);
+          safeInputKey = sanitizeR2ObjectKey(job.r2InputKey);
           if (safeInputKey) {
             const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
-            if (obj && obj.size > 0 && obj.size <= 32 * 1024 * 1024) {
+            if (obj && obj.size > 0 && obj.size <= 64 * 1024 * 1024) {
               base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
             }
           }
@@ -2176,7 +2289,12 @@ export default {
             }),
           });
           if (!containerRes.ok) {
-            throw new Error(`CF Container (${poolName}) HTTP ${containerRes.status}`);
+            const errBody = (await containerRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errBody.error
+                ? `CF Container (${poolName}): ${errBody.error}`
+                : `CF Container (${poolName}) HTTP ${containerRes.status}`
+            );
           }
           const containerJson = (await containerRes.json().catch(() => ({}))) as {
             uploadedToR2?: boolean;
@@ -2190,9 +2308,17 @@ export default {
             retentionSeconds,
           });
           await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), updated_at = ? WHERE id = ?'
+            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
           )
-            .bind('completed', persisted.r2OutputKey, persisted.outputBytes, new Date().toISOString(), job.jobId)
+            .bind(
+              'completed',
+              persisted.r2OutputKey,
+              persisted.outputBytes,
+              Math.max(1, Date.now() - startedAt),
+              `Selesai di Tier 2 Cloudflare Container (${poolName}) · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam).`,
+              new Date().toISOString(),
+              job.jobId
+            )
             .run();
         } else if (job.executionTier === 'cf_niche_container' && env.NICHE_CONTAINER) {
           const poolName = 'niche-standard1-pool-1';
@@ -2223,21 +2349,51 @@ export default {
             retentionSeconds,
           });
           await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), notes = ?, updated_at = ? WHERE id = ?'
+            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
           )
             .bind(
               'completed',
               persisted.r2OutputKey,
               persisted.outputBytes,
+              Math.max(1, Date.now() - startedAt),
               'Selesai di Tier 4 SpecializedNicheContainer (standard-1 · Calibre/Inkscape/LibreDWG/ezdxf · sleep 1m) · Tersimpan di R2 (auto-hapus 3 jam).',
               new Date().toISOString(),
               job.jobId
             )
             .run();
         }
+        // Best-effort cleanup of temporary uploaded input binary once conversion succeeds
+        if (safeInputKey && safeInputKey.startsWith('temp/inputs/') && env.CONVERT_TEMP_R2?.delete) {
+          try {
+            await env.CONVERT_TEMP_R2.delete(safeInputKey);
+          } catch {
+            // Cron job also cleans temp/* after retention window
+          }
+        }
         msg.ack();
-      } catch {
-        msg.retry();
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Cloud container conversion failed';
+        const attempts = typeof msg.attempts === 'number' ? msg.attempts : 1;
+        const shouldFail = attempts >= 2;
+        try {
+          await env.CONVERT_DB.prepare(
+            'UPDATE conversion_jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ?'
+          )
+            .bind(
+              shouldFail ? 'failed' : 'queued',
+              `${shouldFail ? 'Konversi cloud gagal' : 'Percobaan ulang antrean cloud'}: ${errMsg.slice(0, 260)}`,
+              new Date().toISOString(),
+              job.jobId
+            )
+            .run();
+        } catch {
+          // Non-fatal DB log error
+        }
+        if (shouldFail) {
+          msg.ack();
+        } else {
+          msg.retry();
+        }
       }
     }
   },

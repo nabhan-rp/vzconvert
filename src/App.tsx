@@ -34,6 +34,7 @@ import type {
   ThemeMode,
 } from './types/converter';
 import {
+  CloudContainerRequiredError,
   createSampleFile,
   executeClientConversion,
   packCompletedBatchIntoZip,
@@ -57,6 +58,7 @@ import {
   extractShareTokenFromPath,
   isShareExpired,
 } from './utils/shareLinkConfig';
+import { parseApiJsonResponse } from './utils/apiResponse';
 import { PWAInstallGuideModal } from './components/PWAInstallGuideModal';
 import { isConversionPairSupportedOffline } from './utils/pwaDeviceCapabilities';
 import { usePwaInstallAndOffline } from './utils/usePwaInstallAndOffline';
@@ -601,41 +603,132 @@ export default function App() {
         targetItem.file.size,
         Boolean(targetItem.options.ocrEnabled)
       );
+      const runCloudContainerUpload = async () => {
+        const uploadForm = new FormData();
+        uploadForm.append('file', targetItem.file, targetItem.file.name);
+        uploadForm.append('sourceApp', 'portal');
+        uploadForm.append('inputFileName', targetItem.file.name);
+        uploadForm.append('sourceFormat', targetItem.sourceExt);
+        uploadForm.append('targetFormat', targetItem.targetExt);
+        uploadForm.append('inputBytes', String(targetItem.file.size));
+        uploadForm.append('ocrEnabled', String(Boolean(targetItem.options.ocrEnabled)));
+        uploadForm.append('ocrLanguage', targetItem.options.ocrLanguage || 'ind+eng');
+
+        const startedCloudAt = performance.now();
+        const res = await fetch('/api/v1/convert/jobs', {
+          method: 'POST',
+          headers: {
+            'X-VZ-Source-App': 'portal',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
+          body: uploadForm,
+        });
+        const parsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
+          res,
+          lang
+        );
+        if (!parsed.ok || !parsed.data?.job) {
+          throw new Error(parsed.errorMessage || 'Gagal mengirim job ke antrean cloud.');
+        }
+        const createdJob = parsed.data.job;
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.id === id
+              ? {
+                  ...item,
+                  status: createdJob.status === 'queued' || createdJob.status === 'processing' ? 'converting' : 'offloaded',
+                  progress: createdJob.status === 'queued' || createdJob.status === 'processing' ? 60 : 100,
+                  remoteJobId: createdJob.id,
+                }
+              : item
+          )
+        );
+        await fetchJobs();
+
+        if (createdJob.status === 'queued' || createdJob.status === 'processing') {
+          const authHeaders: Record<string, string> = authBearerToken
+            ? { Authorization: `Bearer ${authBearerToken}` }
+            : {};
+          let finishedJob: ServerConversionJob | null = null;
+          for (let attempt = 0; attempt < 45; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            const pollRes = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}`, {
+              headers: authHeaders,
+            });
+            const pollParsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
+              pollRes,
+              lang
+            );
+            if (!pollParsed.ok || !pollParsed.data?.job) {
+              continue;
+            }
+            const latest = pollParsed.data.job;
+            if (latest.status === 'completed' || latest.status === 'failed' || latest.status === 'offloaded') {
+              finishedJob = latest;
+              break;
+            }
+          }
+
+          if (finishedJob?.status === 'failed') {
+            throw new Error(
+              finishedJob.notes ||
+                (lang === 'id' ? 'Konversi cloud container gagal.' : 'Cloud container conversion failed.')
+            );
+          }
+
+          if (finishedJob?.status === 'completed') {
+            const dlRes = await fetch(
+              `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
+              { headers: authHeaders }
+            );
+            if (dlRes.ok) {
+              const outBlob = await dlRes.blob();
+              const baseStem = targetItem.file.name.replace(/\.[^/.]+$/, '') || 'converted';
+              const outputFileName = `${baseStem}.${targetItem.targetExt}`;
+              setQueue((prev) =>
+                prev.map((item) =>
+                  item.id === id
+                    ? {
+                        ...item,
+                        status: 'completed',
+                        progress: 100,
+                        remoteJobId: createdJob.id,
+                        result: {
+                          blob: outBlob,
+                          outputFileName,
+                          outputMime: outBlob.type || 'application/octet-stream',
+                          outputBytes: outBlob.size,
+                          durationMs:
+                            finishedJob!.durationMs ?? Math.max(1, Math.round(performance.now() - startedCloudAt)),
+                          tier: finishedJob!.executionTier || tier,
+                        },
+                      }
+                    : item
+                )
+              );
+              await fetchJobs();
+              return;
+            }
+          }
+
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'offloaded', progress: 100, remoteJobId: createdJob.id }
+                : item
+            )
+          );
+          await fetchJobs();
+        }
+      };
+
       if (
         !pwa.effectiveIsOffline &&
         (tier === 'azure_media_worker' || tier === 'cf_container' || tier === 'cf_niche_container')
       ) {
         try {
-          const res = await fetch('/api/v1/convert/jobs', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-VZ-Source-App': 'portal',
-              'X-Requested-With': 'XMLHttpRequest',
-              ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
-            },
-            body: JSON.stringify({
-              sourceApp: 'portal',
-              inputFileName: targetItem.file.name,
-              sourceFormat: targetItem.sourceExt,
-              targetFormat: targetItem.targetExt,
-              inputBytes: targetItem.file.size,
-              ocrEnabled: Boolean(targetItem.options.ocrEnabled),
-              ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
-            }),
-          });
-          const data = (await res.json()) as { job?: ServerConversionJob; error?: string };
-          if (!res.ok || !data.job) {
-            throw new Error(data.error || 'Gagal mengirim job ke antrean cloud.');
-          }
-          setQueue((prev) =>
-            prev.map((item) =>
-              item.id === id
-                ? { ...item, status: 'offloaded', progress: 100, remoteJobId: data.job!.id }
-                : item
-            )
-          );
-          await fetchJobs();
+          await runCloudContainerUpload();
         } catch (err) {
           setQueue((prev) =>
             prev.map((item) =>
@@ -676,6 +769,27 @@ export default function App() {
           });
         }
       } catch (err) {
+        // Zero-deadlock safety net: if local browser encoder declares cloud container is required and we are online, auto-route to Cloud Engine!
+        if (err instanceof CloudContainerRequiredError && !pwa.effectiveIsOffline) {
+          try {
+            await runCloudContainerUpload();
+            return;
+          } catch (cloudErr) {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: 'error',
+                      progress: 0,
+                      error: cloudErr instanceof Error ? cloudErr.message : 'Gagal mengirim job cloud.',
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+        }
         setQueue((prev) =>
           prev.map((item) =>
             item.id === id
@@ -1077,6 +1191,15 @@ export default function App() {
                   onRefresh={fetchJobs}
                   onDeleteJob={handleDeleteJob}
                   onShareJob={handleShareServerJob}
+                  onDownloadJob={async (job) => {
+                    const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download`, {
+                      headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+                    });
+                    if (!res.ok) return;
+                    const blob = await res.blob();
+                    const stem = job.inputFileName.replace(/\.[^/.]+$/, '') || 'converted';
+                    triggerBlobDownload(blob, `${stem}.${job.targetFormat}`);
+                  }}
                 />
               ) : null}
 

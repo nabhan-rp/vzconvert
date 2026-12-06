@@ -49,9 +49,11 @@ import path from 'node:path';
 const PORT = Number(process.env.PORT || 8080);
 const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
 const SHARED_SECRET = process.env.CONTAINER_SHARED_SECRET || process.env.MEDIA_WORKER_SECRET || '';
-const MAX_BODY_BYTES = 48 * 1024 * 1024;
+const MAX_BODY_BYTES = 96 * 1024 * 1024;
 
 const PANDOC_EXTS = new Set(['rst', 'tex', 'md', 'epub', 'fb2', 'org']);
+const PANDOC_OFFICE_TO_EBOOK_INPUTS = new Set(['docx', 'odt', 'html', 'htm', 'rtf', 'txt', 'md', 'rst', 'tex', 'epub', 'fb2', 'org']);
+const PANDOC_ONLY_TARGETS = new Set(['epub', 'fb2', 'rst', 'tex', 'md']);
 const PANDOC_TARGETS = new Set(['docx', 'odt', 'rtf', 'html', 'rst', 'tex', 'epub', 'fb2', 'md', 'txt']);
 const ALLOWED_OCR_LANGS = new Set(['ind+eng', 'ind', 'eng', 'jpn', 'ara', 'chi_sim']);
 
@@ -175,7 +177,10 @@ const server = http.createServer(async (req, res) => {
             expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
             await runCmd('ddjvu', ['-format=pdf', inputPath, expectedOutputPath]);
           }
-        } else if (PANDOC_EXTS.has(srcExt) && PANDOC_TARGETS.has(dstExt)) {
+        } else if (
+          (PANDOC_EXTS.has(srcExt) && PANDOC_TARGETS.has(dstExt)) ||
+          (PANDOC_OFFICE_TO_EBOOK_INPUTS.has(srcExt) && PANDOC_ONLY_TARGETS.has(dstExt))
+        ) {
           await runCmd('pandoc', [inputPath, '-o', expectedOutputPath]);
         } else if (PANDOC_EXTS.has(srcExt) && dstExt === 'pdf') {
           const tmpHtml = assertConfinedPath(workDir, `${outputBase}.html`);

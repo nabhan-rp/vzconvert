@@ -12,6 +12,21 @@ compatibility_flags = ["nodejs_compat"]
 [limits]
 cpu_ms = 30000
 
+# ── Observability (Logs, Traces & Issue Detection) ────────────────────────────
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issue_detection]
+enabled = true
+
 [assets]
 directory = "./dist"
 binding = "ASSETS"

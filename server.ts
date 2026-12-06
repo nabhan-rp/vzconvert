@@ -787,6 +787,27 @@ async function startServer() {
     });
   });
 
+  app.get('/api/v1/convert/jobs/:id/download', async (req, res) => {
+    const job = jobsStore.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job konversi tidak ditemukan.' });
+      return;
+    }
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    if (!canActorAccessJob(job, session.email, session.isAuthenticated, actor.authorized)) {
+      res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
+      return;
+    }
+    if (job.status !== 'completed') {
+      res.status(409).json({ error: `Output belum siap diunduh (status saat ini: ${job.status}).` });
+      return;
+    }
+    res.status(404).json({
+      error: 'Output container cloud hanya dihasilkan di lingkungan Cloudflare Workers Containers produksi.',
+    });
+  });
+
   app.get('/api/v1/convert/jobs/:id', async (req, res) => {
     const job = jobsStore.find((j) => j.id === req.params.id);
     if (!job) {
@@ -860,32 +881,68 @@ async function startServer() {
   });
 
   // ── Enqueue / Execute Ecosystem Server Conversion Job (VZ Desk / Builder / Work / Portal) ──
-  app.post('/api/v1/convert/jobs', async (req, res) => {
-    const clientIp = req.ip || 'local';
-    if (!checkRateLimit(`jobs:${clientIp}`, 60, 60_000)) {
-      res.status(429).json({ error: 'Batas antrean sementara tercapai (rate limit).' });
-      return;
-    }
+  app.post(
+    '/api/v1/convert/jobs',
+    express.raw({ type: 'multipart/form-data', limit: '96mb' }),
+    async (req, res) => {
+      const clientIp = req.ip || 'local';
+      if (!checkRateLimit(`jobs:${clientIp}`, 60, 60_000)) {
+        res.status(429).json({ error: 'Batas antrean sementara tercapai (rate limit).' });
+        return;
+      }
 
-    const body = req.body as Record<string, unknown>;
-    const inputFileName = String(body.inputFileName || '').trim().slice(0, 180);
-    const sourceFormat = normalizeExtension(String(body.sourceFormat || ''));
-    const targetFormat = normalizeExtension(String(body.targetFormat || ''));
-    const inputBytes = Math.max(0, Math.min(Number(body.inputBytes || 0), 2 * 1024 * 1024 * 1024));
-    const ocrEnabled = Boolean(body.ocrEnabled);
-    const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
-    const ocrLanguage: OcrLanguageCode | null = ocrEnabled
-      ? ALLOWED_OCR_LANGS.has(rawOcrLang)
-        ? rawOcrLang
-        : 'ind+eng'
-      : null;
-    const sourceAppRaw = String(req.headers['x-vz-source-app'] || body.sourceApp || 'portal') as EcosystemSourceApp;
-    const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
+      let body: Record<string, unknown> = (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {}) as Record<string, unknown>;
+      const reqContentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (reqContentType.includes('multipart/form-data') && Buffer.isBuffer(req.body)) {
+        try {
+          const parsedForm = await new Request('http://localhost/upload', {
+            method: 'POST',
+            headers: { 'content-type': String(req.headers['content-type']) },
+            body: new Uint8Array(req.body),
+          }).formData();
+          const rawFile = parsedForm.get('file');
+          let uploadedSize = 0;
+          let uploadedName = '';
+          if (rawFile && typeof rawFile === 'object' && 'size' in rawFile) {
+            const blob = rawFile as Blob & { name?: string };
+            uploadedSize = blob.size;
+            uploadedName = typeof blob.name === 'string' ? blob.name : '';
+          }
+          body = {
+            sourceApp: parsedForm.get('sourceApp') || 'portal',
+            inputFileName: parsedForm.get('inputFileName') || uploadedName,
+            sourceFormat: parsedForm.get('sourceFormat') || '',
+            targetFormat: parsedForm.get('targetFormat') || '',
+            inputBytes: uploadedSize || Number(parsedForm.get('inputBytes') || 0),
+            ocrEnabled: String(parsedForm.get('ocrEnabled') || '') === 'true',
+            ocrLanguage: parsedForm.get('ocrLanguage') || 'ind+eng',
+          };
+        } catch {
+          res.status(400).json({ error: 'Format unggahan multipart/form-data tidak valid.' });
+          return;
+        }
+      }
 
-    if (!inputFileName || !sourceFormat || !targetFormat) {
-      res.status(400).json({ error: 'inputFileName, sourceFormat, dan targetFormat wajib diisi.' });
-      return;
-    }
+      const inputFileName = String(body.inputFileName || '').trim().slice(0, 180);
+      const sourceFormat = normalizeExtension(String(body.sourceFormat || ''));
+      const targetFormat = normalizeExtension(String(body.targetFormat || ''));
+      const inputBytes = Math.max(0, Math.min(Number(body.inputBytes || 0), 2 * 1024 * 1024 * 1024));
+      const ocrEnabled = Boolean(body.ocrEnabled);
+      const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+      const ocrLanguage: OcrLanguageCode | null = ocrEnabled
+        ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+          ? rawOcrLang
+          : 'ind+eng'
+        : null;
+      const sourceAppRaw = String(req.headers['x-vz-source-app'] || body.sourceApp || 'portal') as EcosystemSourceApp;
+      const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
+
+      if (!inputFileName || !sourceFormat || !targetFormat) {
+        res.status(400).json({ error: 'inputFileName, sourceFormat, dan targetFormat wajib diisi.' });
+        return;
+      }
 
     if (!getFormatSpec(sourceFormat) || !getFormatSpec(targetFormat)) {
       res.status(400).json({ error: `Pasangan format .${sourceFormat} -> .${targetFormat} tidak dikenali.` });

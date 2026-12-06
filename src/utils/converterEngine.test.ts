@@ -231,3 +231,75 @@ test('VZ Open Package v2.0.0 (.vzdoc & .vzsheet) builder, inspector, and Zip-Sli
   assert.ok(inspectedSheet.extractedRows && inspectedSheet.extractedRows.length >= 2);
   assert.equal(inspectedSheet.extractedRows?.[1][0], 'Workers Paid');
 });
+
+test('exhaustive 245-format N->M routing has zero local-vs-cloud deadlocks (including docx->epub and archive->zip)', async () => {
+  const {
+    LOCAL_BROWSER_AUDIO_INPUTS,
+    LOCAL_BROWSER_DATA_INPUTS,
+    LOCAL_BROWSER_DATA_OUTPUTS,
+    LOCAL_BROWSER_DOC_INPUTS,
+    LOCAL_BROWSER_DOC_OUTPUTS,
+    LOCAL_BROWSER_IMAGE_INPUTS,
+    LOCAL_BROWSER_IMAGE_OUTPUTS,
+    LOCAL_BROWSER_VZ_DOC_OUTPUTS,
+    LOCAL_BROWSER_VZ_SHEET_INPUTS,
+    LOCAL_BROWSER_VZ_SHEET_OUTPUTS,
+    getFormatSpec,
+  } = await import('../data/formats');
+
+  // Regression checks for previously deadlocked or misrouted pairs
+  assert.equal(resolveExecutionTier('docx', 'epub', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('docx', 'doc', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('docx', 'rst', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('docx', 'tex', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('docx', 'djvu', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('docx', 'png', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('vzdoc', 'epub', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('vzbk', '7z', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('vzdraw', 'png', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('rar', 'zip', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('7z', 'zip', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('tar.gz', 'zip', 14100), 'cf_container');
+
+  // Exhaustive matrix check across ALL 245 formats x all supported targets
+  let checkedPairs = 0;
+  const deadlocks: string[] = [];
+  for (const fmt of ALL_FORMATS) {
+    const src = fmt.ext;
+    const srcSpec = getFormatSpec(src);
+    for (const tgt of getSupportedTargets(src)) {
+      checkedPairs++;
+      const tier = resolveExecutionTier(src, tgt, 4096, false);
+      if (tier === 'browser_edge' || tier === 'cf_worker') {
+        const isProvablySupportedLocally =
+          (tgt === 'zip' && srcSpec?.category !== 'archive') ||
+          (LOCAL_BROWSER_VZ_SHEET_INPUTS.has(src) && LOCAL_BROWSER_VZ_SHEET_OUTPUTS.has(tgt)) ||
+          (srcSpec?.category === 'vz_native' && LOCAL_BROWSER_VZ_DOC_OUTPUTS.has(tgt)) ||
+          ((src === 'pptx' || src === 'epub') && LOCAL_BROWSER_DOC_OUTPUTS.has(tgt)) ||
+          (LOCAL_BROWSER_DOC_INPUTS.has(src) && LOCAL_BROWSER_DOC_OUTPUTS.has(tgt) && !(src === 'pdf' && tgt === 'docx')) ||
+          (LOCAL_BROWSER_DATA_INPUTS.has(src) && LOCAL_BROWSER_DATA_OUTPUTS.has(tgt)) ||
+          (LOCAL_BROWSER_IMAGE_INPUTS.has(src) && LOCAL_BROWSER_IMAGE_OUTPUTS.has(tgt)) ||
+          (src === 'zip' && ['json', 'txt', 'html'].includes(tgt)) ||
+          (LOCAL_BROWSER_AUDIO_INPUTS.has(src) && tgt === 'wav');
+
+        if (!isProvablySupportedLocally) {
+          deadlocks.push(`${src}->${tgt} (${tier})`);
+        }
+      }
+    }
+  }
+
+  assert.ok(checkedPairs > 1500, `Expected >1500 N->M conversion pairs, checked ${checkedPairs}`);
+  assert.deepEqual(deadlocks, [], `Found local-vs-cloud routing deadlocks: ${deadlocks.join(', ')}`);
+});
+
+test('wrangler.toml configures Cloudflare Workers Observability (logs, traces, issue_detection)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const toml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf8');
+
+  assert.match(toml, /\[observability\.logs\][\s\S]*enabled\s*=\s*true[\s\S]*head_sampling_rate\s*=\s*1[\s\S]*invocation_logs\s*=\s*true[\s\S]*persist\s*=\s*true/);
+  assert.match(toml, /\[observability\.traces\][\s\S]*enabled\s*=\s*true[\s\S]*head_sampling_rate\s*=\s*1[\s\S]*persist\s*=\s*true/);
+  assert.match(toml, /\[observability\.issue_detection\][\s\S]*enabled\s*=\s*true/);
+});
+

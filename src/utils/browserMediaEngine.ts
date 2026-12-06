@@ -45,6 +45,15 @@ import {
   packFilesIntoZip,
 } from './vzPackageEngine';
 
+export class CloudContainerRequiredError extends Error {
+  readonly targetExt: string;
+  constructor(targetExt: string) {
+    super(`Konversi langsung ke format .${targetExt} memerlukan jalur Container/Media Worker.`);
+    this.name = 'CloudContainerRequiredError';
+    this.targetExt = targetExt;
+  }
+}
+
 function uint8ToBlob(bytes: Uint8Array, mimeType: string): Blob {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
@@ -716,7 +725,7 @@ async function convertMarkdownToDocumentTarget(
     };
   }
 
-  throw new Error(`Konversi langsung ke format .${targetExt} memerlukan jalur Container/Media Worker.`);
+  throw new CloudContainerRequiredError(targetExt);
 }
 
 export type SampleFileKind = 'markdown' | 'csv' | 'png' | 'vzdoc' | 'pdf' | 'pptx';

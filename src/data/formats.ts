@@ -622,11 +622,19 @@ export function getGroupedSupportedTargets(sourceExtRaw: string): GroupedTargetF
   }));
 }
 
-const LOCAL_BROWSER_IMAGE_INPUTS = new Set(['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'avif', 'bmp', 'gif', 'ico', 'svg']);
-const LOCAL_BROWSER_IMAGE_OUTPUTS = new Set(['png', 'jpg', 'webp', 'avif', 'bmp', 'ico', 'svg', 'pdf', 'txt', 'zip']);
-const LOCAL_BROWSER_DOC_INPUTS = new Set(['md', 'html', 'txt', 'rtf', 'docx', 'odt', 'pdf']);
-const LOCAL_BROWSER_DATA_INPUTS = new Set(['csv', 'tsv', 'json', 'yaml', 'xml', 'xlsx', 'ods']);
-const LOCAL_BROWSER_AUDIO_INPUTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'weba', 'flac', 'aac', 'opus']);
+export const LOCAL_BROWSER_IMAGE_INPUTS = new Set(['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'avif', 'bmp', 'gif', 'ico', 'svg']);
+export const LOCAL_BROWSER_IMAGE_OUTPUTS = new Set(['png', 'jpg', 'webp', 'avif', 'bmp', 'ico', 'svg', 'pdf', 'txt', 'md', 'docx', 'zip']);
+export const LOCAL_BROWSER_DOC_INPUTS = new Set(['md', 'html', 'htm', 'txt', 'rtf', 'docx', 'odt', 'pdf']);
+export const LOCAL_BROWSER_DOC_OUTPUTS = new Set(['md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'pdf']);
+export const LOCAL_BROWSER_DATA_INPUTS = new Set(['csv', 'tsv', 'json', 'yaml', 'xml', 'xlsx', 'ods']);
+export const LOCAL_BROWSER_DATA_OUTPUTS = new Set(['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'vzsheet']);
+export const LOCAL_BROWSER_VZ_SHEET_INPUTS = new Set(['vzsheet', 'vzekon', 'vzmetric']);
+export const LOCAL_BROWSER_VZ_DOC_OUTPUTS = new Set(['json', 'md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'pdf', 'zip']);
+export const LOCAL_BROWSER_VZ_SHEET_OUTPUTS = new Set([
+  'xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml',
+  'html', 'md', 'pdf', 'txt', 'docx', 'odt', 'rtf', 'vzdoc', 'zip',
+]);
+export const LOCAL_BROWSER_AUDIO_INPUTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'weba', 'flac', 'aac', 'opus']);
 
 // Tier 4 Specialized Niche Container (Calibre + Inkscape + GNU LibreDWG + ezdxf/matplotlib on standard-1)
 export const TIER4_NICHE_EBOOK_FORMATS = new Set([
@@ -647,7 +655,7 @@ export function isSpecializedNichePair(sourceExtRaw: string, targetExtRaw: strin
 
 /**
  * Determines which execution tier handles a given conversion pair in the 4-tier architecture:
- * - Tier 1: Browser/Edge WASM (instant local)
+ * - Tier 1: Browser/Edge WASM (instant local — strictly verified against local encoder support!)
  * - Tier 2: Slim CF Containers — Office (`basic` 1 GiB) & Asset/RAW/Archive/Fonts (`lite` 256 MiB)
  * - Tier 3: Hybrid Media Engine — CF MediaFfmpegContainer (`standard-2` 6 GiB) + Optional Azure fallback
  * - Tier 4: Specialized Niche Container (`standard-1` 4 GiB / 8 GB disk · scale-to-zero 1m) — Calibre, Inkscape, GNU LibreDWG, ezdxf
@@ -667,7 +675,7 @@ export function resolveExecutionTier(
   if (
     srcSpec?.category === 'video' ||
     tgtSpec?.category === 'video' ||
-    (src === 'vzmotion' && (tgt === 'mp4' || tgt === 'webm' || tgt === 'gif')) ||
+    (src === 'vzmotion' && ['mp4', 'webm', 'gif', 'mov', 'mkv', 'mp3'].includes(tgt)) ||
     (srcSpec?.category === 'audio' && tgt !== 'wav' && tgt !== 'zip') ||
     (tgtSpec?.category === 'audio' && tgt !== 'wav')
   ) {
@@ -682,25 +690,29 @@ export function resolveExecutionTier(
     return 'cf_container';
   }
 
-  // Local instant Tier 1 Browser/Edge pipelines (keeps everyday docs/tables/images/epub/svg off cloud containers)
-  if (tgt === 'zip') return 'browser_edge';
-  if (srcSpec?.category === 'vz_native' && tgt !== 'mp4' && tgt !== 'webm' && tgt !== 'gif') {
+  // Local instant Tier 1 Browser/Edge pipelines (STRICTLY matched to browserMediaEngine.ts encoders — zero deadlocks!)
+  // Note: archive -> zip (e.g., .rar/.7z/.tar.gz -> .zip) must unpack & repack in Tier 2 AssetRawArchiveContainer.
+  if (tgt === 'zip' && srcSpec?.category !== 'archive') return 'browser_edge';
+  if (LOCAL_BROWSER_VZ_SHEET_INPUTS.has(src) && LOCAL_BROWSER_VZ_SHEET_OUTPUTS.has(tgt)) {
     return 'browser_edge';
   }
-  if (src === 'pptx' && ['txt', 'md', 'html', 'pdf', 'docx', 'odt'].includes(tgt)) {
+  if (srcSpec?.category === 'vz_native' && LOCAL_BROWSER_VZ_DOC_OUTPUTS.has(tgt)) {
     return 'browser_edge';
   }
-  if (src === 'epub' && ['txt', 'md', 'html', 'pdf', 'docx'].includes(tgt)) {
+  if (src === 'pptx' && LOCAL_BROWSER_DOC_OUTPUTS.has(tgt)) {
+    return 'browser_edge';
+  }
+  if (src === 'epub' && LOCAL_BROWSER_DOC_OUTPUTS.has(tgt)) {
     return 'browser_edge';
   }
   if (
     LOCAL_BROWSER_DOC_INPUTS.has(src) &&
-    !isSpecializedNichePair(src, tgt) &&
-    !(src === 'pdf' && (tgt === 'png' || tgt === 'jpg' || tgt === 'docx'))
+    LOCAL_BROWSER_DOC_OUTPUTS.has(tgt) &&
+    !(src === 'pdf' && tgt === 'docx')
   ) {
     return inputBytes > 10 * 1024 * 1024 ? 'cf_worker' : 'browser_edge';
   }
-  if (LOCAL_BROWSER_DATA_INPUTS.has(src) && ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'vzsheet'].includes(tgt)) {
+  if (LOCAL_BROWSER_DATA_INPUTS.has(src) && LOCAL_BROWSER_DATA_OUTPUTS.has(tgt)) {
     return inputBytes > 10 * 1024 * 1024 ? 'cf_worker' : 'browser_edge';
   }
   if (LOCAL_BROWSER_IMAGE_INPUTS.has(src) && LOCAL_BROWSER_IMAGE_OUTPUTS.has(tgt) && !(src === 'svg' && tgt === 'txt')) {
@@ -718,7 +730,7 @@ export function resolveExecutionTier(
     return 'cf_niche_container';
   }
 
-  // Tier 2: Everything else (Office doc/ppt/xls/pages/key/numbers, Camera RAW, HEIC/JXL, Fonts, RAR/7z/TAR, SVGZ/EPUB via Pandoc)
+  // Tier 2: Everything else (Office doc/ppt/xls/pages/key/numbers, docx->epub via Pandoc, Camera RAW, HEIC/JXL, Fonts, RAR/7z/TAR)
   return 'cf_container';
 }
 

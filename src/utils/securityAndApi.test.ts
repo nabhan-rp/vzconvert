@@ -565,9 +565,41 @@ test('v0.5.0-dev Multi-Browser/Multi-OS PWA & Device Capability Detector verifie
   assert.ok(shadedCount >= 4);
 });
 
+test('Cloud job upload regression: confined R2 input key sanitizer, HTML-safe JSON parser, and single-statement Worker D1 DDL', async () => {
+  const { buildSafeTempR2InputKey } = await import('./auth0Verify');
+  const { parseApiJsonResponse } = await import('./apiResponse');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
 
+  // 1. Confined R2 input key blocks path traversal
+  const safeInput = buildSafeTempR2InputKey('vzc_998877', '../../unul-dataset-all.zip', 'zip');
+  assert.equal(safeInput, 'temp/inputs/vzc_998877/unul-dataset-all.zip');
+  assert.equal(safeInput.includes('..'), false);
 
+  // 2. parseApiJsonResponse handles Cloudflare HTML 500 error page cleanly (never throws SyntaxError)
+  const htmlErrRes = new Response('<!DOCTYPE html><html><title>Worker threw exception</title></html>', {
+    status: 500,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+  });
+  const parsedHtml = await parseApiJsonResponse(htmlErrRes, 'id');
+  assert.equal(parsedHtml.ok, false);
+  assert.equal(parsedHtml.isHtmlFallback, true);
+  assert.ok(parsedHtml.errorMessage?.includes('HTTP 500'));
+  assert.ok(parsedHtml.errorMessage?.includes('tidak rusak'));
 
+  // 3. parseApiJsonResponse parses normal JSON success and structured API errors
+  const okRes = new Response(JSON.stringify({ job: { id: 'vzc_abc123', status: 'queued' } }), {
+    status: 202,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const parsedOk = await parseApiJsonResponse<{ job: { id: string; status: string } }>(okRes, 'id');
+  assert.equal(parsedOk.ok, true);
+  assert.equal(parsedOk.data?.job.id, 'vzc_abc123');
 
-
-
+  // 4. Static guard: cloudflare/worker-convert.ts must never invoke multi-line db.exec() in ensureD1Schema
+  const workerSource = fs.readFileSync(path.resolve('cloudflare/worker-convert.ts'), 'utf8');
+  assert.equal(workerSource.includes('db.exec('), false);
+  assert.ok(workerSource.includes('D1_SCHEMA_STATEMENTS'));
+  assert.ok(workerSource.includes('downloadJobMatch'));
+  assert.ok(workerSource.includes('multipart/form-data'));
+});

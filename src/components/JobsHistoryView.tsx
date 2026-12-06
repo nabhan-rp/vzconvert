@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { RefreshCw, Search, Share2, Trash2 } from 'lucide-react';
+import { Download, RefreshCw, Search, Share2, Trash2 } from 'lucide-react';
 import { COPY } from '../data/i18n';
 import type { Language, ServerConversionJob } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
@@ -11,6 +11,7 @@ interface JobsHistoryViewProps {
   onRefresh: () => Promise<void>;
   onDeleteJob: (id: string) => Promise<void>;
   onShareJob: (jobId: string) => Promise<void>;
+  onDownloadJob?: (job: ServerConversionJob) => Promise<void>;
 }
 
 export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
@@ -20,6 +21,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
   onRefresh,
   onDeleteJob,
   onShareJob,
+  onDownloadJob,
 }) => {
   const t = COPY[lang];
   const [sourceFilter, setSourceFilter] = useState<string>('all');
@@ -190,7 +192,18 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1">
-                        {job.status === 'completed' && job.r2OutputKey ? (
+                        {job.status === 'completed' && job.executionTier !== 'browser_edge' && onDownloadJob ? (
+                          <button
+                            type="button"
+                            onClick={() => onDownloadJob(job)}
+                            aria-label={`Unduh hasil ${job.id}`}
+                            title={lang === 'id' ? 'Unduh hasil konversi (retensi 3 jam)' : 'Download converted file (3h retention)'}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:text-emerald-400 dark:hover:bg-emerald-500/10 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
+                        {job.status === 'completed' && (job.r2OutputKey || job.executionTier !== 'browser_edge') ? (
                           <button
                             type="button"
                             onClick={() => onShareJob(job.id)}

@@ -62,6 +62,28 @@ export function buildSafeTempR2OutputKey(
   return sanitizeR2ObjectKey(candidate) || `temp/${safeJobId}/output.${safeExt}`;
 }
 
+/**
+ * Builds a strictly confined temporary R2 input key (`temp/inputs/<jobId>/<safeStem>.<ext>`)
+ * impervious to path traversal in uploaded filenames.
+ */
+export function buildSafeTempR2InputKey(
+  jobId: string,
+  inputFileName: string,
+  sourceFormat: string
+): string {
+  const safeJobId = jobId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'job';
+  const baseName = inputFileName.replace(/\\/g, '/').split('/').pop() || 'input';
+  const stem = baseName
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._-]+/, '')
+    .slice(0, 120) || 'input';
+  const safeExt = sourceFormat.toLowerCase().replace(/[^a-z0-9.]/g, '').replace(/^\.+/, '') || 'bin';
+  const candidate = `temp/inputs/${safeJobId}/${stem}.${safeExt}`;
+  return sanitizeR2ObjectKey(candidate) || `temp/inputs/${safeJobId}/input.${safeExt}`;
+}
+
 function isPrivateOrReservedHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (

@@ -64,7 +64,7 @@ import path from 'node:path';
 const PORT = Number(process.env.PORT || 8082);
 const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
 const SHARED_SECRET = process.env.CONTAINER_SHARED_SECRET || process.env.MEDIA_WORKER_SECRET || '';
-const MAX_BODY_BYTES = 48 * 1024 * 1024;
+const MAX_BODY_BYTES = 96 * 1024 * 1024;
 
 const RAW_EXTS = new Set([
   '3fr', 'arw', 'cr2', 'cr3', 'crw', 'dcr', 'dng', 'erf', 'iiq',
@@ -75,8 +75,8 @@ const FONT_EXTS = new Set(['eot', 'otf', 'ttf', 'woff', 'woff2']);
 const ARCHIVE_EXTS = new Set([
   '7z', 'ace', 'alz', 'arc', 'arj', 'bz', 'bz2', 'cab', 'cpio', 'deb', 'dmg',
   'gz', 'img', 'iso', 'jar', 'lha', 'lz', 'lzma', 'lzo', 'rar', 'rpm', 'rz',
-  'tar', 'tar.7z', 'tar.bz', 'tar.bz2', 'tar.gz', 'tar.lzo', 'tar.xz', 'tar.z',
-  'tbz', 'tbz2', 'tgz', 'tz', 'tzo', 'xz', 'z', 'zip',
+  'tar', 'tar.7z', 'tar.bz', 'tar.bz2', 'tar.gz', 'tar.lzo', 'tar.xz', 'tar.z', 'tar.zst',
+  'tbz', 'tbz2', 'tgz', 'tz', 'tzo', 'xz', 'z', 'zip', 'zst',
 ]);
 
 function timingSafeEqualStr(a, b) {
@@ -175,7 +175,7 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       const status = err && err.statusCode === 413 ? 413 : 400;
       res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload exceeds 48 MB limit' : 'Invalid JSON body' }));
+      res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload exceeds 96 MB limit' : 'Invalid JSON body' }));
       return;
     }
 
@@ -227,15 +227,31 @@ const server = http.createServer(async (req, res) => {
         } else if (ARCHIVE_EXTS.has(srcExt) && ARCHIVE_EXTS.has(dstExt)) {
           const extractDir = assertConfinedPath(workDir, path.join(workDir, 'extracted'));
           await fs.mkdir(extractDir, { recursive: true });
-          await runCmd('unar', ['-no-directory', '-o', extractDir, inputPath]);
-          if (dstExt === 'zip') {
+          try {
+            if (srcExt === 'zip' || srcExt === 'jar') {
+              await runCmd('unzip', ['-o', '-q', inputPath, '-d', extractDir]);
+            } else {
+              await runCmd('unar', ['-no-directory', '-o', extractDir, inputPath]);
+            }
+          } catch {
+            try {
+              await runCmd('7z', ['x', '-y', `-o${extractDir}`, inputPath]);
+            } catch {
+              await runCmd('unar', ['-no-directory', '-o', extractDir, inputPath]);
+            }
+          }
+          if (dstExt === 'zip' || dstExt === 'jar') {
             await runCmd('7z', ['a', '-tzip', outputPath, `${extractDir}/.`]);
           } else if (dstExt === '7z') {
             await runCmd('7z', ['a', '-t7z', outputPath, `${extractDir}/.`]);
-          } else if (dstExt === 'tar.gz' || dstExt === 'tgz') {
+          } else if (dstExt === 'tar.gz' || dstExt === 'tgz' || dstExt === 'gz') {
             await runCmd('tar', ['-czf', outputPath, '-C', extractDir, '.']);
-          } else if (dstExt === 'tar.xz') {
+          } else if (dstExt === 'tar.xz' || dstExt === 'xz') {
             await runCmd('tar', ['-cJf', outputPath, '-C', extractDir, '.']);
+          } else if (dstExt === 'tar.bz2' || dstExt === 'tbz2' || dstExt === 'tbz' || dstExt === 'tar.bz' || dstExt === 'bz2' || dstExt === 'bz') {
+            await runCmd('tar', ['-cjf', outputPath, '-C', extractDir, '.']);
+          } else if (dstExt === 'tar.zst' || dstExt === 'zst') {
+            await runCmd('tar', ['--zstd', '-cf', outputPath, '-C', extractDir, '.']);
           } else {
             await runCmd('tar', ['-cf', outputPath, '-C', extractDir, '.']);
           }
