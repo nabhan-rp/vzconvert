@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AuthSsoModal } from './components/AuthSsoModal';
 import { BrandFooter } from './components/BrandFooter';
+import { ChangelogView } from './components/ChangelogView';
 import { ConverterWorkspace } from './components/ConverterWorkspace';
 import { EcosystemIntegrationView } from './components/EcosystemIntegrationView';
 import { JobsHistoryView } from './components/JobsHistoryView';
@@ -43,7 +44,9 @@ import {
   initVzAuth0Client,
   loginWithAuth0Redirect,
   logoutFromAuth0,
+  readVerifiedLocalStorage,
   resolveVzAuth0Config,
+  writeVerifiedLocalStorage,
 } from './utils/auth0Client';
 import {
   getMaxBatchFiles,
@@ -54,20 +57,62 @@ import {
   extractShareTokenFromPath,
   isShareExpired,
 } from './utils/shareLinkConfig';
+import { PWAInstallGuideModal } from './components/PWAInstallGuideModal';
+import { isConversionPairSupportedOffline } from './utils/pwaDeviceCapabilities';
+import { usePwaInstallAndOffline } from './utils/usePwaInstallAndOffline';
 
 function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';
-  const stored = window.localStorage.getItem('vz_theme');
-  if (stored === 'dark' || stored === 'light') return stored;
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  const defaultTheme: ThemeMode = window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  return readVerifiedLocalStorage<ThemeMode>('vz_theme', ['light', 'dark'], defaultTheme);
+}
+
+function getInitialLang(): Language {
+  if (typeof window === 'undefined') return 'id';
+  return readVerifiedLocalStorage<Language>('vz_lang', ['id', 'en'], 'id');
+}
+
+function resolveViewFromPath(pathname: string): AppView {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/changelog') return 'changelog';
+  if (clean === '/pdf-studio') return 'pdf-studio';
+  if (clean === '/vz-package') return 'vz-package';
+  if (clean === '/jobs') return 'jobs';
+  if (clean === '/api-docs' || clean === '/ecosystem') return 'ecosystem';
+  if (clean === '/legal') return 'legal';
+  return 'converter';
+}
+
+function resolvePathForView(view: AppView): string {
+  switch (view) {
+    case 'changelog':
+      return '/changelog';
+    case 'pdf-studio':
+      return '/pdf-studio';
+    case 'vz-package':
+      return '/vz-package';
+    case 'jobs':
+      return '/jobs';
+    case 'ecosystem':
+      return '/api-docs';
+    case 'legal':
+      return '/legal';
+    default:
+      return '/';
+  }
 }
 
 export default function App() {
-  const [activeView, setActiveView] = useState<AppView>('converter');
-  const [lang, setLang] = useState<Language>('id');
+  const [activeView, setActiveView] = useState<AppView>(() =>
+    typeof window !== 'undefined' ? resolveViewFromPath(window.location.pathname) : 'converter'
+  );
+  const [lang, setLang] = useState<Language>(getInitialLang);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pwaModalOpen, setPwaModalOpen] = useState(false);
+  const [pwaOfflineGateNotice, setPwaOfflineGateNotice] = useState<string | null>(null);
+  const pwa = usePwaInstallAndOffline();
 
   // In-memory Galbay SSO token (never written to localStorage/sessionStorage)
   const [authBearerToken, setAuthBearerToken] = useState<string | null>(null);
@@ -104,7 +149,7 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync dark mode class & vz_theme localStorage (shared preference key across desk.vz.gay & builder.vz.gay)
+  // Sync dark mode class & checksum-verified vz_theme localStorage
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -112,24 +157,26 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      window.localStorage.setItem('vz_theme', theme);
-    } catch {
-      // Ignore storage failures
-    }
+    writeVerifiedLocalStorage('vz_theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    writeVerifiedLocalStorage('vz_lang', lang);
+  }, [lang]);
 
   // Reset scroll to top on view switch so users always land at the page header
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [activeView]);
 
-  // Detect dynamic SEO format-pair path (e.g. /docx-ke-pdf) and browser history changes for /s/:token
+  // Detect dynamic SEO format-pair path (e.g. /docx-ke-pdf), /changelog, and browser history changes for /s/:token
   useEffect(() => {
     const syncRoute = () => {
       const shareTok = extractShareTokenFromPath(window.location.pathname);
       setActiveShareRouteToken(shareTok);
       if (!shareTok) {
+        const nextView = resolveViewFromPath(window.location.pathname);
+        setActiveView(nextView);
         const seo = resolveDynamicSeoMeta(window.location.pathname);
         document.title = seo.title;
         if (seo.sourceExt && seo.targetExt) {
@@ -194,7 +241,10 @@ export default function App() {
         if (res.accessToken) {
           try {
             const verifyRes = await fetch('/api/auth/session', {
-              headers: { Authorization: `Bearer ${res.accessToken}` },
+              headers: {
+                Authorization: `Bearer ${res.accessToken}`,
+                'X-Requested-With': 'XMLHttpRequest',
+              },
             });
             if (verifyRes.ok) {
               const verified = (await verifyRes.json()) as AuthSessionUser;
@@ -228,7 +278,10 @@ export default function App() {
   const handleActivatePreviewSession = useCallback(async (asAdmin = false) => {
     const token = asAdmin ? 'vz-local-admin-preview' : 'vz-local-dev-preview';
     const res = await fetch('/api/auth/session', {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      },
     });
     if (res.ok) {
       const data = (await res.json()) as AuthSessionUser;
@@ -252,6 +305,7 @@ export default function App() {
 
   const handleSignOut = useCallback(() => {
     const wasRealAuth0 = authUser.authMethod === 'jwt-jwks';
+    const currentToken = authBearerToken;
     setAuthBearerToken(null);
     setAuthError(null);
     setAuthUser({
@@ -263,12 +317,23 @@ export default function App() {
       provider: 'guest',
       authMethod: 'guest',
     });
+    if (currentToken) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${currentToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      }).catch(() => {
+        // Non-blocking session cache eviction
+      });
+    }
     if (wasRealAuth0) {
       logoutFromAuth0().catch(() => {
         // Ignore if offline or preview origin
       });
     }
-  }, [authUser.authMethod]);
+  }, [authUser.authMethod, authBearerToken]);
 
   const recordClientConversionJob = useCallback(
     async (meta: {
@@ -455,6 +520,75 @@ export default function App() {
       const targetItem = queue.find((item) => item.id === id);
       if (!targetItem) return;
 
+      // OFFLINE MODE GATE: Strictly requires compatible browser + Installed PWA
+      if (pwa.effectiveIsOffline) {
+        if (!pwa.capabilities.canSupportOfflinePwa) {
+          const msg =
+            lang === 'id'
+              ? `Browser tidak kompatibel (${pwa.capabilities.browserSpec.name}): ${pwa.capabilities.incompatibilityReason?.id || 'Mode Offline dinonaktifkan.'}`
+              : `Incompatible browser (${pwa.capabilities.browserSpec.name}): ${pwa.capabilities.incompatibilityReason?.en || 'Offline Mode is disabled.'}`;
+          setPwaOfflineGateNotice(msg);
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, status: 'error', progress: 0, error: msg } : item
+            )
+          );
+          return;
+        }
+
+        if (!pwa.isPwaInstalled) {
+          const gateMsg =
+            lang === 'id'
+              ? 'Syarat Mode Offline: Konversi tanpa internet hanya aktif setelah Aplikasi VZ Convert (PWA) terinstal di perangkat Anda. Klik "Instal PWA & Buka Mode Offline" untuk memasang aplikasi atau mengaktifkan verifikasi PWA.'
+              : 'Offline Mode Requirement: Offline conversions are exclusively unlocked after installing the VZ Convert (PWA) app on your device. Click "Install PWA & Unlock Offline Mode" to install or verify your PWA.';
+          setPwaOfflineGateNotice(gateMsg);
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, status: 'error', progress: 0, error: gateMsg } : item
+            )
+          );
+          return;
+        }
+
+        const pairCheck = isConversionPairSupportedOffline(
+          targetItem.sourceExt,
+          targetItem.targetExt,
+          pwa.capabilities,
+          Boolean(targetItem.options.ocrEnabled)
+        );
+        if (!pairCheck.supported) {
+          const unsupportedMsg =
+            pairCheck.reason?.[lang] ||
+            (lang === 'id'
+              ? 'Pasangan format ini memerlukan container cloud (online).'
+              : 'This format pair requires a cloud container (online).');
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'error', progress: 0, error: unsupportedMsg }
+                : item
+            )
+          );
+          return;
+        }
+
+        const maxOfflineBytes = pwa.capabilities.hardware.recommendedOfflineMaxMb * 1024 * 1024;
+        if (targetItem.file.size > maxOfflineBytes) {
+          const limitMsg =
+            lang === 'id'
+              ? `Ukuran berkas melebihi batas aman memori perangkat saat offline (${pwa.capabilities.hardware.recommendedOfflineMaxMb} MB pada perangkat ini).`
+              : `File size exceeds safe device memory limit while offline (${pwa.capabilities.hardware.recommendedOfflineMaxMb} MB on this device).`;
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, status: 'error', progress: 0, error: limitMsg } : item
+            )
+          );
+          return;
+        }
+
+        setPwaOfflineGateNotice(null);
+      }
+
       setQueue((prev) =>
         prev.map((item) =>
           item.id === id ? { ...item, status: 'converting', progress: 35, error: undefined } : item
@@ -467,13 +601,17 @@ export default function App() {
         targetItem.file.size,
         Boolean(targetItem.options.ocrEnabled)
       );
-      if (tier === 'azure_media_worker' || tier === 'cf_container' || tier === 'cf_niche_container') {
+      if (
+        !pwa.effectiveIsOffline &&
+        (tier === 'azure_media_worker' || tier === 'cf_container' || tier === 'cf_niche_container')
+      ) {
         try {
           const res = await fetch('/api/v1/convert/jobs', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               'X-VZ-Source-App': 'portal',
+              'X-Requested-With': 'XMLHttpRequest',
               ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
             },
             body: JSON.stringify({
@@ -527,14 +665,16 @@ export default function App() {
             item.id === id ? { ...item, status: 'completed', progress: 100, result } : item
           )
         );
-        await recordClientConversionJob({
-          inputFileName: targetItem.file.name,
-          sourceFormat: targetItem.sourceExt,
-          targetFormat: targetItem.targetExt,
-          inputBytes: targetItem.file.size,
-          outputBytes: result.outputBytes,
-          durationMs: result.durationMs,
-        });
+        if (!pwa.effectiveIsOffline) {
+          await recordClientConversionJob({
+            inputFileName: targetItem.file.name,
+            sourceFormat: targetItem.sourceExt,
+            targetFormat: targetItem.targetExt,
+            inputBytes: targetItem.file.size,
+            outputBytes: result.outputBytes,
+            durationMs: result.durationMs,
+          });
+        }
       } catch (err) {
         setQueue((prev) =>
           prev.map((item) =>
@@ -550,7 +690,7 @@ export default function App() {
         );
       }
     },
-    [queue, authBearerToken, fetchJobs, recordClientConversionJob]
+    [queue, authBearerToken, fetchJobs, recordClientConversionJob, pwa, lang]
   );
 
   const handleConvertAll = useCallback(async () => {
@@ -626,18 +766,21 @@ export default function App() {
     setActiveView('converter');
   }, []);
 
-  const handleSelectMainView = useCallback(
-    (view: AppView) => {
-      if (activeShareRouteToken) {
-        if (typeof window !== 'undefined' && window.location.pathname !== '/') {
-          window.history.pushState({}, '', '/');
-        }
-        setActiveShareRouteToken(null);
+  const handleSelectMainView = useCallback((view: AppView) => {
+    setActiveShareRouteToken(null);
+    setActiveView(view);
+    if (typeof window !== 'undefined') {
+      const targetPath = resolvePathForView(view);
+      // Preserve /<src>-ke-<tgt> path only when returning to converter on a format-pair landing URL
+      const isFormatPairPath = /^\/([a-z0-9.]+)-(?:ke|to)-([a-z0-9.]+)$/i.test(window.location.pathname);
+      const nextPath = view === 'converter' && isFormatPairPath ? window.location.pathname : targetPath;
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({}, '', nextPath);
       }
-      setActiveView(view);
-    },
-    [activeShareRouteToken]
-  );
+      const seo = resolveDynamicSeoMeta(nextPath);
+      document.title = seo.title;
+    }
+  }, []);
 
   const handleShareQueueItem = useCallback(
     async (id: string) => {
@@ -662,6 +805,7 @@ export default function App() {
           method: 'POST',
           headers: {
             'Content-Type': targetItem.result.outputMime || 'application/octet-stream',
+            'X-Requested-With': 'XMLHttpRequest',
             'X-VZ-File-Name': encodeURIComponent(targetItem.result.outputFileName),
             'X-VZ-Source-Format': targetItem.sourceExt,
             'X-VZ-Target-Format': targetItem.targetExt,
@@ -701,7 +845,10 @@ export default function App() {
       try {
         const res = await fetch(`/api/v1/shares/from-job/${encodeURIComponent(jobId)}`, {
           method: 'POST',
-          headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
         });
         const data = (await res.json().catch(() => ({}))) as {
           share?: ShareLinkRecord;
@@ -729,6 +876,7 @@ export default function App() {
         const res = await fetch(`/api/v1/shares/${encodeURIComponent(share.token)}`, {
           method: 'DELETE',
           headers: {
+            'X-Requested-With': 'XMLHttpRequest',
             ...(share.revokeToken ? { 'X-VZ-Revoke-Token': share.revokeToken } : {}),
             ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
           },
@@ -767,6 +915,9 @@ export default function App() {
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onOpenAuthModal={() => setAuthModalOpen(true)}
+        onOpenPwaModal={() => setPwaModalOpen(true)}
+        isPwaInstalled={pwa.isPwaInstalled}
+        offlineFormatCount={pwa.capabilities.offlineSupportedSourceExts.length}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -779,9 +930,80 @@ export default function App() {
           authUser={authUser}
           onOpenAuthModal={() => setAuthModalOpen(true)}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          onOpenPwaModal={() => setPwaModalOpen(true)}
+          isPwaInstalled={pwa.isPwaInstalled}
+          effectiveIsOffline={pwa.effectiveIsOffline}
+          canSupportOfflinePwa={pwa.capabilities.canSupportOfflinePwa}
         />
 
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+          {/* Non-intrusive inline PWA & Offline Mode Status / Gate Banner */}
+          {(pwa.effectiveIsOffline || pwaOfflineGateNotice) && (
+            <div
+              className={`mb-6 rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                !pwa.capabilities.canSupportOfflinePwa
+                  ? 'border-red-400/50 bg-red-50/80 dark:bg-red-950/30 text-red-900 dark:text-red-200'
+                  : pwa.isPwaInstalled
+                  ? 'border-emerald-400/50 bg-emerald-50/80 dark:bg-emerald-950/25 text-emerald-950 dark:text-emerald-200'
+                  : 'border-amber-400/60 bg-amber-50/90 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200'
+              }`}
+            >
+              <div className="space-y-1 text-xs sm:text-sm">
+                <div className="font-mono text-[11px] font-semibold uppercase">
+                  {!pwa.capabilities.canSupportOfflinePwa
+                    ? lang === 'id'
+                      ? `Browser Diarsir / Tidak Didukung (${pwa.capabilities.browserSpec.name})`
+                      : `Shaded / Unsupported Browser (${pwa.capabilities.browserSpec.name})`
+                    : pwa.isPwaInstalled
+                    ? lang === 'id'
+                      ? `Mode Offline PWA Aktif · ${pwa.capabilities.offlineSupportedSourceExts.length} Format Sumber Didukung di Perangkat Ini`
+                      : `PWA Offline Mode Active · ${pwa.capabilities.offlineSupportedSourceExts.length} Source Formats Supported on This Device`
+                    : lang === 'id'
+                    ? 'Mode Offline Terkunci · Wajib Instal Aplikasi PWA VZ Convert'
+                    : 'Offline Mode Locked · Requires Installed VZ Convert PWA'}
+                </div>
+                <p className="text-xs opacity-90">
+                  {pwaOfflineGateNotice ||
+                    (pwa.isPwaInstalled
+                      ? lang === 'id'
+                        ? `Anda sedang berada dalam Mode Offline (${pwa.capabilities.osLabel} · ${pwa.capabilities.browserSpec.name}). Konversi lokal Gambar, Dokumen, Spreadsheet, PDF Studio, ZIP, dan Paket .vz* berjalan 100% tanpa internet hingga ${pwa.capabilities.hardware.recommendedOfflineMaxMb} MB/berkas.`
+                        : `You are in Offline Mode (${pwa.capabilities.osLabel} · ${pwa.capabilities.browserSpec.name}). Local conversions for Images, Documents, Spreadsheets, PDF Studio, ZIP, and .vz* packages run 100% offline up to ${pwa.capabilities.hardware.recommendedOfflineMaxMb} MB/file.`
+                      : lang === 'id'
+                      ? 'Koneksi internet terputus (atau simulasi offline aktif). Pasang VZ Convert sebagai PWA atau aktifkan verifikasi PWA di panduan untuk membuka kunci konversi offline.'
+                      : 'Internet connection is offline (or offline simulation is active). Install VZ Convert as a PWA or enable PWA verification in the guide to unlock offline conversions.')}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPwaModalOpen(true)}
+                  className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {pwa.isPwaInstalled
+                    ? lang === 'id'
+                      ? 'Lihat Daftar Format Offline'
+                      : 'View Offline Formats'
+                    : lang === 'id'
+                    ? 'Instal PWA & Buka Mode Offline'
+                    : 'Install PWA & Unlock Offline'}
+                </button>
+                {pwa.isSimulatedOffline && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pwa.setSimulatedOffline(false);
+                      setPwaOfflineGateNotice(null);
+                    }}
+                    className="px-2.5 py-2 rounded-lg border border-current/30 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {lang === 'id' ? 'Matikan Simulasi' : 'Exit Sim'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {activeShareRouteToken ? (
             <ShareDownloadView
               token={activeShareRouteToken}
@@ -828,11 +1050,23 @@ export default function App() {
               ) : null}
 
               {activeView === 'pdf-studio' ? (
-                <PdfStudioView lang={lang} onRecordJob={recordClientConversionJob} />
+                <PdfStudioView
+                  lang={lang}
+                  onRecordJob={recordClientConversionJob}
+                  effectiveIsOffline={pwa.effectiveIsOffline}
+                  isPwaInstalled={pwa.isPwaInstalled}
+                  onRequirePwaInstall={() => setPwaModalOpen(true)}
+                />
               ) : null}
 
               {activeView === 'vz-package' ? (
-                <VzPackageView lang={lang} onRecordJob={recordClientConversionJob} />
+                <VzPackageView
+                  lang={lang}
+                  onRecordJob={recordClientConversionJob}
+                  effectiveIsOffline={pwa.effectiveIsOffline}
+                  isPwaInstalled={pwa.isPwaInstalled}
+                  onRequirePwaInstall={() => setPwaModalOpen(true)}
+                />
               ) : null}
 
               {activeView === 'jobs' ? (
@@ -857,13 +1091,27 @@ export default function App() {
                 />
               ) : null}
 
+              {activeView === 'changelog' ? <ChangelogView lang={lang} /> : null}
+
               {activeView === 'legal' ? <LegalAndReleaseView lang={lang} /> : null}
             </>
           )}
         </main>
 
-        <BrandFooter lang={lang} onSelectView={handleSelectMainView} />
+        <BrandFooter
+          lang={lang}
+          onSelectView={handleSelectMainView}
+          onOpenPwaModal={() => setPwaModalOpen(true)}
+          isPwaInstalled={pwa.isPwaInstalled}
+        />
       </div>
+
+      <PWAInstallGuideModal
+        isOpen={pwaModalOpen}
+        onClose={() => setPwaModalOpen(false)}
+        lang={lang}
+        pwa={pwa}
+      />
 
       <AuthSsoModal
         open={authModalOpen}

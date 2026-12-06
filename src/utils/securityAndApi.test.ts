@@ -372,6 +372,201 @@ test('3-Hour Share Links build confined R2 keys, custom CDN URLs (convert.vz.cdn
   assert.equal(isShareExpired(new Date(now - 1000).toISOString(), now), true);
 });
 
+test('v0.4.0-dev SEO & AI Crawler generators produce valid dynamic 1200x630 OG cards, monogram icons, llms/llvm indexes, and Changelog route meta', async () => {
+  const {
+    buildHumansTxt,
+    buildLlmsFullText,
+    buildLlmsSummaryText,
+    buildRobotsTxt,
+    buildSitemapXml,
+    renderAdaptiveMonogramSvg,
+    renderDynamicOgCardSvg,
+  } = await import('./seoAndCrawlerAssets');
+  const { resolveDynamicSeoMeta } = await import('../data/formats');
+
+  const iconSvg = renderAdaptiveMonogramSvg(128);
+  assert.ok(iconSvg.includes('<svg'));
+  assert.ok(iconSvg.includes('width="128"'));
+  assert.ok(iconSvg.includes('vzConvertGrad'));
+
+  const ogDefault = renderDynamicOgCardSvg({ view: 'home' });
+  assert.ok(ogDefault.includes('width="1200" height="630"'));
+  assert.ok(ogDefault.includes('convert.vz.gay'));
+
+  const ogPair = renderDynamicOgCardSvg({ pathname: '/docx-ke-pdf', from: 'docx', to: 'pdf' });
+  assert.ok(ogPair.includes('DOCX'));
+  assert.ok(ogPair.includes('PDF'));
+
+  const ogChangelog = renderDynamicOgCardSvg({ pathname: '/changelog', view: 'changelog' });
+  assert.ok(ogChangelog.includes('Changelog'));
+  assert.ok(ogChangelog.includes('v0.5.0-dev'));
+
+  const llmsTxt = buildLlmsSummaryText();
+  assert.ok(llmsTxt.includes('# VZ Convert (convert.vz.gay)'));
+  assert.ok(llmsTxt.includes('SpecializedNicheContainer'));
+  assert.ok(llmsTxt.includes('/changelog'));
+  assert.ok(llmsTxt.includes('llvm-full.txt'));
+
+  const llmsFull = buildLlmsFullText();
+  assert.ok(llmsFull.includes('245'));
+  assert.ok(llmsFull.includes('v0.5.0-dev'));
+  assert.ok(llmsFull.includes('v0.4.0-dev'));
+  assert.ok(llmsFull.includes('v0.1.0-dev'));
+
+  const humansTxt = buildHumansTxt();
+  assert.ok(humansTxt.includes('PT Galeri Langkah Bahagia Yuwana'));
+
+  const robotsTxt = buildRobotsTxt();
+  assert.ok(robotsTxt.includes('User-agent: GPTBot'));
+  assert.ok(robotsTxt.includes('Allow: /llms.txt'));
+  assert.ok(robotsTxt.includes('Sitemap: https://convert.vz.gay/sitemap.xml'));
+
+  const sitemapXml = buildSitemapXml();
+  assert.ok(sitemapXml.includes('<loc>https://convert.vz.gay/changelog</loc>'));
+  assert.ok(sitemapXml.includes('<loc>https://convert.vz.gay/llms-full.txt</loc>'));
+
+  const changelogSeo = resolveDynamicSeoMeta('/changelog');
+  assert.ok(changelogSeo.title.includes('Changelog'));
+  assert.equal(changelogSeo.canonicalPath, '/changelog');
+  assert.equal(changelogSeo.ogImageUrl, 'https://convert.vz.gay/api/og?view=changelog');
+
+  const pairSeo = resolveDynamicSeoMeta('/docx-ke-pdf');
+  assert.equal(pairSeo.ogImageUrl, 'https://convert.vz.gay/api/og?from=docx&to=pdf');
+});
+
+test('v0.4.0-dev SSO Auth0 security hardening enforces SHA-256 session cache eviction, CSRF guard, CSP header, and storage integrity checksums', async () => {
+  const {
+    buildContentSecurityPolicyHeader,
+    computeSha256Hex,
+    evictSessionCacheByBearer,
+    verifyMutationCsrfGuard,
+  } = await import('./auth0Verify');
+  const { computeStorageChecksum } = await import('./auth0Client');
+
+  const hashA = await computeSha256Hex('token-alpha');
+  const hashB = await computeSha256Hex('token-alpha');
+  assert.equal(hashA, hashB);
+  assert.equal(hashA.length, 64);
+
+  const evicted = await evictSessionCacheByBearer('Bearer vz-local-dev-preview');
+  assert.equal(typeof evicted, 'boolean');
+
+  const csp = buildContentSecurityPolicyHeader(false);
+  assert.ok(csp.includes("default-src 'self'"));
+  assert.ok(csp.includes('https://accounts.vz.gay'));
+  assert.ok(csp.includes("object-src 'none'"));
+
+  // CSRF mutation guard rejects forged cross-site Origin
+  const forgedOriginCheck = verifyMutationCsrfGuard({
+    method: 'POST',
+    originHeader: 'https://evil-phishing.example',
+    requestedWithHeader: 'XMLHttpRequest',
+    allowLocalDev: false,
+  });
+  assert.equal(forgedOriginCheck.allowed, false);
+
+  // CSRF mutation guard accepts trusted *.vz.gay Origin with X-Requested-With
+  const trustedVzCheck = verifyMutationCsrfGuard({
+    method: 'POST',
+    originHeader: 'https://convert.vz.gay',
+    requestedWithHeader: 'XMLHttpRequest',
+    allowLocalDev: false,
+  });
+  assert.equal(trustedVzCheck.allowed, true);
+
+  // Checksum utility produces deterministic integrity tags
+  const c1 = computeStorageChecksum('vz_theme', 'dark');
+  const c2 = computeStorageChecksum('vz_theme', 'dark');
+  const c3 = computeStorageChecksum('vz_theme', 'light');
+  assert.equal(c1, c2);
+  assert.notEqual(c1, c3);
+});
+
+test('v0.5.0-dev Multi-Browser/Multi-OS PWA & Device Capability Detector verifies compatible browsers (Chrome, Firefox, Opera, Safari), shades incompatible browsers (Internet Explorer, ADM, Opera Mini, In-App WebView), and dynamically resolves offline formats', async () => {
+  const {
+    BROWSER_COMPATIBILITY_CATALOG,
+    detectDeviceOfflineCapabilities,
+    isConversionPairSupportedOffline,
+  } = await import('./pwaDeviceCapabilities');
+
+  // 1. Compatible browsers: Chrome, Firefox, Opera, Safari
+  const chromeCaps = detectDeviceOfflineCapabilities({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    hasServiceWorker: true,
+    hasCacheStorage: true,
+    hasWebAssembly: true,
+    cpuCores: 8,
+    deviceMemoryGb: 8,
+    canvasWebpSupported: true,
+    canvasAvifSupported: true,
+  });
+  assert.equal(chromeCaps.os, 'windows');
+  assert.equal(chromeCaps.browserId, 'chrome');
+  assert.equal(chromeCaps.canSupportOfflinePwa, true);
+  assert.equal(chromeCaps.browserSpec.isShadedIncompatible, false);
+  assert.equal(chromeCaps.hardware.recommendedOfflineMaxMb, 128);
+  assert.ok(chromeCaps.offlineSupportedTargetExts.includes('webp'));
+  assert.ok(chromeCaps.offlineSupportedTargetExts.includes('avif'));
+  assert.equal(isConversionPairSupportedOffline('png', 'webp', chromeCaps, false).supported, true);
+  assert.equal(isConversionPairSupportedOffline('csv', 'xlsx', chromeCaps, false).supported, true);
+  assert.equal(isConversionPairSupportedOffline('vzdoc', 'pdf', chromeCaps, false).supported, true);
+  // Cloud container format (.dwg -> .dxf) or OCR must require online mode
+  assert.equal(isConversionPairSupportedOffline('dwg', 'dxf', chromeCaps, false).supported, false);
+  assert.equal(isConversionPairSupportedOffline('pdf', 'txt', chromeCaps, true).supported, false);
+
+  const firefoxCaps = detectDeviceOfflineCapabilities({
+    userAgent: 'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0',
+    hasServiceWorker: true,
+    hasCacheStorage: true,
+    hasWebAssembly: true,
+    canvasWebpSupported: true,
+    canvasAvifSupported: false,
+  });
+  assert.equal(firefoxCaps.os, 'linux');
+  assert.equal(firefoxCaps.browserId, 'firefox');
+  assert.equal(firefoxCaps.canSupportOfflinePwa, true);
+  assert.equal(firefoxCaps.browserSpec.supportTier, 'manual_install_supported');
+  assert.equal(isConversionPairSupportedOffline('png', 'avif', firefoxCaps, false).supported, false);
+
+  const operaCaps = detectDeviceOfflineCapabilities({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36 OPR/115.0.0.0',
+    hasServiceWorker: true,
+    hasCacheStorage: true,
+    hasWebAssembly: true,
+  });
+  assert.equal(operaCaps.os, 'macos');
+  assert.equal(operaCaps.browserId, 'opera');
+  assert.equal(operaCaps.canSupportOfflinePwa, true);
+
+  // 2. Shaded Incompatible Browsers: Internet Explorer, Advanced Download Manager (ADM), Opera Mini, In-App WebView
+  const ieCaps = detectDeviceOfflineCapabilities({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko',
+    hasServiceWorker: false,
+    hasCacheStorage: false,
+    hasWebAssembly: false,
+  });
+  assert.equal(ieCaps.browserId, 'ie_legacy');
+  assert.equal(ieCaps.canSupportOfflinePwa, false);
+  assert.equal(ieCaps.browserSpec.isShadedIncompatible, true);
+  assert.equal(ieCaps.offlineSupportedSourceExts.length, 0);
+  assert.equal(isConversionPairSupportedOffline('png', 'jpg', ieCaps, false).supported, false);
+
+  const admCaps = detectDeviceOfflineCapabilities({
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Advanced Download Manager ADM/14.0',
+    hasServiceWorker: true,
+    hasCacheStorage: true,
+    hasWebAssembly: true,
+  });
+  assert.equal(admCaps.browserId, 'adm_downloader');
+  assert.equal(admCaps.canSupportOfflinePwa, false);
+  assert.equal(admCaps.browserSpec.isShadedIncompatible, true);
+
+  const shadedCount = BROWSER_COMPATIBILITY_CATALOG.filter((b) => b.isShadedIncompatible).length;
+  assert.ok(shadedCount >= 4);
+});
+
+
+
 
 
 

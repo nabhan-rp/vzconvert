@@ -856,13 +856,14 @@ export interface DynamicSeoMeta {
   title: string;
   description: string;
   canonicalPath: string;
+  ogImageUrl: string;
   sourceExt?: string;
   targetExt?: string;
 }
 
 /**
  * Shared SEO route resolver used both by the SPA router and Cloudflare Worker HTMLRewriter
- * so URLs like /docx-ke-pdf, /tar.gz-ke-zip, or /vzdoc-ke-pdf get rich dynamic <title>, <meta>, and OG tags!
+ * so URLs like /changelog, /docx-ke-pdf, /dwg-ke-svg, or /vzdoc-ke-pdf get rich dynamic <title>, <meta>, and OG tags!
  */
 export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
@@ -875,17 +876,70 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     if (srcSpec && tgtSpec) {
       return {
         title: `Konversi ${src.toUpperCase()} ke ${tgt.toUpperCase()} Gratis & Cepat · VZ Convert (convert.vz.gay)`,
-        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau Cloudflare Edge dengan OCR opsional dan auto-hapus server 3 jam. Bagian dari ekosistem vz.gay.`,
+        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau 4-Tier Cloudflare Containers dengan OCR opsional dan auto-hapus server 3 jam. Bagian dari ekosistem vz.gay.`,
         canonicalPath: `/${src}-ke-${tgt}`,
+        ogImageUrl: `https://convert.vz.gay/api/og?from=${encodeURIComponent(src)}&to=${encodeURIComponent(tgt)}`,
         sourceExt: src,
         targetExt: tgt,
       };
     }
   }
+
+  if (cleanPath === '/changelog') {
+    return {
+      title: 'Changelog & Catatan Rilis (v0.1.0-dev s.d. v0.5.0-dev) · VZ Convert (convert.vz.gay)',
+      description:
+        'Riwayat pengembangan SemVer VZ Convert (v0.1.0-dev hingga v0.5.0-dev): PWA Multi-Browser/Multi-OS & Mode Offline Eksklusif PWA, Arsitektur 4-Tier Cloudflare Containers (Calibre, Inkscape, LibreDWG), 245 format, OCR 6 bahasa, indeks AI crawler llms.txt, dan keamanan Galbay SSO.',
+      canonicalPath: '/changelog',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=changelog',
+    };
+  }
+
+  if (cleanPath === '/pdf-studio') {
+    return {
+      title: 'PDF Studio & Ekstraksi Teks OCR 6 Bahasa · VZ Convert (convert.vz.gay)',
+      description:
+        'Gabung (Merge), Pisah (Split), Putar (Rotate), Watermark PDF, serta ekstraksi teks OCR 6 bahasa (Indonesia, Inggris, Jepang, Arab, Mandarin) di convert.vz.gay.',
+      canonicalPath: '/pdf-studio',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=pdf-studio',
+    };
+  }
+
+  if (cleanPath === '/vz-package') {
+    return {
+      title: 'Inspektor & Konverter Paket .vz* (VZ Open Package v2.0.0) · VZ Convert (convert.vz.gay)',
+      description:
+        'Periksa manifest SHA-256 dan konversi 20 format native ekosistem vz.gay (.vzdoc, .vzsheet, .vzslide, .vzcite, .vzdesk, .vzbk) ke PDF, DOCX, XLSX, atau ZIP.',
+      canonicalPath: '/vz-package',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=vz-package',
+    };
+  }
+
+  if (cleanPath === '/api-docs' || cleanPath === '/ecosystem') {
+    return {
+      title: 'Dokumentasi REST API v1 & Service Binding RPC · VZ Convert (convert.vz.gay)',
+      description:
+        'Integrasi konversi 245 format via REST API v1, Cloudflare Service Binding RPC (ConverterRPC), Hybrid FFmpeg Failover, dan webhook HMAC-SHA256.',
+      canonicalPath: '/api-docs',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=ecosystem',
+    };
+  }
+
+  if (cleanPath === '/legal') {
+    return {
+      title: 'Kebijakan Privasi (UU PDP), Syarat Layanan & Retensi 3 Jam · VZ Convert (convert.vz.gay)',
+      description:
+        'Kepatuhan UU No. 27/2022 (UU PDP), kebijakan TLD .gay, penghapusan otomatis berkas sementara R2 maksimal 3 jam, dan pelaporan Abuse/DMCA oleh PT Galeri Langkah Bahagia Yuwana (galbay).',
+      canonicalPath: '/legal',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=legal',
+    };
+  }
+
   return {
-    title: 'VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay',
+    title: 'VZ Convert — Konverter File Multi-Ekstensi & OCR · convert.vz.gay',
     description:
-      'Konversi 245 ekstensi lintas 12 kategori (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon & paket .vz*) dengan dukungan OCR dan retensi server 3 jam di convert.vz.gay.',
+      'Konversi 245 ekstensi lintas 12 kategori (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon & paket .vz*) dengan dukungan OCR 6 bahasa, 4-Tier Cloud Containers, dan auto-hapus server 3 jam di convert.vz.gay.',
     canonicalPath: '/',
+    ogImageUrl: 'https://convert.vz.gay/api/og',
   };
 }

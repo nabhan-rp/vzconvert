@@ -7,6 +7,7 @@ export type AppView =
   | 'vz-package'
   | 'jobs'
   | 'ecosystem'
+  | 'changelog'
   | 'legal';
 
 export type FormatCategory =

@@ -32,9 +32,18 @@ interface VzPackageViewProps {
     outputBytes: number;
     durationMs: number;
   }) => Promise<void>;
+  effectiveIsOffline?: boolean;
+  isPwaInstalled?: boolean;
+  onRequirePwaInstall?: () => void;
 }
 
-export const VzPackageView: React.FC<VzPackageViewProps> = ({ lang, onRecordJob }) => {
+export const VzPackageView: React.FC<VzPackageViewProps> = ({
+  lang,
+  onRecordJob,
+  effectiveIsOffline = false,
+  isPwaInstalled = false,
+  onRequirePwaInstall,
+}) => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [inspection, setInspection] = useState<VzPackageInspection | null>(null);
   const [targetExt, setTargetExt] = useState('docx');
@@ -57,7 +66,21 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({ lang, onRecordJob 
   const inspectInputRef = useRef<HTMLInputElement | null>(null);
   const zipPackInputRef = useRef<HTMLInputElement | null>(null);
 
+  const checkOfflinePwaGate = (): boolean => {
+    if (effectiveIsOffline && !isPwaInstalled) {
+      setError(
+        lang === 'id'
+          ? 'Syarat Mode Offline: Inspektor & Konverter Paket .vz* tanpa internet hanya aktif setelah Aplikasi VZ Convert (PWA) terinstal di perangkat Anda.'
+          : 'Offline Mode Requirement: Offline .vz* Package Inspector & Converter is exclusively unlocked after installing the VZ Convert (PWA) app.'
+      );
+      onRequirePwaInstall?.();
+      return false;
+    }
+    return true;
+  };
+
   const runInspection = async (file: File) => {
+    if (!checkOfflinePwaGate()) return;
     setBusy(true);
     setError(null);
     setConvertedInfo(null);
@@ -82,6 +105,7 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({ lang, onRecordJob 
 
   const handleConvertInspected = async () => {
     if (!selectedFile) return;
+    if (!checkOfflinePwaGate()) return;
     setConverting(true);
     setError(null);
     try {
@@ -97,14 +121,16 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({ lang, onRecordJob 
         bytes: res.outputBytes,
         durationMs: res.durationMs,
       });
-      await onRecordJob({
-        inputFileName: selectedFile.name,
-        sourceFormat: inspection?.extension || 'vzdoc',
-        targetFormat: targetExt,
-        inputBytes: selectedFile.size,
-        outputBytes: res.outputBytes,
-        durationMs: res.durationMs,
-      });
+      if (!effectiveIsOffline) {
+        await onRecordJob({
+          inputFileName: selectedFile.name,
+          sourceFormat: inspection?.extension || 'vzdoc',
+          targetFormat: targetExt,
+          inputBytes: selectedFile.size,
+          outputBytes: res.outputBytes,
+          durationMs: res.durationMs,
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Konversi paket gagal.');
     } finally {
@@ -113,6 +139,7 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({ lang, onRecordJob 
   };
 
   const handleBuildVzDoc = async () => {
+    if (!checkOfflinePwaGate()) return;
     setError(null);
     const pkg = await buildVzDocPackage({
       title: newDocTitle.trim() || 'Dokumen VZ',
@@ -130,6 +157,7 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({ lang, onRecordJob 
   };
 
   const handlePackZipFiles = async (fileList: FileList) => {
+    if (!checkOfflinePwaGate()) return;
     setError(null);
     const entries = await Promise.all(
       Array.from(fileList).map(async (f) => ({

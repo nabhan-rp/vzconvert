@@ -1,11 +1,12 @@
 import type { Language } from '../types/converter';
 
-export const APP_VERSION = 'v0.2.0-dev';
+export const APP_VERSION = 'v0.5.0-dev';
 
 export const ECOSYSTEM_LINKS = [
   { label: 'vz.gay', desc: { id: 'Portal Utama', en: 'Main Portal' }, url: 'https://vz.gay' },
   { label: 'desk.vz.gay', desc: { id: 'VZ Desk (17 Aplikasi)', en: 'VZ Desk (17 Apps)' }, url: 'https://desk.vz.gay' },
   { label: 'builder.vz.gay', desc: { id: 'VZ Builder (3-in-1)', en: 'VZ Builder (3-in-1)' }, url: 'https://builder.vz.gay' },
+  { label: 'fit.vz.gay', desc: { id: 'VZ Fit & Health', en: 'VZ Fit & Health' }, url: 'https://fit.vz.gay' },
   { label: 'data.vz.gay', desc: { id: 'VZ Data (Drive)', en: 'VZ Data (Drive)' }, url: 'https://data.vz.gay' },
   { label: 'files.vz.gay', desc: { id: 'VZ Files', en: 'VZ Files' }, url: 'https://files.vz.gay' },
   { label: 'mail.vz.gay', desc: { id: 'VZ Mail & Links', en: 'VZ Mail & Links' }, url: 'https://mail.vz.gay' },
@@ -32,6 +33,7 @@ export interface CopyDict {
     vzPackage: string;
     jobs: string;
     ecosystem: string;
+    changelog: string;
     legal: string;
   };
   topBar: {
@@ -97,6 +99,7 @@ export const COPY: Record<Language, CopyDict> = {
       vzPackage: 'VZ Package & Arsip',
       jobs: 'Riwayat & Antrean Job',
       ecosystem: 'API & Pengembang',
+      changelog: 'Changelog (Dev)',
       legal: 'Legal, Privasi & Rilis',
     },
     topBar: {
@@ -162,6 +165,7 @@ export const COPY: Record<Language, CopyDict> = {
       vzPackage: 'VZ Package & Archives',
       jobs: 'Job History & Queue',
       ecosystem: 'API & Developers',
+      changelog: 'Changelog (Dev)',
       legal: 'Legal, Privacy & Releases',
     },
     topBar: {
@@ -215,25 +219,125 @@ export const COPY: Record<Language, CopyDict> = {
   },
 };
 
-export const CHANGELOG_ENTRIES = [
+export type ChangelogCategoryTag = 'architecture' | 'formats' | 'security' | 'seo';
+
+export interface ChangelogReleaseEntry {
+  version: string;
+  date: string;
+  channel: 'dev';
+  tags: ChangelogCategoryTag[];
+  summaryMetrics: { id: string; en: string };
+  title: { id: string; en: string };
+  highlights: { id: string[]; en: string[] };
+}
+
+export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
+  {
+    version: 'v0.5.0-dev',
+    date: '2026-12-06',
+    channel: 'dev',
+    tags: ['architecture', 'formats', 'security'],
+    summaryMetrics: {
+      id: 'PWA Multi-OS/Browser · Tombol Instal 1-Klik & Panduan · Detektor Perangkat & Mode Offline Eksklusif PWA',
+      en: 'Multi-OS/Browser PWA · 1-Click Install & Guide · Device Detector & PWA-Exclusive Offline Mode',
+    },
+    title: {
+      id: 'Progressive Web App (PWA) Multi-Browser/Multi-OS, Detektor Kompatibilitas Perangkat & Mode Konversi Offline Eksklusif PWA',
+      en: 'Multi-Browser/Multi-OS Progressive Web App (PWA), Device Compatibility Detector & PWA-Exclusive Offline Conversion Mode',
+    },
+    highlights: {
+      id: [
+        'Menambahkan kepatuhan penuh PWA lintas platform (/manifest.webmanifest, Service Worker Workbox precaching, ikon PNG 192×192, 512×512, maskable 512×512, dan apple-touch-icon.png 180×180 untuk iOS/iPadOS Safari).',
+        'Menghadirkan tombol "Instal PWA" non-intrusif di TopBar, Sidebar, dan Footer beserta modal panduan instalasi multi-OS/browser (Windows, macOS, Linux, Android, iOS/iPadOS; Chrome, Edge, Brave, Opera, Safari, Firefox) bergaya ekosistem vz.gay tanpa auto-popup yang mengganggu.',
+        'Membangun Detektor Kompatibilitas Perangkat & Browser secara runtime (memeriksa encoder Canvas PNG/JPEG/WebP/AVIF, WebAssembly, Service Worker, Cache Storage, core CPU & estimasi RAM) serta mengarsir browser tidak kompatibel (Internet Explorer, Advanced Download Manager/ADM, Opera Mini/UC Mini, dan WebView aplikasi sosial).',
+        'Mengaktifkan Mode Konversi Offline eksklusif setelah PWA terinstal untuk Gambar, Dokumen, Spreadsheet/Tabel, Slide PPTX, Arsip ZIP, PDF Studio, dan 17 format Paket .vz* sesuai kemampuan perangkat.',
+      ],
+      en: [
+        'Added full cross-platform PWA compliance (/manifest.webmanifest, Workbox precaching Service Worker, 192×192, 512×512, 512×512 maskable PNG icons, and 180×180 apple-touch-icon.png for iOS/iPadOS Safari).',
+        'Mounted non-intrusive "Install PWA" buttons in the TopBar, Sidebar, and Footer with a multi-OS/browser installation guide modal (Windows, macOS, Linux, Android, iOS/iPadOS; Chrome, Edge, Brave, Opera, Safari, Firefox) following vz.gay ecosystem conventions with zero auto-popup nagging.',
+        'Built a runtime Device & Browser Compatibility Detector (probing Canvas PNG/JPEG/WebP/AVIF encoders, WebAssembly, Service Worker, Cache Storage, CPU cores & RAM) while visually shading/hatching incompatible browsers (Internet Explorer, Advanced Download Manager/ADM, Opera Mini/UC Mini, and social in-app WebViews).',
+        'Unlocked PWA-exclusive Offline Conversion Mode once the PWA is installed for Images, Documents, Spreadsheets/Tables, PPTX Slides, ZIP Archives, PDF Studio, and 17 .vz* Open Package formats tailored to device capabilities.',
+      ],
+    },
+  },
+  {
+    version: 'v0.4.0-dev',
+    date: '2026-12-06',
+    channel: 'dev',
+    tags: ['seo', 'security', 'architecture'],
+    summaryMetrics: {
+      id: 'OG Card Dinamis 1200×630 · 7 Varian llms/llvm · JWKS RS256 SHA-256 Cache · CSP & CSRF',
+      en: 'Dynamic 1200×630 OG Card · 7 llms/llvm Variants · JWKS RS256 SHA-256 Cache · CSP & CSRF',
+    },
+    title: {
+      id: 'Optimasi SEO, Kartu Sosial OpenGraph Dinamis (/api/og), Indeks AI Crawler & Penguatan Keamanan SSO Auth0',
+      en: 'SEO Optimization, Dynamic OpenGraph Social Cards (/api/og), AI Crawler Indexes & SSO Auth0 Hardening',
+    },
+    highlights: {
+      id: [
+        'Menambahkan ikon monogram VZ Convert (/favicon.svg, /favicon-convert.svg, /apple-touch-icon.svg, /api/icon) serta generator kartu gambar pratinjau OpenGraph dinamis 1200×630 (/api/og) yang menyesuaikan rute dan pasangan format konversi.',
+        'Menyediakan seluruh varian manifest indeks AI crawler dwibahasa (/llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full), /humans.txt, /robots.txt, /sitemap.xml, serta Schema.org JSON-LD @graph di index.html.',
+        'Memperkuat keamanan akun Galbay SSO (accounts.vz.gay) dengan verifikasi kriptografi JWT RS256 via JWKS, cache sesi berbasis digest SHA-256 yang dibersihkan otomatis saat keluar (POST /api/auth/logout), proteksi CSRF Origin & X-Requested-With, checksum integritas penyimpanan lokal, serta header keamanan HTTP (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
+        'Menghadirkan halaman khusus /changelog interaktif untuk menelusuri riwayat versi pengembangan SemVer v0.1.0-dev hingga v0.4.0-dev dengan filter kategori dan pencarian instan.',
+      ],
+      en: [
+        'Added the VZ Convert monogram icon (/favicon.svg, /favicon-convert.svg, /apple-touch-icon.svg, /api/icon) and a dynamic 1200×630 OpenGraph social preview card generator (/api/og) tailored per route and conversion format pair.',
+        'Published all bilingual AI crawler index manifest variants (/llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full), /humans.txt, /robots.txt, /sitemap.xml, and Schema.org JSON-LD @graph structured data in index.html.',
+        'Hardened Galbay SSO (accounts.vz.gay) session security with RS256 JWKS signature verification, SHA-256 hashed session caching with instant eviction on sign-out (POST /api/auth/logout), Origin & X-Requested-With CSRF protection, localStorage integrity checksums, and strict HTTP security headers (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
+        'Launched a dedicated interactive /changelog route covering SemVer development releases v0.1.0-dev through v0.4.0-dev with category filtering and live search.',
+      ],
+    },
+  },
+  {
+    version: 'v0.3.0-dev',
+    date: '2026-12-06',
+    channel: 'dev',
+    tags: ['architecture', 'formats'],
+    summaryMetrics: {
+      id: 'Tier 4 SpecializedNicheContainer (standard-1 · 8 GB Disk) · LibreDWG + Calibre + Inkscape · Scale-to-Zero 1m',
+      en: 'Tier 4 SpecializedNicheContainer (standard-1 · 8 GB Disk) · LibreDWG + Calibre + Inkscape · Scale-to-Zero 1m',
+    },
+    title: {
+      id: 'Arsitektur Modular 4-Tier Cloudflare Containers & Tier 4 Specialized Niche Engine (Scale-to-Zero)',
+      en: 'Modular 4-Tier Cloudflare Containers Architecture & Tier 4 Specialized Niche Engine (Scale-to-Zero)',
+    },
+    highlights: {
+      id: [
+        'Membangun Tier 4 SpecializedNicheContainer di instance standard-1 (1/2 vCPU, 4 GiB RAM, 8 GB Disk) dengan kebijakan sleepAfter 1 menit (scale-to-zero, biaya idle 0 saat tidak digunakan) dan max_instances 2.',
+        'Mengintegrasikan Calibre (ebook-convert untuk .mobi, .azw3, .lit, .lrf, .pdb, .chm), Inkscape (.cdr, .vsd, .ai, .emf, .wmf), serta kompilasi multi-stage GNU LibreDWG (dwg2dxf, dwg2SVG, dxf2dwg) + Python ezdxf/matplotlib untuk konversi CAD 2 arah (.dwg ↔ .dxf → .svg/.pdf/.png).',
+        'Merampingkan ukuran image container OfficeContainer (~867 MB di basic), AssetRawArchiveContainer (~650 MB di lite dengan librsvg2 & fontforge-nox), dan MediaFfmpegContainer (~504 MB di standard-2) serta memecah layer Docker agar deploy ke Cloudflare Registry cepat dan bebas timeout.',
+      ],
+      en: [
+        'Introduced Tier 4 SpecializedNicheContainer on Cloudflare standard-1 (1/2 vCPU, 4 GiB RAM, 8 GB Disk) with 1-minute scale-to-zero (zero idle cost when unused) and max_instances 2.',
+        'Integrated Calibre (ebook-convert for .mobi, .azw3, .lit, .lrf, .pdb, .chm), Inkscape (.cdr, .vsd, .ai, .emf, .wmf), and multi-stage compiled GNU LibreDWG (dwg2dxf, dwg2SVG, dxf2dwg) + Python ezdxf/matplotlib for bidirectional CAD conversion (.dwg ↔ .dxf → .svg/.pdf/.png).',
+        'Optimized container images for OfficeContainer (~867 MB on basic), AssetRawArchiveContainer (~650 MB on lite with librsvg2 & fontforge-nox), and MediaFfmpegContainer (~504 MB on standard-2) with compact multi-layer Docker builds for fast, timeout-free Cloudflare Registry deployments.',
+      ],
+    },
+  },
   {
     version: 'v0.2.0-dev',
     date: '2026-12-05',
+    channel: 'dev',
+    tags: ['formats', 'architecture', 'security'],
+    summaryMetrics: {
+      id: '245 Format · 12 Kategori · Toggle OCR 6 Bahasa · Hybrid FFmpeg Failover · Tautan Berbagi R2 3 Jam',
+      en: '245 Formats · 12 Categories · 6-Language OCR Toggle · Hybrid FFmpeg Failover · 3-Hour R2 Share Links',
+    },
     title: {
-      id: 'Katalog 245 Format (12 Kategori), Toggle OCR, Hybrid FFmpeg & Retensi 3 Jam',
-      en: '245-Format Catalog (12 Categories), Toggleable OCR, Hybrid FFmpeg & 3-Hour Retention',
+      id: 'Katalog 245 Format (12 Kategori), Toggle OCR, Hybrid FFmpeg & Tautan Berbagi Sementara 3 Jam',
+      en: '245-Format Catalog (12 Categories), Toggleable OCR, Hybrid FFmpeg & 3-Hour Temporary Share Links',
     },
     highlights: {
       id: [
         'Memperluas katalog format menjadi 245 ekstensi di 12 kategori (Dokumen 23, Gambar/RAW 51, Video 28, Audio 21, Spreadsheet & Data 12, Presentasi/Slide 11, E-book 22, Arsip 39 termasuk .tar.gz/.tar.bz2/.tar.xz, Vektor 10, CAD 3, Fon 5, serta 20 Paket VZ).',
-        'Menambahkan sakelar (toggle on/off) OCR beserta pilihan bahasa (Indonesia + Inggris, Jepang, Arab, Mandarin) untuk PDF, PPT/PPTX/ODP/KEY, DjVu, dan gambar pindaian, serta ekstraktor slide .pptx dan .epub lokal.',
-        'Menetapkan kebijakan retensi berkas sementara di R2 menjadi maksimal 3 jam (180 menit) agar aman bagi unduhan berkas besar di jaringan lambat tanpa penyimpanan permanen.',
-        'Menyediakan halaman dokumentasi REST API v1 publik beserta API Sandbox, kontrol Hybrid FFmpeg khusus admin (CF standard-2 ↔ Azure), dan verifikasi Webhook HMAC-SHA256.',
+        'Menambahkan sakelar (toggle on/off) OCR beserta pilihan 6 bahasa (Indonesia + Inggris, Jepang, Arab, Mandarin) untuk PDF, PPT/PPTX/ODP/KEY, DjVu, dan gambar pindaian, serta ekstraktor slide .pptx dan .epub lokal.',
+        'Menyediakan fitur tautan berbagi sementara (/s/:token) melalui domain CDN R2 khusus (convert.vz.cdn.jajanserver.biz.id) dengan masa berlaku ketat 3 jam (180 menit) dan pencabutan instan (revoke token).',
+        'Meluncurkan dokumentasi REST API v1 publik beserta API Sandbox, kontrol Hybrid FFmpeg khusus admin (CF standard-2 ↔ Azure), dan verifikasi Webhook HMAC-SHA256.',
       ],
       en: [
         'Expanded the format catalog to 245 extensions across 12 categories (Documents 23, Images/RAW 51, Video 28, Audio 21, Spreadsheets & Data 12, Slides 11, E-books 22, Archives 39 including .tar.gz/.tar.bz2/.tar.xz, Vector 10, CAD 3, Fonts 5, and 20 VZ Native packages).',
-        'Added toggleable OCR switches with multi-language support (ind+eng, ind, eng, jpn, ara, chi_sim) for PDF, PPT/PPTX/ODP/KEY, DjVu, and scans, plus native browser .pptx and .epub extraction.',
-        'Set temporary R2 server file retention to a strict 3-hour (180-minute) automatic deletion window—giving slow connections safe download headroom without permanent storage.',
+        'Added toggleable OCR switches with 6-language support (ind+eng, ind, eng, jpn, ara, chi_sim) for PDF, PPT/PPTX/ODP/KEY, DjVu, and scans, plus native browser .pptx and .epub extraction.',
+        'Implemented 3-hour temporary share links (/s/:token) backed by custom R2 CDN domain (convert.vz.cdn.jajanserver.biz.id) with instant token revocation.',
         'Launched the public REST API v1 developer portal with an interactive Sandbox, admin-only Hybrid FFmpeg routing (CF standard-2 ↔ Azure), and HMAC-SHA256 webhook verification.',
       ],
     },
@@ -241,19 +345,26 @@ export const CHANGELOG_ENTRIES = [
   {
     version: 'v0.1.0-dev',
     date: '2026-12-05',
+    channel: 'dev',
+    tags: ['formats', 'security'],
+    summaryMetrics: {
+      id: 'Rilis Perdana · Mesin Lokal Browser · PDF Studio · VZ Open Package v2.0.0 · Galbay SSO',
+      en: 'Initial Release · Local Browser Engine · PDF Studio · VZ Open Package v2.0.0 · Galbay SSO',
+    },
     title: {
       id: 'Rilis Perdana VZ Convert (convert.vz.gay)',
       en: 'Initial Release of VZ Convert (convert.vz.gay)',
     },
     highlights: {
       id: [
-        'Mesin konversi lokal instan di browser untuk Dokumen, Data/Tabel, Gambar, Audio WAV, PDF Studio (Merge, Split, Rotate, Watermark), dan paket VZ Open Package v2.0.0.',
-        'Autentikasi opsional Galbay SSO (accounts.vz.gay), riwayat antrean konversi, dan kepatuhan privasi UU PDP & UU ITE.',
+        'Mesin konversi lokal instan di browser untuk Dokumen, Data/Tabel, Gambar, Audio WAV, PDF Studio (Merge, Split, Rotate, Watermark), dan paket VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk).',
+        'Autentikasi opsional Galbay SSO (accounts.vz.gay) dengan kuota 4x lebih besar dibanding mode publik, riwayat antrean konversi, dan kepatuhan privasi UU PDP & UU ITE.',
       ],
       en: [
-        'Instant local browser conversion engine for Documents, Spreadsheets/Data, Images, WAV Audio, PDF Studio (Merge, Split, Rotate, Watermark), and VZ Open Package v2.0.0.',
-        'Optional Galbay SSO authentication (accounts.vz.gay), conversion job history, and UU PDP & UU ITE privacy compliance.',
+        'Instant local browser conversion engine for Documents, Spreadsheets/Data, Images, WAV Audio, PDF Studio (Merge, Split, Rotate, Watermark), and VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk).',
+        'Optional Galbay SSO authentication (accounts.vz.gay) unlocking 4x higher file quotas over public mode, conversion job history, and UU PDP & UU ITE privacy compliance.',
       ],
     },
   },
 ];
+

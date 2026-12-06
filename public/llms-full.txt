@@ -1,0 +1,415 @@
+# VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi, OCR & REST API v1 (v0.5.0-dev)
+
+> **ID**: Layanan SaaS konversi berkas multi-ekstensi (245 format lintas 12 kategori), ekstraksi teks OCR 6 bahasa, studio PDF, inspektor paket `.vz*` (VZ Open Package v2.0.0), dan REST API v1 / Service Binding RPC dalam ekosistem layanan digital **vz.gay** yang dioperasikan oleh **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republik Indonesia.
+> **EN**: Multi-extension file conversion SaaS (245 formats across 12 categories), 6-language OCR text extraction, PDF Studio, `.vz*` package inspector (VZ Open Package v2.0.0), and REST API v1 / Service Binding RPC within the **vz.gay** digital ecosystem operated by **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republic of Indonesia.
+
+- **Canonical URL**: https://convert.vz.gay/
+- **Version**: v0.5.0-dev
+- **Operator**: PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia
+- **SSO Provider**: Galbay SSO (https://accounts.vz.gay · Auth0 RS256 JWKS)
+- **Temporary File Retention**: Maksimal 3 jam / 180 menit (10.800 detik) di Cloudflare R2 (`vz-convert-temp`) dengan cron penghapusan otomatis setiap 15 menit (`*/15 * * * *`). Zero permanent file storage.
+- **R2 Custom CDN Domain**: https://convert.vz.cdn.jajanserver.biz.id
+- **AI Crawler Manifests**:
+  - Ringkas / Concise: https://convert.vz.gay/llms.txt | https://convert.vz.gay/llvm.txt | https://convert.vz.gay/llvm
+  - Lengkap / Full: https://convert.vz.gay/llms-full.txt | https://convert.vz.gay/llms-full | https://convert.vz.gay/llvm-full.txt | https://convert.vz.gay/llvm-full
+  - Humans & Metadata: https://convert.vz.gay/humans.txt | https://convert.vz.gay/sitemap.xml | https://convert.vz.gay/robots.txt
+
+## 1. Arsitektur Eksekusi 4-Tier / 4-Tier Execution Architecture (Scale-to-Zero)
+
+1. **Tier 1 — Browser Lokal & Cloudflare Worker Edge (`browser_edge` / `cf_worker`)**:
+   - Konversi instan di perangkat pengguna menggunakan WebAssembly, Canvas, Web Audio API, dan parser tabular tanpa mengunggah berkas ke server untuk dokumen ringan, tabel (CSV/TSV/JSON/YAML/XLSX/ODS), gambar web (PNG/JPG/WebP/AVIF/SVG), PDF Studio, serta 20 paket native `.vz*` & `.vzbk`.
+2. **Tier 2 — Cloudflare Containers Office & Asset (`cf_container`)**:
+   - `OfficeContainer` (`basic` · 1 GiB RAM · `sleepAfter = "1m"`): LibreOffice nogui, Pandoc, DjVuLibre, Poppler, QPDF, Tesseract OCR (6 bahasa: `ind+eng`, `ind`, `eng`, `jpn`, `ara`, `chi_sim`), dan OCRmyPDF.
+   - `AssetRawArchiveContainer` (`lite` · 256 MiB RAM · `sleepAfter = "1m"`): ImageMagick, LibRaw (51 format gambar & kamera RAW: CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, PEF, HEIC, AVIF, JXL), `librsvg2-bin`, `fontforge-nox` (WOFF2/TTF/OTF), 7-Zip, dan `unar`.
+3. **Tier 3 — Hybrid Cloud Media FFmpeg Engine (`azure_media_worker`)**:
+   - `MediaFfmpegContainer` (`standard-2` · 1 vCPU / 6 GiB RAM · `sleepAfter = "1m"`): FFmpeg, SoX, dan FluidSynth untuk 28 format video & 21 format audio profesional dengan opsi failover hybrid otomatis ke Azure Container Apps (`cf_primary_azure_fallback`, `azure_primary_cf_fallback`, `auto_rotate_hybrid`, `cf_only`, `azure_only`).
+4. **Tier 4 — Specialized Niche Container (`cf_niche_container`)**:
+   - `SpecializedNicheContainer` (`standard-1` · 1/2 vCPU / 4 GiB RAM / 8 GB Disk · `sleepAfter = "1m"`, `max_instances = 2`): Container khusus format berat yang otomatis *scale-to-zero* (biaya idle 0 saat tidak dipakai), mencakup **Calibre** (`ebook-convert` untuk Kindle/legacy e-book: `.mobi`, `.azw3`, `.lit`, `.lrf`, `.pdb`, `.chm`), **Inkscape** (vektor proprietary: `.cdr`, `.vsd`, `.ai`, `.emf`, `.wmf`), serta **GNU LibreDWG + Python `ezdxf`/`matplotlib`** (gambar teknik CAD: `.dwg`, `.dxf`, `.dgn`).
+
+## 2. Katalog 12 Kategori & 245 Format / 12 Categories & 245 Formats
+
+- **Dokumen / Documents** (`document`, 23 format): Word, PDF, OpenDocument, Markdown, LaTeX & DjVu (OCR) | Word, PDF, OpenDocument, Markdown, LaTeX & DjVu (OCR)
+- **Gambar & RAW / Images** (`image`, 51 format): WebP, AVIF, PNG, JPG, HEIC, PSD & Camera RAW (CR3/NEF/ARW/DNG) | WebP, AVIF, PNG, JPG, HEIC, PSD & Camera RAW (CR3/NEF/ARW/DNG)
+- **Video / Video** (`video`, 28 format): MP4, WebM, MOV, MKV, AVI, TS, MXF & produksi media (FFmpeg) | MP4, WebM, MOV, MKV, AVI, TS, MXF & production media (FFmpeg)
+- **Audio / Audio** (`audio`, 21 format): WAV, MP3, FLAC, M4A, AAC, OGG, OPUS & audio profesional | WAV, MP3, FLAC, M4A, AAC, OGG, OPUS & pro audio
+- **Spreadsheet & Data / Spreadsheets** (`spreadsheet`, 12 format): XLSX, ODS, CSV, Numbers, XLS + JSON, YAML, TSV, XML | XLSX, ODS, CSV, Numbers, XLS + JSON, YAML, TSV, XML
+- **Presentasi (Slide) / Slides** (`presentation`, 11 format): PPTX, PPT, KEY, ODP, PPSX, DPS (mendukung OCR & ekstrak teks) | PPTX, PPT, KEY, ODP, PPSX, DPS (OCR & text extraction supported)
+- **E-book / E-books** (`ebook`, 22 format): EPUB, MOBI, AZW3, CBZ, CBR, FB2, CHM & komik digital | EPUB, MOBI, AZW3, CBZ, CBR, FB2, CHM & digital comics
+- **Arsip / Archives** (`archive`, 39 format): ZIP, RAR, 7Z, TAR.GZ, TAR.XZ, ISO, DMG, DEB, RPM & lainnya | ZIP, RAR, 7Z, TAR.GZ, TAR.XZ, ISO, DMG, DEB, RPM & more
+- **Vektor / Vector** (`vector`, 10 format): SVG, SVGZ, AI, CDR, EMF, WMF, VSD & CGM | SVG, SVGZ, AI, CDR, EMF, WMF, VSD & CGM
+- **CAD / CAD** (`cad`, 3 format): DWG, DXF & DWF gambar teknik arsitektur/mesin | DWG, DXF & DWF engineering drawings
+- **Fon / Fonts** (`font`, 5 format): WOFF2, WOFF, TTF, OTF & EOT untuk web & desktop | WOFF2, WOFF, TTF, OTF & EOT for web & desktop
+- **Paket VZ / VZ Native** (`vz_native`, 20 format): 17 .vz* Open Package v2 · .vzcite · .vzdesk · .vzbk | 17 .vz* Open Package v2 · .vzcite · .vzdesk · .vzbk
+
+## 3. Peta Rute Utama & Endpoint API / Primary Routes & API Endpoints
+
+- `/` — Workspace Konverter Multi-Ekstensi & Batch ZIP
+- `/pdf-studio` — PDF Studio (Merge, Split, Rotate, Watermark) & Ekstraksi OCR
+- `/vz-package` — Inspektor & Konverter Paket Native `.vz*` (VZ Open Package v2.0.0) & `.vzbk`
+- `/jobs` — Riwayat & Antrean Job Konversi (Per-User Scoping)
+- `/api-docs` (`/ecosystem`) — Dokumentasi REST API v1, Sandbox & Integrasi Ekosistem (`ConverterRPC`)
+- `/changelog` — Riwayat Rilis Versi Pengembangan SemVer (`v0.1.0-dev` s.d. `v0.5.0-dev`)
+- `/legal` — Kebijakan Privasi (UU PDP), Syarat Layanan, Sub-Prosesor & Pelaporan Abuse/DMCA
+- `/<asal>-ke-<tujuan>` (mis. `/docx-ke-pdf`, `/dwg-ke-svg`, `/mobi-ke-epub`, `/cr3-ke-jpg`, `/vzdoc-ke-pdf`) — Rute SEO Dinamis Pasangan Format
+- `/api/og` & `/api/icon` — Generator Kartu Sosial OpenGraph Dinamis (1200×630) & Ikon Monogram VZ Convert
+- `/api/v1/capabilities`, `/api/v1/convert/jobs`, `/api/v1/shares`, `/api/auth/session`, `/api/auth/logout`
+
+## 4. Keterkaitan Ekosistem vz.gay / vz.gay Ecosystem Integration
+
+- **vz.gay** (https://vz.gay): Portal Utama / Main Portal
+- **desk.vz.gay** (https://desk.vz.gay): VZ Desk (17 Aplikasi) / VZ Desk (17 Apps)
+- **builder.vz.gay** (https://builder.vz.gay): VZ Builder (3-in-1) / VZ Builder (3-in-1)
+- **fit.vz.gay** (https://fit.vz.gay): VZ Fit & Health / VZ Fit & Health
+- **data.vz.gay** (https://data.vz.gay): VZ Data (Drive) / VZ Data (Drive)
+- **files.vz.gay** (https://files.vz.gay): VZ Files / VZ Files
+- **mail.vz.gay** (https://mail.vz.gay): VZ Mail & Links / VZ Mail & Links
+- **work.vz.gay** (https://work.vz.gay): VZ Work (Segera Hadir) / VZ Work (Coming Soon)
+
+
+---
+
+## 5. Indeks Lengkap 245 Ekstensi Berkas / Complete 245-Format Technical Index
+
+### Dokumen / Documents (`document` — 23 format)
+  - `.abw` — **AbiWord (.abw)** (`application/x-abiword`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.abw) / Text & publishing document format (.abw)
+  - `.djvu` — **DjVu (.djvu)** (`image/vnd.djvu`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dokumen pindaian DjVu (mendukung OCR) / DjVu scanned document (OCR supported)
+  - `.doc` — **Word 97-2003 (.doc)** (`application/msword`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.doc) / Text & publishing document format (.doc)
+  - `.docm` — **Word Macro (.docm)** (`application/vnd.ms-word.document.macroEnabled.12`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.docm) / Text & publishing document format (.docm)
+  - `.docx` — **Word (.docx)** (`application/vnd.openxmlformats-officedocument.wordprocessingml.document`) | Input: Ya/Yes | Output: Ya/Yes — Dokumen Microsoft Word OOXML / Microsoft Word OOXML document
+  - `.dot` — **Word Template (.dot)** (`application/msword`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.dot) / Text & publishing document format (.dot)
+  - `.dotx` — **Word Template (.dotx)** (`application/vnd.openxmlformats-officedocument.wordprocessingml.template`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.dotx) / Text & publishing document format (.dotx)
+  - `.html` — **HTML (.html)** (`text/html`) | Input: Ya/Yes | Output: Ya/Yes — Halaman web HTML5 mandiri / Standalone HTML5 web document
+  - `.hwp` — **Hancom HWP (.hwp)** (`application/x-hwp`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.hwp) / Text & publishing document format (.hwp)
+  - `.hwpx` — **Hancom HWPX (.hwpx)** (`application/hwp+zip`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.hwpx) / Text & publishing document format (.hwpx)
+  - `.lwp` — **Lotus Word Pro (.lwp)** (`application/vnd.lotus-wordpro`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.lwp) / Text & publishing document format (.lwp)
+  - `.md` — **Markdown (.md)** (`text/markdown`) | Input: Ya/Yes | Output: Ya/Yes — Dokumen teks terstruktur Markdown / Structured Markdown text document
+  - `.odt` — **OpenDocument (.odt)** (`application/vnd.oasis.opendocument.text`) | Input: Ya/Yes | Output: Ya/Yes — Dokumen standar terbuka LibreOffice Writer / OpenDocument text format (LibreOffice)
+  - `.pages` — **Apple Pages (.pages)** (`application/vnd.apple.pages`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.pages) / Text & publishing document format (.pages)
+  - `.pdf` — **PDF (.pdf)** (`application/pdf`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Portable Document Format (mendukung OCR & PDF Studio) / Portable Document Format (OCR & PDF Studio supported)
+  - `.rst` — **reStructuredText (.rst)** (`text/x-rst`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.rst) / Text & publishing document format (.rst)
+  - `.rtf` — **Rich Text (.rtf)** (`application/rtf`) | Input: Ya/Yes | Output: Ya/Yes — Dokumen Rich Text Format lintas platform / Cross-platform Rich Text document
+  - `.sdw` — **StarWriter (.sdw)** (`application/vnd.stardivision.writer`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.sdw) / Text & publishing document format (.sdw)
+  - `.tex` — **LaTeX (.tex)** (`application/x-tex`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.tex) / Text & publishing document format (.tex)
+  - `.txt` — **Plain Text (.txt)** (`text/plain`) | Input: Ya/Yes | Output: Ya/Yes — Teks polos UTF-8 universal / Universal UTF-8 plain text
+  - `.wpd` — **WordPerfect (.wpd)** (`application/vnd.wordperfect`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.wpd) / Text & publishing document format (.wpd)
+  - `.wps` — **WPS Writer (.wps)** (`application/vnd.ms-works`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.wps) / Text & publishing document format (.wps)
+  - `.zabw` — **Compressed AbiWord (.zabw)** (`application/x-abiword`) | Input: Ya/Yes | Output: Ya/Yes — Format dokumen teks & publikasi (.zabw) / Text & publishing document format (.zabw)
+
+### Gambar & RAW / Images (`image` — 51 format)
+  - `.3fr` — **Hasselblad RAW (.3fr)** (`image/3fr`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.3fr) / Raster image / camera RAW format (OCR supported) (.3fr)
+  - `.arw` — **Sony Alpha RAW (.arw)** (`image/arw`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.arw) / Raster image / camera RAW format (OCR supported) (.arw)
+  - `.avif` — **AVIF (.avif)** (`image/avif`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Kompresi gambar modern berbasis AV1 / Next-gen AV1 image format
+  - `.bmp` — **BMP (.bmp)** (`image/bmp`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.bmp) / Raster image / camera RAW format (OCR supported) (.bmp)
+  - `.cr2` — **Canon RAW 2 (.cr2)** (`image/cr2`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.cr2) / Raster image / camera RAW format (OCR supported) (.cr2)
+  - `.cr3` — **Canon RAW 3 (.cr3)** (`image/cr3`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.cr3) / Raster image / camera RAW format (OCR supported) (.cr3)
+  - `.crw` — **Canon RAW (.crw)** (`image/crw`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.crw) / Raster image / camera RAW format (OCR supported) (.crw)
+  - `.dcr` — **Kodak RAW (.dcr)** (`image/dcr`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.dcr) / Raster image / camera RAW format (OCR supported) (.dcr)
+  - `.dng` — **Adobe Digital Negative (.dng)** (`image/dng`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.dng) / Raster image / camera RAW format (OCR supported) (.dng)
+  - `.eps` — **Encapsulated PostScript (.eps)** (`application/postscript`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.eps) / Raster image / camera RAW format (OCR supported) (.eps)
+  - `.erf` — **Epson RAW (.erf)** (`image/erf`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.erf) / Raster image / camera RAW format (OCR supported) (.erf)
+  - `.gif` — **GIF (.gif)** (`image/gif`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.gif) / Raster image / camera RAW format (OCR supported) (.gif)
+  - `.heic` — **HEIC (.heic)** (`image/heic`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Foto efisien iPhone/Apple HEIF / High-efficiency Apple HEIC photo
+  - `.heif` — **HEIF (.heif)** (`image/heif`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.heif) / Raster image / camera RAW format (OCR supported) (.heif)
+  - `.icns` — **macOS Icon (.icns)** (`image/icns`) | Input: Ya/Yes | Output: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.icns) / Raster image / camera RAW format (OCR supported) (.icns)
+  - `.ico` — **Favicon (.ico)** (`image/x-icon`) | Input: Ya/Yes | Output: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.ico) / Raster image / camera RAW format (OCR supported) (.ico)
+  - `.iiq` — **Phase One RAW (.iiq)** (`image/iiq`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.iiq) / Raster image / camera RAW format (OCR supported) (.iiq)
+  - `.j2k` — **JPEG 2000 (.j2k)** (`image/j2k`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.j2k) / Raster image / camera RAW format (OCR supported) (.j2k)
+  - `.jfif` — **JFIF (.jfif)** (`image/jpeg`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.jfif) / Raster image / camera RAW format (OCR supported) (.jfif)
+  - `.jp2` — **JPEG 2000 (.jp2)** (`image/jp2`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.jp2) / Raster image / camera RAW format (OCR supported) (.jp2)
+  - `.jpe` — **JPEG (.jpe)** (`image/jpeg`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.jpe) / Raster image / camera RAW format (OCR supported) (.jpe)
+  - `.jpeg` — **JPEG (.jpeg)** (`image/jpeg`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.jpeg) / Raster image / camera RAW format (OCR supported) (.jpeg)
+  - `.jpf` — **JPEG 2000 Extended (.jpf)** (`image/jpf`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.jpf) / Raster image / camera RAW format (OCR supported) (.jpf)
+  - `.jpg` — **JPG (.jpg)** (`image/jpeg`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Foto terkompresi universal kompatibel penuh / Universal compressed photo format
+  - `.jxl` — **JPEG XL (.jxl)** (`image/jxl`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.jxl) / Raster image / camera RAW format (OCR supported) (.jxl)
+  - `.kdc` — **Kodak DC RAW (.kdc)** (`image/kdc`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.kdc) / Raster image / camera RAW format (OCR supported) (.kdc)
+  - `.mos` — **Leaf RAW (.mos)** (`image/mos`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.mos) / Raster image / camera RAW format (OCR supported) (.mos)
+  - `.mrw` — **Minolta RAW (.mrw)** (`image/mrw`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.mrw) / Raster image / camera RAW format (OCR supported) (.mrw)
+  - `.nef` — **Nikon RAW (.nef)** (`image/nef`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.nef) / Raster image / camera RAW format (OCR supported) (.nef)
+  - `.odd` — **OpenDocument Drawing (.odd)** (`image/odd`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.odd) / Raster image / camera RAW format (OCR supported) (.odd)
+  - `.odg` — **OpenDocument Graphics (.odg)** (`application/vnd.oasis.opendocument.graphics`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.odg) / Raster image / camera RAW format (OCR supported) (.odg)
+  - `.orf` — **Olympus RAW (.orf)** (`image/orf`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.orf) / Raster image / camera RAW format (OCR supported) (.orf)
+  - `.pcd` — **Kodak Photo CD (.pcd)** (`image/pcd`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.pcd) / Raster image / camera RAW format (OCR supported) (.pcd)
+  - `.pcx` — **PCX Bitmap (.pcx)** (`image/pcx`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.pcx) / Raster image / camera RAW format (OCR supported) (.pcx)
+  - `.pef` — **Pentax RAW (.pef)** (`image/pef`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.pef) / Raster image / camera RAW format (OCR supported) (.pef)
+  - `.png` — **PNG (.png)** (`image/png`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Gambar lossless dengan kanal transparansi / Lossless raster image with alpha transparency
+  - `.ppm` — **Portable Pixmap (.ppm)** (`image/ppm`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.ppm) / Raster image / camera RAW format (OCR supported) (.ppm)
+  - `.ps` — **PostScript (.ps)** (`application/postscript`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.ps) / Raster image / camera RAW format (OCR supported) (.ps)
+  - `.psb` — **Photoshop Large (.psb)** (`image/psb`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.psb) / Raster image / camera RAW format (OCR supported) (.psb)
+  - `.psd` — **Adobe Photoshop (.psd)** (`image/vnd.adobe.photoshop`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.psd) / Raster image / camera RAW format (OCR supported) (.psd)
+  - `.pub` — **Microsoft Publisher (.pub)** (`application/x-mspublisher`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.pub) / Raster image / camera RAW format (OCR supported) (.pub)
+  - `.raf` — **Fujifilm RAW (.raf)** (`image/raf`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.raf) / Raster image / camera RAW format (OCR supported) (.raf)
+  - `.raw` — **Camera RAW (.raw)** (`image/raw`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.raw) / Raster image / camera RAW format (OCR supported) (.raw)
+  - `.rw2` — **Panasonic RAW (.rw2)** (`image/rw2`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.rw2) / Raster image / camera RAW format (OCR supported) (.rw2)
+  - `.tga` — **Truevision TGA (.tga)** (`image/tga`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.tga) / Raster image / camera RAW format (OCR supported) (.tga)
+  - `.tif` — **TIFF (.tif)** (`image/tiff`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.tif) / Raster image / camera RAW format (OCR supported) (.tif)
+  - `.tiff` — **TIFF (.tiff)** (`image/tiff`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Gambar pindaian resolusi tinggi & cetak / High-resolution print & scan image
+  - `.webp` — **WebP (.webp)** (`image/webp`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar web modern berukuran ringkas / Compact modern web image format
+  - `.x3f` — **Sigma RAW (.x3f)** (`image/x3f`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.x3f) / Raster image / camera RAW format (OCR supported) (.x3f)
+  - `.xcf` — **GIMP Canvas (.xcf)** (`image/xcf`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.xcf) / Raster image / camera RAW format (OCR supported) (.xcf)
+  - `.xps` — **OpenXPS (.xps)** (`application/vnd.ms-xpsdocument`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format gambar raster / kamera RAW (mendukung OCR) (.xps) / Raster image / camera RAW format (OCR supported) (.xps)
+
+### Video / Video (`video` — 28 format)
+  - `.3g2` — **3G2 (.3g2)** (`video/3g2`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.3g2) / Production & web playback video format (FFmpeg Media Worker) (.3g2)
+  - `.3gp` — **3GP (.3gp)** (`video/3gp`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.3gp) / Production & web playback video format (FFmpeg Media Worker) (.3gp)
+  - `.3gpp` — **3GPP (.3gpp)** (`video/3gpp`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.3gpp) / Production & web playback video format (FFmpeg Media Worker) (.3gpp)
+  - `.avi` — **AVI (.avi)** (`video/avi`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.avi) / Production & web playback video format (FFmpeg Media Worker) (.avi)
+  - `.cavs` — **CAVS (.cavs)** (`video/cavs`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.cavs) / Production & web playback video format (FFmpeg Media Worker) (.cavs)
+  - `.dv` — **DV (.dv)** (`video/dv`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.dv) / Production & web playback video format (FFmpeg Media Worker) (.dv)
+  - `.dvr` — **DVR (.dvr)** (`video/dvr`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.dvr) / Production & web playback video format (FFmpeg Media Worker) (.dvr)
+  - `.flv` — **FLV (.flv)** (`video/flv`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.flv) / Production & web playback video format (FFmpeg Media Worker) (.flv)
+  - `.m2ts` — **M2TS (.m2ts)** (`video/m2ts`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.m2ts) / Production & web playback video format (FFmpeg Media Worker) (.m2ts)
+  - `.m4v` — **M4V (.m4v)** (`video/m4v`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.m4v) / Production & web playback video format (FFmpeg Media Worker) (.m4v)
+  - `.mkv` — **MKV (.mkv)** (`video/mkv`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mkv) / Production & web playback video format (FFmpeg Media Worker) (.mkv)
+  - `.mod` — **MOD (.mod)** (`video/mod`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mod) / Production & web playback video format (FFmpeg Media Worker) (.mod)
+  - `.mov` — **MOV (.mov)** (`video/mov`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mov) / Production & web playback video format (FFmpeg Media Worker) (.mov)
+  - `.mp4` — **MP4 Video (.mp4)** (`video/mp4`) | Input: Ya/Yes | Output: Ya/Yes — Video H.264/AAC universal untuk web & perangkat / Universal H.264/AAC web & device video
+  - `.mpeg` — **MPEG (.mpeg)** (`video/mpeg`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mpeg) / Production & web playback video format (FFmpeg Media Worker) (.mpeg)
+  - `.mpg` — **MPG (.mpg)** (`video/mpg`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mpg) / Production & web playback video format (FFmpeg Media Worker) (.mpg)
+  - `.mts` — **MTS (.mts)** (`video/mts`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mts) / Production & web playback video format (FFmpeg Media Worker) (.mts)
+  - `.mxf` — **MXF (.mxf)** (`video/mxf`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.mxf) / Production & web playback video format (FFmpeg Media Worker) (.mxf)
+  - `.ogg` — **OGG (.ogg)** (`video/ogg`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.ogg) / Production & web playback video format (FFmpeg Media Worker) (.ogg)
+  - `.ogv` — **OGV (.ogv)** (`video/ogv`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.ogv) / Production & web playback video format (FFmpeg Media Worker) (.ogv)
+  - `.rm` — **RM (.rm)** (`video/rm`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.rm) / Production & web playback video format (FFmpeg Media Worker) (.rm)
+  - `.rmvb` — **RMVB (.rmvb)** (`video/rmvb`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.rmvb) / Production & web playback video format (FFmpeg Media Worker) (.rmvb)
+  - `.swf` — **SWF (.swf)** (`video/swf`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.swf) / Production & web playback video format (FFmpeg Media Worker) (.swf)
+  - `.ts` — **TS (.ts)** (`video/ts`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.ts) / Production & web playback video format (FFmpeg Media Worker) (.ts)
+  - `.vob` — **VOB (.vob)** (`video/vob`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.vob) / Production & web playback video format (FFmpeg Media Worker) (.vob)
+  - `.webm` — **WebM Video (.webm)** (`video/webm`) | Input: Ya/Yes | Output: Ya/Yes — Video web terbuka VP9/AV1 ringan / Open VP9/AV1 web video container
+  - `.wmv` — **WMV (.wmv)** (`video/wmv`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.wmv) / Production & web playback video format (FFmpeg Media Worker) (.wmv)
+  - `.wtv` — **WTV (.wtv)** (`video/wtv`) | Input: Ya/Yes | Output: Ya/Yes — Format video produksi & pemutaran web (FFmpeg Media Worker) (.wtv) / Production & web playback video format (FFmpeg Media Worker) (.wtv)
+
+### Audio / Audio (`audio` — 21 format)
+  - `.aac` — **AAC (.aac)** (`audio/aac`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.aac) / Audio format (local browser WAV · full transcoding via FFmpeg) (.aac)
+  - `.ac3` — **AC3 (.ac3)** (`audio/ac3`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.ac3) / Audio format (local browser WAV · full transcoding via FFmpeg) (.ac3)
+  - `.aif` — **AIF (.aif)** (`audio/aif`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.aif) / Audio format (local browser WAV · full transcoding via FFmpeg) (.aif)
+  - `.aifc` — **AIFC (.aifc)** (`audio/aifc`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.aifc) / Audio format (local browser WAV · full transcoding via FFmpeg) (.aifc)
+  - `.aiff` — **AIFF (.aiff)** (`audio/aiff`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.aiff) / Audio format (local browser WAV · full transcoding via FFmpeg) (.aiff)
+  - `.amr` — **AMR (.amr)** (`audio/amr`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.amr) / Audio format (local browser WAV · full transcoding via FFmpeg) (.amr)
+  - `.au` — **AU (.au)** (`audio/au`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.au) / Audio format (local browser WAV · full transcoding via FFmpeg) (.au)
+  - `.caf` — **CAF (.caf)** (`audio/caf`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.caf) / Audio format (local browser WAV · full transcoding via FFmpeg) (.caf)
+  - `.dss` — **DSS (.dss)** (`audio/dss`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.dss) / Audio format (local browser WAV · full transcoding via FFmpeg) (.dss)
+  - `.flac` — **FLAC Lossless (.flac)** (`audio/flac`) | Input: Ya/Yes | Output: Ya/Yes — Audio lossless kualitas studio / Studio-grade lossless audio
+  - `.m4a` — **M4A (.m4a)** (`audio/m4a`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.m4a) / Audio format (local browser WAV · full transcoding via FFmpeg) (.m4a)
+  - `.m4b` — **M4B (.m4b)** (`audio/m4b`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.m4b) / Audio format (local browser WAV · full transcoding via FFmpeg) (.m4b)
+  - `.mp3` — **MP3 Audio (.mp3)** (`audio/mpeg`) | Input: Ya/Yes | Output: Ya/Yes — Audio terkompresi paling kompatibel / Most widely compatible compressed audio
+  - `.oga` — **OGA (.oga)** (`audio/oga`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.oga) / Audio format (local browser WAV · full transcoding via FFmpeg) (.oga)
+  - `.opus` — **OPUS (.opus)** (`audio/opus`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.opus) / Audio format (local browser WAV · full transcoding via FFmpeg) (.opus)
+  - `.sf2` — **SF2 (.sf2)** (`audio/sf2`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.sf2) / Audio format (local browser WAV · full transcoding via FFmpeg) (.sf2)
+  - `.sfark` — **SFARK (.sfark)** (`audio/sfark`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.sfark) / Audio format (local browser WAV · full transcoding via FFmpeg) (.sfark)
+  - `.voc` — **VOC (.voc)** (`audio/voc`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.voc) / Audio format (local browser WAV · full transcoding via FFmpeg) (.voc)
+  - `.wav` — **WAV PCM (.wav)** (`audio/wav`) | Input: Ya/Yes | Output: Ya/Yes — Audio PCM 16-bit tanpa kompresi (konversi lokal browser) / Uncompressed 16-bit PCM audio (local browser decode)
+  - `.weba` — **WEBA (.weba)** (`audio/weba`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.weba) / Audio format (local browser WAV · full transcoding via FFmpeg) (.weba)
+  - `.wma` — **WMA (.wma)** (`audio/wma`) | Input: Ya/Yes | Output: Ya/Yes — Format audio (WAV lokal browser · kompresi penuh via FFmpeg) (.wma) / Audio format (local browser WAV · full transcoding via FFmpeg) (.wma)
+
+### Spreadsheet & Data / Spreadsheets (`spreadsheet` — 12 format)
+  - `.csv` — **CSV (.csv)** (`text/csv`) | Input: Ya/Yes | Output: Ya/Yes — Tabel teks dipisahkan koma (RFC 4180) / Comma-separated tabular text (RFC 4180)
+  - `.et` — **WPS Spreadsheets (.et)** (`application/vnd.ms-excel`) | Input: Ya/Yes | Output: Ya/Yes — Format lembar kerja spreadsheet & data terstruktur (.et) / Spreadsheet & structured tabular data format (.et)
+  - `.numbers` — **Apple Numbers (.numbers)** (`application/vnd.apple.numbers`) | Input: Ya/Yes | Output: Ya/Yes — Format lembar kerja spreadsheet & data terstruktur (.numbers) / Spreadsheet & structured tabular data format (.numbers)
+  - `.ods` — **OpenDocument Calc (.ods)** (`application/vnd.oasis.opendocument.spreadsheet`) | Input: Ya/Yes | Output: Ya/Yes — Spreadsheet standar terbuka LibreOffice Calc / OpenDocument LibreOffice Calc workbook
+  - `.sdc` — **StarCalc (.sdc)** (`application/vnd.stardivision.calc`) | Input: Ya/Yes | Output: Ya/Yes — Format lembar kerja spreadsheet & data terstruktur (.sdc) / Spreadsheet & structured tabular data format (.sdc)
+  - `.xls` — **Excel 97-2003 (.xls)** (`application/vnd.ms-excel`) | Input: Ya/Yes | Output: Ya/Yes — Format lembar kerja spreadsheet & data terstruktur (.xls) / Spreadsheet & structured tabular data format (.xls)
+  - `.xlsm` — **Excel Macro (.xlsm)** (`application/vnd.ms-excel.sheet.macroEnabled.12`) | Input: Ya/Yes | Output: Ya/Yes — Format lembar kerja spreadsheet & data terstruktur (.xlsm) / Spreadsheet & structured tabular data format (.xlsm)
+  - `.xlsx` — **Excel (.xlsx)** (`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`) | Input: Ya/Yes | Output: Ya/Yes — Spreadsheet Microsoft Excel OOXML / Microsoft Excel OOXML workbook
+  - `.tsv` — **TSV (.tsv)** (`text/tab-separated-values`) | Input: Ya/Yes | Output: Ya/Yes — Tabel teks dipisahkan tab / Tab-separated tabular text
+  - `.json` — **JSON / JSONL (.json)** (`application/json`) | Input: Ya/Yes | Output: Ya/Yes — JavaScript Object Notation terstruktur / Structured JavaScript Object Notation
+  - `.yaml` — **YAML (.yaml)** (`application/x-yaml`) | Input: Ya/Yes | Output: Ya/Yes — Konfigurasi & data YAML mudah baca / Human-readable YAML data
+  - `.xml` — **XML (.xml)** (`application/xml`) | Input: Ya/Yes | Output: Ya/Yes — Extensible Markup Language terstruktur / Structured Extensible Markup Language
+
+### Presentasi (Slide) / Slides (`presentation` — 11 format)
+  - `.dps` — **WPS Presentation (.dps)** (`application/dps`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.dps) / Presentation slide deck (text extraction & OCR supported) (.dps)
+  - `.key` — **Apple Keynote (.key)** (`application/vnd.apple.keynote`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.key) / Presentation slide deck (text extraction & OCR supported) (.key)
+  - `.odp` — **OpenDocument Impress (.odp)** (`application/vnd.oasis.opendocument.presentation`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.odp) / Presentation slide deck (text extraction & OCR supported) (.odp)
+  - `.pot` — **PowerPoint Template (.pot)** (`application/pot`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.pot) / Presentation slide deck (text extraction & OCR supported) (.pot)
+  - `.potx` — **PowerPoint Template (.potx)** (`application/potx`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.potx) / Presentation slide deck (text extraction & OCR supported) (.potx)
+  - `.pps` — **PowerPoint Show (.pps)** (`application/pps`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.pps) / Presentation slide deck (text extraction & OCR supported) (.pps)
+  - `.ppsx` — **PowerPoint Show (.ppsx)** (`application/ppsx`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.ppsx) / Presentation slide deck (text extraction & OCR supported) (.ppsx)
+  - `.ppt` — **PowerPoint 97-2003 (.ppt)** (`application/vnd.ms-powerpoint`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.ppt) / Presentation slide deck (text extraction & OCR supported) (.ppt)
+  - `.pptm` — **PowerPoint Macro (.pptm)** (`application/pptm`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.pptm) / Presentation slide deck (text extraction & OCR supported) (.pptm)
+  - `.pptx` — **PowerPoint (.pptx)** (`application/vnd.openxmlformats-officedocument.presentationml.presentation`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Presentasi Microsoft PowerPoint OOXML (ekstrak slide lokal + OCR) / Microsoft PowerPoint OOXML deck (local slide extraction + OCR)
+  - `.sda` — **StarDraw / Impress (.sda)** (`application/sda`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Dek presentasi slide (mendukung ekstraksi teks & OCR) (.sda) / Presentation slide deck (text extraction & OCR supported) (.sda)
+
+### E-book / E-books (`ebook` — 22 format)
+  - `.azw` — **AZW (.azw)** (`application/azw`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.azw) / E-book & digital comic format (Calibre / Edge) (.azw)
+  - `.azw3` — **AZW3 (.azw3)** (`application/azw3`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.azw3) / E-book & digital comic format (Calibre / Edge) (.azw3)
+  - `.azw4` — **AZW4 (.azw4)** (`application/azw4`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.azw4) / E-book & digital comic format (Calibre / Edge) (.azw4)
+  - `.cbc` — **CBC (.cbc)** (`application/cbc`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.cbc) / E-book & digital comic format (Calibre / Edge) (.cbc)
+  - `.cbr` — **Comic Book RAR (.cbr)** (`application/cbr`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.cbr) / E-book & digital comic format (Calibre / Edge) (.cbr)
+  - `.cbz` — **Comic Book ZIP (.cbz)** (`application/cbz`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.cbz) / E-book & digital comic format (Calibre / Edge) (.cbz)
+  - `.chm` — **CHM (.chm)** (`application/chm`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.chm) / E-book & digital comic format (Calibre / Edge) (.chm)
+  - `.epub` — **EPUB (.epub)** (`application/epub+zip`) | Input: Ya/Yes | Output: Ya/Yes | OCR: Ya/Yes — Standar buku digital terbuka (ekstraksi lokal browser) / Open e-book standard (local browser extraction)
+  - `.fb2` — **FB2 (.fb2)** (`application/fb2`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.fb2) / E-book & digital comic format (Calibre / Edge) (.fb2)
+  - `.htm` — **HTM (.htm)** (`application/htm`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.htm) / E-book & digital comic format (Calibre / Edge) (.htm)
+  - `.htmlz` — **HTMLZ (.htmlz)** (`application/htmlz`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.htmlz) / E-book & digital comic format (Calibre / Edge) (.htmlz)
+  - `.lit` — **LIT (.lit)** (`application/lit`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.lit) / E-book & digital comic format (Calibre / Edge) (.lit)
+  - `.lrf` — **LRF (.lrf)** (`application/lrf`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.lrf) / E-book & digital comic format (Calibre / Edge) (.lrf)
+  - `.mobi` — **Kindle MOBI (.mobi)** (`application/x-mobipocket-ebook`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.mobi) / E-book & digital comic format (Calibre / Edge) (.mobi)
+  - `.oeb` — **OEB (.oeb)** (`application/oeb`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.oeb) / E-book & digital comic format (Calibre / Edge) (.oeb)
+  - `.pdb` — **PDB (.pdb)** (`application/pdb`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.pdb) / E-book & digital comic format (Calibre / Edge) (.pdb)
+  - `.pml` — **PML (.pml)** (`application/pml`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.pml) / E-book & digital comic format (Calibre / Edge) (.pml)
+  - `.prc` — **PRC (.prc)** (`application/prc`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.prc) / E-book & digital comic format (Calibre / Edge) (.prc)
+  - `.rb` — **RB (.rb)** (`application/rb`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.rb) / E-book & digital comic format (Calibre / Edge) (.rb)
+  - `.snb` — **SNB (.snb)** (`application/snb`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.snb) / E-book & digital comic format (Calibre / Edge) (.snb)
+  - `.tcr` — **TCR (.tcr)** (`application/tcr`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.tcr) / E-book & digital comic format (Calibre / Edge) (.tcr)
+  - `.txtz` — **TXTZ (.txtz)** (`application/txtz`) | Input: Ya/Yes | Output: Ya/Yes — Format buku elektronik & komik digital (Calibre / Edge) (.txtz) / E-book & digital comic format (Calibre / Edge) (.txtz)
+
+### Arsip / Archives (`archive` — 39 format)
+  - `.7z` — **7Z (.7z)** (`application/7z`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.7z) / Compressed archive & container bundle (Anti Zip-Slip) (.7z)
+  - `.ace` — **ACE (.ace)** (`application/ace`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.ace) / Compressed archive & container bundle (Anti Zip-Slip) (.ace)
+  - `.alz` — **ALZ (.alz)** (`application/alz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.alz) / Compressed archive & container bundle (Anti Zip-Slip) (.alz)
+  - `.arc` — **ARC (.arc)** (`application/arc`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.arc) / Compressed archive & container bundle (Anti Zip-Slip) (.arc)
+  - `.arj` — **ARJ (.arj)** (`application/arj`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.arj) / Compressed archive & container bundle (Anti Zip-Slip) (.arj)
+  - `.bz` — **BZ (.bz)** (`application/bz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.bz) / Compressed archive & container bundle (Anti Zip-Slip) (.bz)
+  - `.bz2` — **BZ2 (.bz2)** (`application/bz2`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.bz2) / Compressed archive & container bundle (Anti Zip-Slip) (.bz2)
+  - `.cab` — **CAB (.cab)** (`application/cab`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.cab) / Compressed archive & container bundle (Anti Zip-Slip) (.cab)
+  - `.cpio` — **CPIO (.cpio)** (`application/cpio`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.cpio) / Compressed archive & container bundle (Anti Zip-Slip) (.cpio)
+  - `.deb` — **DEB (.deb)** (`application/deb`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.deb) / Compressed archive & container bundle (Anti Zip-Slip) (.deb)
+  - `.dmg` — **DMG (.dmg)** (`application/dmg`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.dmg) / Compressed archive & container bundle (Anti Zip-Slip) (.dmg)
+  - `.eml` — **EML (.eml)** (`application/eml`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.eml) / Compressed archive & container bundle (Anti Zip-Slip) (.eml)
+  - `.gz` — **GZ (.gz)** (`application/gz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.gz) / Compressed archive & container bundle (Anti Zip-Slip) (.gz)
+  - `.img` — **IMG (.img)** (`application/img`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.img) / Compressed archive & container bundle (Anti Zip-Slip) (.img)
+  - `.iso` — **ISO (.iso)** (`application/iso`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.iso) / Compressed archive & container bundle (Anti Zip-Slip) (.iso)
+  - `.jar` — **JAR (.jar)** (`application/jar`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.jar) / Compressed archive & container bundle (Anti Zip-Slip) (.jar)
+  - `.lha` — **LHA (.lha)** (`application/lha`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.lha) / Compressed archive & container bundle (Anti Zip-Slip) (.lha)
+  - `.lz` — **LZ (.lz)** (`application/lz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.lz) / Compressed archive & container bundle (Anti Zip-Slip) (.lz)
+  - `.lzma` — **LZMA (.lzma)** (`application/lzma`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.lzma) / Compressed archive & container bundle (Anti Zip-Slip) (.lzma)
+  - `.lzo` — **LZO (.lzo)** (`application/lzo`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.lzo) / Compressed archive & container bundle (Anti Zip-Slip) (.lzo)
+  - `.rar` — **RAR (.rar)** (`application/rar`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.rar) / Compressed archive & container bundle (Anti Zip-Slip) (.rar)
+  - `.rpm` — **RPM (.rpm)** (`application/rpm`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.rpm) / Compressed archive & container bundle (Anti Zip-Slip) (.rpm)
+  - `.rz` — **RZ (.rz)** (`application/rz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.rz) / Compressed archive & container bundle (Anti Zip-Slip) (.rz)
+  - `.tar` — **TAR (.tar)** (`application/tar`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar) / Compressed archive & container bundle (Anti Zip-Slip) (.tar)
+  - `.tar.7z` — **TAR.7Z (.tar.7z)** (`application/tar-7z`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.7z) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.7z)
+  - `.tar.bz` — **TAR.BZ (.tar.bz)** (`application/tar-bz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.bz) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.bz)
+  - `.tar.bz2` — **TAR.BZ2 (.tar.bz2)** (`application/tar-bz2`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.bz2) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.bz2)
+  - `.tar.gz` — **TAR.GZ (.tar.gz)** (`application/tar-gz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.gz) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.gz)
+  - `.tar.lzo` — **TAR.LZO (.tar.lzo)** (`application/tar-lzo`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.lzo) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.lzo)
+  - `.tar.xz` — **TAR.XZ (.tar.xz)** (`application/tar-xz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.xz) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.xz)
+  - `.tar.z` — **TAR.Z (.tar.z)** (`application/tar-z`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tar.z) / Compressed archive & container bundle (Anti Zip-Slip) (.tar.z)
+  - `.tbz` — **TBZ (.tbz)** (`application/tbz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tbz) / Compressed archive & container bundle (Anti Zip-Slip) (.tbz)
+  - `.tbz2` — **TBZ2 (.tbz2)** (`application/tbz2`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tbz2) / Compressed archive & container bundle (Anti Zip-Slip) (.tbz2)
+  - `.tgz` — **TGZ (.tgz)** (`application/tgz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tgz) / Compressed archive & container bundle (Anti Zip-Slip) (.tgz)
+  - `.tz` — **TZ (.tz)** (`application/tz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tz) / Compressed archive & container bundle (Anti Zip-Slip) (.tz)
+  - `.tzo` — **TZO (.tzo)** (`application/tzo`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.tzo) / Compressed archive & container bundle (Anti Zip-Slip) (.tzo)
+  - `.xz` — **XZ (.xz)** (`application/xz`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.xz) / Compressed archive & container bundle (Anti Zip-Slip) (.xz)
+  - `.z` — **Z (.z)** (`application/z`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi & bundel berkas (Anti Zip-Slip) (.z) / Compressed archive & container bundle (Anti Zip-Slip) (.z)
+  - `.zip` — **ZIP Archive (.zip)** (`application/zip`) | Input: Ya/Yes | Output: Ya/Yes — Arsip kompresi DEFLATE standar PKZIP (lokal browser) / Standard PKZIP DEFLATE archive (local browser)
+
+### Vektor / Vector (`vector` — 10 format)
+  - `.ai` — **Adobe Illustrator (.ai)** (`application/postscript`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.ai) / Scalable vector graphics for print & web (.ai)
+  - `.cdr` — **CorelDRAW (.cdr)** (`application/vnd.corel-draw`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.cdr) / Scalable vector graphics for print & web (.cdr)
+  - `.cgm` — **CGM (.cgm)** (`image/cgm`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.cgm) / Scalable vector graphics for print & web (.cgm)
+  - `.emf` — **EMF (.emf)** (`image/emf`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.emf) / Scalable vector graphics for print & web (.emf)
+  - `.sk` — **SK (.sk)** (`image/sk`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.sk) / Scalable vector graphics for print & web (.sk)
+  - `.sk1` — **SK1 (.sk1)** (`image/sk1`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.sk1) / Scalable vector graphics for print & web (.sk1)
+  - `.svg` — **SVG (.svg)** (`image/svg+xml`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel XML (konversi lokal browser) / XML scalable vector graphics (local browser conversion)
+  - `.svgz` — **Compressed SVG (.svgz)** (`image/svg+xml`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.svgz) / Scalable vector graphics for print & web (.svgz)
+  - `.vsd` — **Microsoft Visio (.vsd)** (`application/vnd.visio`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.vsd) / Scalable vector graphics for print & web (.vsd)
+  - `.wmf` — **WMF (.wmf)** (`image/wmf`) | Input: Ya/Yes | Output: Ya/Yes — Grafik vektor skalabel untuk cetak & web (.wmf) / Scalable vector graphics for print & web (.wmf)
+
+### CAD / CAD (`cad` — 3 format)
+  - `.dwf` — **Design Web Format (.dwf)** (`model/vnd.dwf`) | Input: Ya/Yes | Output: Ya/Yes — Gambar teknik CAD 2D/3D (.dwf) / 2D/3D engineering CAD drawing (.dwf)
+  - `.dwg` — **AutoCAD Drawing (.dwg)** (`image/vnd.dwg`) | Input: Ya/Yes | Output: Ya/Yes — Gambar teknik CAD 2D/3D (.dwg) / 2D/3D engineering CAD drawing (.dwg)
+  - `.dxf` — **Drawing Exchange Format (.dxf)** (`image/vnd.dxf`) | Input: Ya/Yes | Output: Ya/Yes — Gambar teknik CAD 2D/3D (.dxf) / 2D/3D engineering CAD drawing (.dxf)
+
+### Fon / Fonts (`font` — 5 format)
+  - `.eot` — **Embedded OpenType (.eot)** (`application/vnd.ms-fontobject`) | Input: Ya/Yes | Output: Ya/Yes — Format fon web & tipografi desktop (.eot) / Web & desktop typography font format (.eot)
+  - `.otf` — **OpenType Font (.otf)** (`font/otf`) | Input: Ya/Yes | Output: Ya/Yes — Format fon web & tipografi desktop (.otf) / Web & desktop typography font format (.otf)
+  - `.ttf` — **TrueType Font (.ttf)** (`font/ttf`) | Input: Ya/Yes | Output: Ya/Yes — Format fon web & tipografi desktop (.ttf) / Web & desktop typography font format (.ttf)
+  - `.woff` — **Web Open Font (.woff)** (`font/woff`) | Input: Ya/Yes | Output: Ya/Yes — Format fon web & tipografi desktop (.woff) / Web & desktop typography font format (.woff)
+  - `.woff2` — **Web Open Font 2 (.woff2)** (`font/woff2`) | Input: Ya/Yes | Output: Ya/Yes — Format fon web & tipografi desktop (.woff2) / Web & desktop typography font format (.woff2)
+
+### Paket VZ / VZ Native (`vz_native` — 20 format)
+  - `.vzdoc` — **VZ Docs (.vzdoc)** (`application/vnd.vzdesk.doc+zip`) | Input: Ya/Yes | Output: Ya/Yes | App: docs.vz.gay — Paket dokumen pengolah kata VZ Open Package v2.0.0 / VZ Docs Open Package v2.0.0 word processor container
+  - `.vzsheet` — **VZ Sheets (.vzsheet)** (`application/vnd.vzdesk.sheet+zip`) | Input: Ya/Yes | Output: Ya/Yes | App: sheets.vz.gay — Buku kerja spreadsheet VZ Desk (sel, formula & gaya) / VZ Desk spreadsheet workbook container (cells, formulas & styles)
+  - `.vzslide` — **VZ Presentations (.vzslide)** (`application/vnd.vzdesk.slide+zip`) | Input: Ya/Yes | Output: Tidak/No | OCR: Ya/Yes | App: presentations.vz.gay — Dek presentasi multi-slide VZ Desk / VZ Desk multi-slide presentation deck
+  - `.vzform` — **VZ Forms (.vzform)** (`application/vnd.vzdesk.form+zip`) | Input: Ya/Yes | Output: Tidak/No | App: forms.vz.gay — Skema formulir survei & rekap respons VZ Desk / VZ Desk survey form schema & response summary
+  - `.vzdiary` — **VZ Diary (.vzdiary)** (`application/vnd.vzdesk.diary+zip`) | Input: Ya/Yes | Output: Tidak/No | App: diary.vz.gay — Buku catatan & jurnal digital multi-entri VZ Desk / VZ Desk multi-entry digital journal container
+  - `.vzpress` — **VZ Press (.vzpress)** (`application/vnd.vzdesk.press+zip`) | Input: Ya/Yes | Output: Tidak/No | App: press.vz.gay — Tata letak publikasi cetak A4 & buletin VZ Desk / VZ Desk A4 print layout & newsletter publication
+  - `.vzflow` — **VZ Flowcharts (.vzflow)** (`application/vnd.vzdesk.flow+zip`) | Input: Ya/Yes | Output: Tidak/No | App: flowcharts.vz.gay — Diagram alir & arsitektur sistem VZ Desk / VZ Desk flowchart & system architecture diagram
+  - `.vzdraw` — **VZ Draw (.vzdraw)** (`application/vnd.vzdesk.draw+zip`) | Input: Ya/Yes | Output: Tidak/No | App: draw.vz.gay — Kanvas ilustrasi vektor SVG portabel VZ Desk / VZ Desk portable SVG vector drawing canvas
+  - `.vzcraft` — **VZ Craft 3D (.vzcraft)** (`application/vnd.vzdesk.craft+zip`) | Input: Ya/Yes | Output: Tidak/No | App: craft.vz.gay — Adegan pemodelan 3D parametrik VZ Desk / VZ Desk parametric 3D modeling scene
+  - `.vzdesign` — **VZ Design (.vzdesign)** (`application/vnd.vzdesk.design+zip`) | Input: Ya/Yes | Output: Tidak/No | App: design.vz.gay — Kanvas desain grafis multi-lapisan VZ Desk / VZ Desk multi-layer graphic design canvas
+  - `.vzmotion` — **VZ Motion (.vzmotion)** (`application/vnd.vzdesk.motion+zip`) | Input: Ya/Yes | Output: Tidak/No | App: motion.vz.gay — Linimasa animasi keyframe VZ Desk (siap render MP4/WebM/GIF) / VZ Desk keyframe motion timeline (MP4/WebM/GIF export)
+  - `.vzmath` — **VZ Math (.vzmath)** (`application/vnd.vzdesk.math+zip`) | Input: Ya/Yes | Output: Tidak/No | App: math.vz.gay — Lembar kalkulasi ilmiah & grafik fungsi VZ Desk / VZ Desk scientific computation & plotting notebook
+  - `.vzekon` — **VZ Ekonometrics (.vzekon)** (`application/vnd.vzdesk.ekon+zip`) | Input: Ya/Yes | Output: Tidak/No | App: ekonometrics.vz.gay — Dataset deret waktu & model regresi OLS VZ Desk / VZ Desk econometric time-series & OLS regression dataset
+  - `.vzmetric` — **VZ Metrics (.vzmetric)** (`application/vnd.vzdesk.metric+zip`) | Input: Ya/Yes | Output: Tidak/No | App: metrics.vz.gay — Dasbor KPI & seri metrik analitik VZ Desk / VZ Desk KPI dashboard & analytics series
+  - `.vzchat` — **VZ Chat (.vzchat)** (`application/vnd.vzdesk.chat+zip`) | Input: Ya/Yes | Output: Tidak/No | App: chat.vz.gay — Arsip percakapan tim terstruktur VZ Desk / VZ Desk structured team chat archive
+  - `.vzgroup` — **VZ Groups (.vzgroup)** (`application/vnd.vzdesk.group+zip`) | Input: Ya/Yes | Output: Tidak/No | App: groups.vz.gay — Direktori grup kolaborasi & peran SSO VZ Desk / VZ Desk collaboration group & SSO directory
+  - `.vzcontact` — **VZ Contacts (.vzcontact)** (`application/vnd.vzdesk.contact+zip`) | Input: Ya/Yes | Output: Tidak/No | App: contacts.vz.gay — Buku alamat & vCard terstruktur VZ Desk / VZ Desk structured address book & vCard package
+  - `.vzcite` — **VZ Cite (.vzcite)** (`application/vnd.vzdesk.cite+zip`) | Input: Ya/Yes | Output: Tidak/No | App: cite.vz.gay — Pustaka referensi & sitasi akademik VZ Cite / VZ Cite academic citation & bibliography library
+  - `.vzdesk` — **VZ Shortcut (.vzdesk)** (`application/vnd.vzdesk.shortcut+json`) | Input: Ya/Yes | Output: Tidak/No | App: desk.vz.gay — Pintasan cloud universal untuk 17 aplikasi VZ Desk / Universal cloud shortcut across all 17 VZ Desk apps
+  - `.vzbk` — **VZ Builder Backup (.vzbk)** (`application/vnd.vzbuilder.backup+json`) | Input: Ya/Yes | Output: Tidak/No | App: builder.vz.gay — Berkas cadangan situs terverifikasi SHA-256 dari VZ Builder / SHA-256 verified VZ Builder site backup file
+
+---
+
+## 6. Kebijakan Kuota Publik vs Galbay SSO / Public Mode vs Galbay SSO Quotas
+
+- **Galbay SSO (`accounts.vz.gay`)**:
+  - Gambar & Kamera RAW: maks. **128 MB** per berkas
+  - Dokumen Office, PDF, Slide & E-book: maks. **64 MB** per berkas
+  - Arsip Terkompresi & Paket `.vz*`: maks. **256 MB** per berkas
+  - Video & Audio Profesional: maks. **768 MB** per berkas
+  - Kapasitas Antrean Batch: maks. **50 berkas** sekaligus
+- **Mode Publik / Guest (1/4 Kuota SSO)**:
+  - Gambar & Kamera RAW: maks. **32 MB** per berkas
+  - Dokumen Office, PDF, Slide & E-book: maks. **16 MB** per berkas
+  - Arsip Terkompresi & Paket `.vz*`: maks. **64 MB** per berkas
+  - Video & Audio Profesional: maks. **192 MB** per berkas
+  - Kapasitas Antrean Batch: maks. **20 berkas** sekaligus
+
+---
+
+## 7. Keamanan SSO Auth0, Edge & Kepatuhan Hukum / Security & Legal Compliance
+
+- **Verifikasi JWT RS256 JWKS**: Setiap token Bearer Galbay SSO diverifikasi secara kriptografis menggunakan Web Crypto API terhadap endpoint JWKS `https://accounts.vz.gay/.well-known/jwks.json` dengan pengecekan klaim `iss`, `exp`, `nbf`, dan `email_verified`.
+- **Cache Sesi Ter-hash SHA-256**: Server menyimpan hasil verifikasi sesi menggunakan kunci digest SHA-256 (bukan token mentah) dengan TTL pendek dan menghapusnya seketika saat pengguna memanggil `POST /api/auth/logout`.
+- **Perlindungan CSRF & Origin**: Endpoint mutasi memeriksa kesesuaian header `Origin` (`*.vz.gay`) dan `X-Requested-With`, disertai pembatas laju permintaan per-IP (sliding-window rate limiter).
+- **Header Keamanan HTTP**: `Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, dan `Permissions-Policy`.
+- **Kepatuhan Hukum**: Patuh terhadap UU No. 27 Tahun 2022 tentang Pelindungan Data Pribadi (UU PDP), UU ITE Republik Indonesia, dan kebijakan registri TLD `.gay`. Kontak kepatuhan: `abuse@imy.li`, `legal@vz.gay`, `privacy@vz.gay`.
+
+---
+
+## 8. Riwayat Versi Pengembangan / Development Version Changelog (`v0.1.0-dev` — `v0.5.0-dev`)
+
+### v0.5.0-dev (2026-12-06) — Progressive Web App (PWA) Multi-Browser/Multi-OS, Detektor Kompatibilitas Perangkat & Mode Konversi Offline Eksklusif PWA / Multi-Browser/Multi-OS Progressive Web App (PWA), Device Compatibility Detector & PWA-Exclusive Offline Conversion Mode
+  - [ID] Menambahkan kepatuhan penuh PWA lintas platform (/manifest.webmanifest, Service Worker Workbox precaching, ikon PNG 192×192, 512×512, maskable 512×512, dan apple-touch-icon.png 180×180 untuk iOS/iPadOS Safari).
+  - [ID] Menghadirkan tombol "Instal PWA" non-intrusif di TopBar, Sidebar, dan Footer beserta modal panduan instalasi multi-OS/browser (Windows, macOS, Linux, Android, iOS/iPadOS; Chrome, Edge, Brave, Opera, Safari, Firefox) bergaya ekosistem vz.gay tanpa auto-popup yang mengganggu.
+  - [ID] Membangun Detektor Kompatibilitas Perangkat & Browser secara runtime (memeriksa encoder Canvas PNG/JPEG/WebP/AVIF, WebAssembly, Service Worker, Cache Storage, core CPU & estimasi RAM) serta mengarsir browser tidak kompatibel (Internet Explorer, Advanced Download Manager/ADM, Opera Mini/UC Mini, dan WebView aplikasi sosial).
+  - [ID] Mengaktifkan Mode Konversi Offline eksklusif setelah PWA terinstal untuk Gambar, Dokumen, Spreadsheet/Tabel, Slide PPTX, Arsip ZIP, PDF Studio, dan 17 format Paket .vz* sesuai kemampuan perangkat.
+  - [EN] Added full cross-platform PWA compliance (/manifest.webmanifest, Workbox precaching Service Worker, 192×192, 512×512, 512×512 maskable PNG icons, and 180×180 apple-touch-icon.png for iOS/iPadOS Safari).
+  - [EN] Mounted non-intrusive "Install PWA" buttons in the TopBar, Sidebar, and Footer with a multi-OS/browser installation guide modal (Windows, macOS, Linux, Android, iOS/iPadOS; Chrome, Edge, Brave, Opera, Safari, Firefox) following vz.gay ecosystem conventions with zero auto-popup nagging.
+  - [EN] Built a runtime Device & Browser Compatibility Detector (probing Canvas PNG/JPEG/WebP/AVIF encoders, WebAssembly, Service Worker, Cache Storage, CPU cores & RAM) while visually shading/hatching incompatible browsers (Internet Explorer, Advanced Download Manager/ADM, Opera Mini/UC Mini, and social in-app WebViews).
+  - [EN] Unlocked PWA-exclusive Offline Conversion Mode once the PWA is installed for Images, Documents, Spreadsheets/Tables, PPTX Slides, ZIP Archives, PDF Studio, and 17 .vz* Open Package formats tailored to device capabilities.
+
+### v0.4.0-dev (2026-12-06) — Optimasi SEO, Kartu Sosial OpenGraph Dinamis (/api/og), Indeks AI Crawler & Penguatan Keamanan SSO Auth0 / SEO Optimization, Dynamic OpenGraph Social Cards (/api/og), AI Crawler Indexes & SSO Auth0 Hardening
+  - [ID] Menambahkan ikon monogram VZ Convert (/favicon.svg, /favicon-convert.svg, /apple-touch-icon.svg, /api/icon) serta generator kartu gambar pratinjau OpenGraph dinamis 1200×630 (/api/og) yang menyesuaikan rute dan pasangan format konversi.
+  - [ID] Menyediakan seluruh varian manifest indeks AI crawler dwibahasa (/llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full), /humans.txt, /robots.txt, /sitemap.xml, serta Schema.org JSON-LD @graph di index.html.
+  - [ID] Memperkuat keamanan akun Galbay SSO (accounts.vz.gay) dengan verifikasi kriptografi JWT RS256 via JWKS, cache sesi berbasis digest SHA-256 yang dibersihkan otomatis saat keluar (POST /api/auth/logout), proteksi CSRF Origin & X-Requested-With, checksum integritas penyimpanan lokal, serta header keamanan HTTP (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).
+  - [ID] Menghadirkan halaman khusus /changelog interaktif untuk menelusuri riwayat versi pengembangan SemVer v0.1.0-dev hingga v0.4.0-dev dengan filter kategori dan pencarian instan.
+  - [EN] Added the VZ Convert monogram icon (/favicon.svg, /favicon-convert.svg, /apple-touch-icon.svg, /api/icon) and a dynamic 1200×630 OpenGraph social preview card generator (/api/og) tailored per route and conversion format pair.
+  - [EN] Published all bilingual AI crawler index manifest variants (/llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full), /humans.txt, /robots.txt, /sitemap.xml, and Schema.org JSON-LD @graph structured data in index.html.
+  - [EN] Hardened Galbay SSO (accounts.vz.gay) session security with RS256 JWKS signature verification, SHA-256 hashed session caching with instant eviction on sign-out (POST /api/auth/logout), Origin & X-Requested-With CSRF protection, localStorage integrity checksums, and strict HTTP security headers (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).
+  - [EN] Launched a dedicated interactive /changelog route covering SemVer development releases v0.1.0-dev through v0.4.0-dev with category filtering and live search.
+
+### v0.3.0-dev (2026-12-06) — Arsitektur Modular 4-Tier Cloudflare Containers & Tier 4 Specialized Niche Engine (Scale-to-Zero) / Modular 4-Tier Cloudflare Containers Architecture & Tier 4 Specialized Niche Engine (Scale-to-Zero)
+  - [ID] Membangun Tier 4 SpecializedNicheContainer di instance standard-1 (1/2 vCPU, 4 GiB RAM, 8 GB Disk) dengan kebijakan sleepAfter 1 menit (scale-to-zero, biaya idle 0 saat tidak digunakan) dan max_instances 2.
+  - [ID] Mengintegrasikan Calibre (ebook-convert untuk .mobi, .azw3, .lit, .lrf, .pdb, .chm), Inkscape (.cdr, .vsd, .ai, .emf, .wmf), serta kompilasi multi-stage GNU LibreDWG (dwg2dxf, dwg2SVG, dxf2dwg) + Python ezdxf/matplotlib untuk konversi CAD 2 arah (.dwg ↔ .dxf → .svg/.pdf/.png).
+  - [ID] Merampingkan ukuran image container OfficeContainer (~867 MB di basic), AssetRawArchiveContainer (~650 MB di lite dengan librsvg2 & fontforge-nox), dan MediaFfmpegContainer (~504 MB di standard-2) serta memecah layer Docker agar deploy ke Cloudflare Registry cepat dan bebas timeout.
+  - [EN] Introduced Tier 4 SpecializedNicheContainer on Cloudflare standard-1 (1/2 vCPU, 4 GiB RAM, 8 GB Disk) with 1-minute scale-to-zero (zero idle cost when unused) and max_instances 2.
+  - [EN] Integrated Calibre (ebook-convert for .mobi, .azw3, .lit, .lrf, .pdb, .chm), Inkscape (.cdr, .vsd, .ai, .emf, .wmf), and multi-stage compiled GNU LibreDWG (dwg2dxf, dwg2SVG, dxf2dwg) + Python ezdxf/matplotlib for bidirectional CAD conversion (.dwg ↔ .dxf → .svg/.pdf/.png).
+  - [EN] Optimized container images for OfficeContainer (~867 MB on basic), AssetRawArchiveContainer (~650 MB on lite with librsvg2 & fontforge-nox), and MediaFfmpegContainer (~504 MB on standard-2) with compact multi-layer Docker builds for fast, timeout-free Cloudflare Registry deployments.
+
+### v0.2.0-dev (2026-12-05) — Katalog 245 Format (12 Kategori), Toggle OCR, Hybrid FFmpeg & Tautan Berbagi Sementara 3 Jam / 245-Format Catalog (12 Categories), Toggleable OCR, Hybrid FFmpeg & 3-Hour Temporary Share Links
+  - [ID] Memperluas katalog format menjadi 245 ekstensi di 12 kategori (Dokumen 23, Gambar/RAW 51, Video 28, Audio 21, Spreadsheet & Data 12, Presentasi/Slide 11, E-book 22, Arsip 39 termasuk .tar.gz/.tar.bz2/.tar.xz, Vektor 10, CAD 3, Fon 5, serta 20 Paket VZ).
+  - [ID] Menambahkan sakelar (toggle on/off) OCR beserta pilihan 6 bahasa (Indonesia + Inggris, Jepang, Arab, Mandarin) untuk PDF, PPT/PPTX/ODP/KEY, DjVu, dan gambar pindaian, serta ekstraktor slide .pptx dan .epub lokal.
+  - [ID] Menyediakan fitur tautan berbagi sementara (/s/:token) melalui domain CDN R2 khusus (convert.vz.cdn.jajanserver.biz.id) dengan masa berlaku ketat 3 jam (180 menit) dan pencabutan instan (revoke token).
+  - [ID] Meluncurkan dokumentasi REST API v1 publik beserta API Sandbox, kontrol Hybrid FFmpeg khusus admin (CF standard-2 ↔ Azure), dan verifikasi Webhook HMAC-SHA256.
+  - [EN] Expanded the format catalog to 245 extensions across 12 categories (Documents 23, Images/RAW 51, Video 28, Audio 21, Spreadsheets & Data 12, Slides 11, E-books 22, Archives 39 including .tar.gz/.tar.bz2/.tar.xz, Vector 10, CAD 3, Fonts 5, and 20 VZ Native packages).
+  - [EN] Added toggleable OCR switches with 6-language support (ind+eng, ind, eng, jpn, ara, chi_sim) for PDF, PPT/PPTX/ODP/KEY, DjVu, and scans, plus native browser .pptx and .epub extraction.
+  - [EN] Implemented 3-hour temporary share links (/s/:token) backed by custom R2 CDN domain (convert.vz.cdn.jajanserver.biz.id) with instant token revocation.
+  - [EN] Launched the public REST API v1 developer portal with an interactive Sandbox, admin-only Hybrid FFmpeg routing (CF standard-2 ↔ Azure), and HMAC-SHA256 webhook verification.
+
+### v0.1.0-dev (2026-12-05) — Rilis Perdana VZ Convert (convert.vz.gay) / Initial Release of VZ Convert (convert.vz.gay)
+  - [ID] Mesin konversi lokal instan di browser untuk Dokumen, Data/Tabel, Gambar, Audio WAV, PDF Studio (Merge, Split, Rotate, Watermark), dan paket VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk).
+  - [ID] Autentikasi opsional Galbay SSO (accounts.vz.gay) dengan kuota 4x lebih besar dibanding mode publik, riwayat antrean konversi, dan kepatuhan privasi UU PDP & UU ITE.
+  - [EN] Instant local browser conversion engine for Documents, Spreadsheets/Data, Images, WAV Audio, PDF Studio (Merge, Split, Rotate, Watermark), and VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk).
+  - [EN] Optional Galbay SSO authentication (accounts.vz.gay) unlocking 4x higher file quotas over public mode, conversion job history, and UU PDP & UU ITE privacy compliance.

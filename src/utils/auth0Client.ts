@@ -167,3 +167,58 @@ export async function logoutFromAuth0(): Promise<void> {
     },
   });
 }
+
+/**
+ * Computes a deterministic FNV-1a 32-bit integrity checksum for non-sensitive client preferences
+ * stored in localStorage (`vz_theme`, `vz_lang`) so tampered storage values are rejected.
+ * Note: Auth0 Bearer tokens are NEVER stored in localStorage (kept strictly in React memory).
+ */
+export function computeStorageChecksum(key: string, value: string): string {
+  const payload = `vzconvert:v1:${key}:${value}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i++) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export function writeVerifiedLocalStorage(key: string, value: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const checksum = computeStorageChecksum(key, value);
+    window.localStorage.setItem(key, value);
+    window.localStorage.setItem(`${key}__sig`, checksum);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readVerifiedLocalStorage<T extends string>(
+  key: string,
+  allowedValues: readonly T[],
+  fallback: T
+): T {
+  if (typeof window === 'undefined' || !window.localStorage) return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw || !allowedValues.includes(raw as T)) {
+      return fallback;
+    }
+    const storedSig = window.localStorage.getItem(`${key}__sig`);
+    const expectedSig = computeStorageChecksum(key, raw);
+    if (storedSig && storedSig !== expectedSig) {
+      // Tampered checksum detected: reset to clean value + checksum
+      writeVerifiedLocalStorage(key, fallback);
+      return fallback;
+    }
+    if (!storedSig) {
+      // Upgrade legacy un-check-summed value in place
+      writeVerifiedLocalStorage(key, raw);
+    }
+    return raw as T;
+  } catch {
+    return fallback;
+  }
+}
+

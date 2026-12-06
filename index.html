@@ -1,34 +1,223 @@
 <!doctype html>
-<html lang="id">
+<html lang="id" prefix="og: https://ogp.me/ns#">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="VZ Convert" />
-    <title>VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay</title>
+    <meta name="application-name" content="VZ Convert" />
+    <meta name="author" content="PT Galeri Langkah Bahagia Yuwana (galbay)" />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+    <title>VZ Convert — Konverter File Multi-Ekstensi &amp; OCR · convert.vz.gay</title>
     <meta
       name="description"
-      content="Konversi berkas multi-ekstensi cepat di convert.vz.gay untuk dokumen (DOCX, ODT, PDF, MD, HTML, TXT), data (CSV, XLSX, ODS, JSON, YAML), gambar (WebP, AVIF, PNG, JPG, SVG), arsip ZIP, serta paket native .vz* ekosistem vz.gay."
+      content="Konversi 245 ekstensi lintas 12 kategori (Dokumen, Gambar &amp; RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon &amp; paket .vz*) dengan dukungan OCR 6 bahasa, Mode Offline PWA, 4-Tier Cloud Containers, dan auto-hapus server 3 jam di convert.vz.gay."
     />
-    <meta name="theme-color" content="#FAFAFA" media="(prefers-color-scheme: light)" />
+    <meta
+      name="keywords"
+      content="VZ Convert, convert.vz.gay, konverter file, file converter, PWA offline converter, DOCX ke PDF, PPTX OCR, konversi RAW CR3, DWG ke SVG, DWG ke DXF, MOBI ke EPUB, CDR ke SVG, VZ Open Package, vzdoc, vzbk, ekosistem vz.gay, PT Galeri Langkah Bahagia Yuwana, galbay"
+    />
+    <meta name="theme-color" content="#2563EB" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#0B0D11" media="(prefers-color-scheme: dark)" />
-    <meta property="og:title" content="VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay" />
+
+    <!-- Browser Tab Favicon, iOS Safari 180x180 PNG & PWA Manifest -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="alternate icon" type="image/svg+xml" href="/favicon-convert.svg" />
+    <link rel="shortcut icon" type="image/svg+xml" href="/api/icon" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+    <!-- OpenGraph Social & Chat Preview Cards (WhatsApp, Telegram, Discord, Slack, LinkedIn, Facebook) -->
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="id_ID" />
+    <meta property="og:locale:alternate" content="en_US" />
+    <meta property="og:site_name" content="VZ Convert · convert.vz.gay" />
+    <meta property="og:title" content="VZ Convert — Konverter File Multi-Ekstensi &amp; OCR · convert.vz.gay" />
     <meta
       property="og:description"
-      content="Layanan konversi file multi-ekstensi ekosistem vz.gay dengan pemrosesan cepat sisi-klien & Cloudflare Workers Paid, terintegrasi dengan VZ Desk, VZ Builder, dan VZ Work."
+      content="Konversi 245 ekstensi lintas 12 kategori (Dokumen, Gambar &amp; RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon &amp; paket .vz*) dengan dukungan OCR 6 bahasa, 4-Tier Cloud Containers, dan auto-hapus server 3 jam di convert.vz.gay."
     />
-    <meta property="og:type" content="website" />
     <meta property="og:url" content="https://convert.vz.gay/" />
-    <meta property="og:site_name" content="VZ Convert · convert.vz.gay" />
+    <meta property="og:image" content="https://convert.vz.gay/api/og" />
+    <meta property="og:image:secure_url" content="https://convert.vz.gay/api/og" />
+    <meta property="og:image:type" content="image/svg+xml" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi 245 Format, 12 Kategori, OCR 6 Bahasa &amp; 4-Tier Cloud Engine"
+    />
+
+    <!-- Twitter / X Social Preview Card -->
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:domain" content="convert.vz.gay" />
+    <meta name="twitter:url" content="https://convert.vz.gay/" />
+    <meta name="twitter:title" content="VZ Convert — Konverter File Multi-Ekstensi &amp; OCR · convert.vz.gay" />
+    <meta
+      name="twitter:description"
+      content="Konversi 245 ekstensi lintas 12 kategori (Dokumen, Gambar &amp; RAW, Video, Audio, Spreadsheet, Slide PPTX, E-book, Arsip, Vektor, CAD, Fon &amp; paket .vz*) dengan dukungan OCR 6 bahasa, 4-Tier Cloud Containers, dan auto-hapus server 3 jam di convert.vz.gay."
+    />
+    <meta name="twitter:image" content="https://convert.vz.gay/api/og" />
+    <meta
+      name="twitter:image:alt"
+      content="VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi 245 Format, 12 Kategori, OCR 6 Bahasa &amp; 4-Tier Cloud Engine"
+    />
+
+    <!-- Canonical & AI / LLM Crawler Discovery Links -->
     <link rel="canonical" href="https://convert.vz.gay/" />
+    <link rel="author" type="text/plain" href="/humans.txt" />
+    <link rel="sitemap" type="application/xml" title="Sitemap" href="/sitemap.xml" />
+    <link rel="help" type="text/plain" title="LLMs Index (Concise)" href="/llms.txt" />
+    <link rel="alternate" type="text/plain" title="LLMs Full Technical Index" href="/llms-full.txt" />
+    <link rel="alternate" type="text/plain" title="LLMs Full Index (Extensionless)" href="/llms-full" />
+    <link rel="alternate" type="text/plain" title="LLVM Index (Concise)" href="/llvm.txt" />
+    <link rel="alternate" type="text/plain" title="LLVM Index (Extensionless)" href="/llvm" />
+    <link rel="alternate" type="text/plain" title="LLVM Full Technical Index" href="/llvm-full.txt" />
+    <link rel="alternate" type="text/plain" title="LLVM Full Index (Extensionless)" href="/llvm-full" />
+
+    <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
       rel="stylesheet"
     />
+
+    <!-- Schema.org Structured Data (Bilingual JSON-LD @graph) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://vz.gay/#organization",
+            "name": "PT Galeri Langkah Bahagia Yuwana (galbay)",
+            "alternateName": ["galbay", "VZ Ecosystem"],
+            "url": "https://vz.gay",
+            "logo": "https://convert.vz.gay/favicon.svg",
+            "contactPoint": [
+              {
+                "@type": "ContactPoint",
+                "email": "privacy@vz.gay",
+                "contactType": "data protection officer",
+                "availableLanguage": ["Indonesian", "English"]
+              },
+              {
+                "@type": "ContactPoint",
+                "email": "legal@vz.gay",
+                "contactType": "legal",
+                "availableLanguage": ["Indonesian", "English"]
+              },
+              {
+                "@type": "ContactPoint",
+                "email": "abuse@imy.li",
+                "contactType": "abuse and security",
+                "availableLanguage": ["Indonesian", "English"]
+              }
+            ],
+            "sameAs": [
+              "https://vz.gay",
+              "https://desk.vz.gay",
+              "https://builder.vz.gay",
+              "https://fit.vz.gay",
+              "https://health.vz.gay",
+              "https://data.vz.gay",
+              "https://files.vz.gay",
+              "https://mail.vz.gay",
+              "https://work.vz.gay"
+            ]
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://convert.vz.gay/#website",
+            "url": "https://convert.vz.gay/",
+            "name": "VZ Convert — Konverter File Multi-Ekstensi & OCR",
+            "alternateName": "convert.vz.gay",
+            "inLanguage": ["id-ID", "en-US"],
+            "publisher": { "@id": "https://vz.gay/#organization" },
+            "description": "Konversi 245 ekstensi berkas lintas 12 kategori (Dokumen, Gambar/RAW, Video, Audio, Spreadsheet, Slide, E-book, Arsip, Vektor, CAD, Fon & Paket VZ .vz*) dengan dukungan OCR 6 bahasa dan arsitektur 4-Tier Cloudflare Containers."
+          },
+          {
+            "@type": ["WebApplication", "SoftwareApplication"],
+            "@id": "https://convert.vz.gay/#app",
+            "name": "VZ Convert",
+            "url": "https://convert.vz.gay/",
+            "image": "https://convert.vz.gay/api/og",
+            "softwareVersion": "v0.4.0-dev",
+            "applicationCategory": "UtilitiesApplication",
+            "applicationSubCategory": "File Conversion, OCR & Cloud Media Transcoding",
+            "operatingSystem": "All (WebAssembly, Browser Edge & 4-Tier Cloudflare Containers)",
+            "inLanguage": ["id-ID", "en-US"],
+            "creator": { "@id": "https://vz.gay/#organization" },
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "IDR",
+              "description": "Gratis untuk Mode Publik dan pengguna akun Galbay SSO (accounts.vz.gay) dengan kuota 4x lebih besar."
+            },
+            "featureList": [
+              "245 format berkas lintas 12 kategori (Dokumen, Gambar/RAW, Video, Audio, Spreadsheet, Presentasi, E-book, Arsip, Vektor, CAD, Fon, dan Paket Native .vz*)",
+              "Tier 1 Browser Lokal & Edge Engine (WebAssembly, Canvas, Web Audio, zero server upload)",
+              "Tier 2 Cloudflare Containers Office & Asset (LibreOffice nogui, Pandoc, Tesseract OCR 6 bahasa, LibRaw, ImageMagick, fontforge-nox, 7-Zip/unar)",
+              "Tier 3 Hybrid Media FFmpeg Engine (standard-2 + failover otomatis ke Azure Container Apps)",
+              "Tier 4 Specialized Niche Container (standard-1 scale-to-zero 1 menit: Calibre e-book Kindle/lama, Inkscape vektor CDR/VSD, GNU LibreDWG + ezdxf CAD DWG/DXF)",
+              "PDF Studio (Merge, Split, Rotate, Watermark) & Inspektor VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk)",
+              "Tautan berbagi sementara R2 3 jam (/s/:token) via convert.vz.cdn.jajanserver.biz.id & REST API v1 / Service Binding RPC (ConverterRPC)"
+            ]
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://convert.vz.gay/#breadcrumbs",
+            "itemListElement": [
+              {
+                "@type": "ListItem",
+                "position": 1,
+                "name": "Ekosistem vz.gay",
+                "item": "https://vz.gay/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "VZ Convert",
+                "item": "https://convert.vz.gay/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 3,
+                "name": "Changelog (v0.4.0-dev)",
+                "item": "https://convert.vz.gay/changelog"
+              }
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://convert.vz.gay/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Berapa lama berkas hasil konversi disimpan di server VZ Convert?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Konversi Tier 1 diproses 100% secara lokal di browser tanpa mengunggah berkas ke server. Untuk konversi cloud (Tier 2, Tier 3, dan Tier 4) maupun tautan berbagi (/s/:token), berkas sementara di Cloudflare R2 otomatis dihapus permanen maksimal dalam 3 jam (180 menit)."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Apa fungsi Tier 4 Specialized Niche Container di VZ Convert?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Tier 4 menjalankan container khusus di instance Cloudflare standard-1 (8 GB disk) dengan fitur scale-to-zero (sleep 1 menit) untuk menangani format berat seperti e-book Kindle/lama via Calibre (.mobi, .azw3, .lit, .lrf, .pdb), vektor proprietary via Inkscape (.cdr, .vsd, .ai), serta gambar teknik CAD 2 arah via GNU LibreDWG dan Python ezdxf (.dwg, .dxf)."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
     <script>
       (function () {
         try {

@@ -6,9 +6,16 @@ import type { AppView, Language } from '../types/converter';
 interface BrandFooterProps {
   lang: Language;
   onSelectView: (view: AppView) => void;
+  onOpenPwaModal: () => void;
+  isPwaInstalled: boolean;
 }
 
-export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) => {
+export const BrandFooter: React.FC<BrandFooterProps> = ({
+  lang,
+  onSelectView,
+  onOpenPwaModal,
+  isPwaInstalled,
+}) => {
   const t = COPY[lang];
 
   return (
@@ -18,9 +25,12 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) 
           {/* Brand & Operator */}
           <div className="md:col-span-5 space-y-3">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#2563EB] text-white font-display font-bold text-xs">
-                VZ
-              </div>
+              <img
+                src="/favicon.svg"
+                alt="VZ Convert Monogram"
+                referrerPolicy="no-referrer"
+                className="h-7 w-7 rounded-md shrink-0"
+              />
               <span className="font-display font-bold text-slate-900 dark:text-slate-100">
                 VZ Convert
               </span>
@@ -60,13 +70,33 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) 
             </ul>
           </div>
 
-          {/* Legal & Infrastructure */}
+          {/* Legal, Changelog & Infrastructure */}
           <div className="md:col-span-4 space-y-4">
             <div className="space-y-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 {t.footer.legalHeading}
               </h3>
               <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={onOpenPwaModal}
+                  className="font-medium text-[#2563EB] dark:text-blue-400 hover:underline underline-offset-2 cursor-pointer"
+                >
+                  {isPwaInstalled
+                    ? lang === 'id'
+                      ? 'PWA & Mode Offline (Aktif)'
+                      : 'PWA & Offline Mode (Active)'
+                    : lang === 'id'
+                    ? 'Instal Aplikasi PWA & Mode Offline'
+                    : 'Install PWA App & Offline Mode'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectView('changelog')}
+                  className="font-medium text-[#2563EB] dark:text-blue-400 hover:underline underline-offset-2 cursor-pointer"
+                >
+                  {lang === 'id' ? `Changelog (${APP_VERSION})` : `Changelog (${APP_VERSION})`}
+                </button>
                 <button
                   type="button"
                   onClick={() => onSelectView('legal')}
@@ -88,6 +118,22 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) 
                 >
                   {lang === 'id' ? 'Dokumentasi API v1' : 'API v1 Docs'}
                 </button>
+                <a
+                  href="/llms.txt"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono text-slate-600 hover:text-[#2563EB] dark:text-slate-400 dark:hover:text-blue-400 underline-offset-2 hover:underline"
+                >
+                  llms.txt
+                </a>
+                <a
+                  href="/llms-full.txt"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono text-slate-600 hover:text-[#2563EB] dark:text-slate-400 dark:hover:text-blue-400 underline-offset-2 hover:underline"
+                >
+                  llms-full.txt
+                </a>
               </div>
               <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 {LEGAL_CONTACTS.abuse} · {LEGAL_CONTACTS.legal} · {LEGAL_CONTACTS.privacy}
@@ -100,8 +146,8 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({ lang, onSelectView }) 
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                 {lang === 'id'
-                  ? 'Enkripsi TLS 1.3 · Pemrosesan Lokal & Cloud Terisolasi · Auto-Hapus 3 Jam · Autentikasi Galbay SSO (accounts.vz.gay)'
-                  : 'TLS 1.3 Encryption · Isolated Local & Cloud Processing · 3-Hour Auto-Delete · Galbay SSO (accounts.vz.gay)'}
+                  ? 'Enkripsi TLS 1.3 · JWKS RS256 & Cache SHA-256 · 4-Tier Containers (Scale-to-Zero) · Auto-Hapus R2 3 Jam · Galbay SSO (accounts.vz.gay)'
+                  : 'TLS 1.3 Encryption · JWKS RS256 & SHA-256 Cache · 4-Tier Containers (Scale-to-Zero) · 3-Hour R2 Auto-Delete · Galbay SSO (accounts.vz.gay)'}
               </p>
             </div>
           </div>

@@ -1,7 +1,9 @@
 import React from 'react';
 import {
   ArrowLeftRight,
+  Download,
   ExternalLink,
+  FileClock,
   FileStack,
   History,
   Network,
@@ -23,6 +25,9 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenAuthModal: () => void;
+  onOpenPwaModal: () => void;
+  isPwaInstalled: boolean;
+  offlineFormatCount: number;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -34,6 +39,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen,
   onCloseMobile,
   onOpenAuthModal,
+  onOpenPwaModal,
+  isPwaInstalled,
+  offlineFormatCount,
 }) => {
   const t = COPY[lang];
 
@@ -46,6 +54,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const ecosystemItems: Array<{ id: AppView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'jobs', label: t.navItems.jobs, icon: History },
     { id: 'ecosystem', label: t.navItems.ecosystem, icon: Network },
+    { id: 'changelog', label: t.navItems.changelog, icon: FileClock },
     { id: 'legal', label: t.navItems.legal, icon: Scale },
   ];
 
@@ -61,11 +70,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={() => handleNavClick('converter')}
-          className="flex items-center gap-2.5 text-left group min-w-0"
+          className="flex items-center gap-2.5 text-left group min-w-0 cursor-pointer"
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#2563EB] text-white font-display font-bold text-sm tracking-tight shadow-xs">
-            VZ
-          </div>
+          <img
+            src="/favicon.svg"
+            alt="VZ Convert Monogram"
+            referrerPolicy="no-referrer"
+            className="h-8 w-8 shrink-0 rounded-lg shadow-xs"
+          />
           <div className="min-w-0">
             <div className="font-display font-bold text-[15px] leading-tight text-slate-900 dark:text-slate-100 truncate">
               {t.brandTitle}
@@ -170,8 +182,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </nav>
 
-      {/* Bottom Ecosystem Links */}
+      {/* Bottom Ecosystem Links & PWA Offline Trigger */}
       <div className="p-3 border-t border-slate-200 dark:border-[#232732] space-y-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            onOpenPwaModal();
+            onCloseMobile();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[#1D4ED8] dark:text-blue-300 bg-blue-50/70 dark:bg-blue-500/10 hover:bg-blue-100/80 dark:hover:bg-blue-500/20 transition-colors cursor-pointer"
+        >
+          <span className="flex items-center gap-2 min-w-0 truncate">
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">
+              {isPwaInstalled
+                ? lang === 'id'
+                  ? 'PWA Aktif · Mode Offline'
+                  : 'PWA Active · Offline Mode'
+                : lang === 'id'
+                ? 'Instal PWA & Mode Offline'
+                : 'Install PWA & Offline Mode'}
+            </span>
+          </span>
+          <span className="font-mono text-[10px] tabular-nums shrink-0">
+            {offlineFormatCount} fmt
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={() => {

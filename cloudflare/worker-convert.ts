@@ -18,6 +18,7 @@ import {
   resolveDynamicSeoMeta,
   resolveExecutionTier,
 } from '../src/data/formats';
+import { APP_VERSION } from '../src/data/i18n';
 import type {
   EcosystemSourceApp,
   FfmpegEngineTarget,
@@ -27,7 +28,9 @@ import type {
   ShareLinkRecord,
 } from '../src/types/converter';
 import {
+  buildContentSecurityPolicyHeader,
   buildSafeTempR2OutputKey,
+  evictSessionCacheByBearer,
   isAllowedVzOrigin,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
@@ -35,7 +38,17 @@ import {
   verifyAdminAccess,
   verifyGalbayBearerToken,
   verifyHmacSha256Hex,
+  verifyMutationCsrfGuard,
 } from '../src/utils/auth0Verify';
+import {
+  buildHumansTxt,
+  buildLlmsFullText,
+  buildLlmsSummaryText,
+  buildRobotsTxt,
+  buildSitemapXml,
+  renderAdaptiveMonogramSvg,
+  renderDynamicOgCardSvg,
+} from '../src/utils/seoAndCrawlerAssets';
 import {
   resolveQuotaPolicy,
   validateFileAgainstQuota,
@@ -519,6 +532,7 @@ function buildSecurityHeaders(origin: string | null, includeCors = true): Header
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+    'Content-Security-Policy': buildContentSecurityPolicyHeader(false),
   });
   if (includeCors && origin && isAllowedVzOrigin(origin, false)) {
     headers.set('Access-Control-Allow-Origin', origin);
@@ -527,7 +541,7 @@ function buildSecurityHeaders(origin: string | null, includeCors = true): Header
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     headers.set(
       'Access-Control-Allow-Headers',
-      'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode, X-VZ-File-Name, X-VZ-Source-Format, X-VZ-Target-Format, X-VZ-SHA256, X-VZ-Revoke-Token'
+      'Authorization, Content-Type, X-Requested-With, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode, X-VZ-File-Name, X-VZ-Source-Format, X-VZ-Target-Format, X-VZ-SHA256, X-VZ-Revoke-Token'
     );
   }
   return headers;
@@ -865,13 +879,85 @@ export default {
       return new Response(null, { status: 204, headers: buildSecurityHeaders(origin, true) });
     }
 
+    if (url.pathname.startsWith('/api/') && url.pathname !== '/api/v1/callbacks/media-worker') {
+      const csrfCheck = verifyMutationCsrfGuard({
+        method: request.method,
+        originHeader: origin,
+        requestedWithHeader: request.headers.get('X-Requested-With'),
+        hostHeader: request.headers.get('Host') || url.host,
+        allowLocalDev: false,
+      });
+      if (!csrfCheck.allowed) {
+        return jsonResponse({ error: csrfCheck.reason || 'Permintaan lintas-situs ditolak.' }, 403, origin);
+      }
+    }
+
+    if (url.pathname === '/api/icon') {
+      const size = Number(url.searchParams.get('size') || 64);
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'image/svg+xml; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=86400');
+      return new Response(renderAdaptiveMonogramSvg(size), { status: 200, headers });
+    }
+
+    if (url.pathname === '/api/og') {
+      const pathname = url.searchParams.get('path') || '/';
+      const from = url.searchParams.get('from');
+      const to = url.searchParams.get('to');
+      const view = url.searchParams.get('view');
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'image/svg+xml; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      return new Response(renderDynamicOgCardSvg({ pathname, from, to, view }), { status: 200, headers });
+    }
+
+    if (url.pathname === '/llms.txt' || url.pathname === '/llvm.txt' || url.pathname === '/llvm') {
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      return new Response(buildLlmsSummaryText(), { status: 200, headers });
+    }
+
+    if (
+      url.pathname === '/llms-full.txt' ||
+      url.pathname === '/llms-full' ||
+      url.pathname === '/llvm-full.txt' ||
+      url.pathname === '/llvm-full'
+    ) {
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      return new Response(buildLlmsFullText(), { status: 200, headers });
+    }
+
+    if (url.pathname === '/humans.txt') {
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=86400');
+      return new Response(buildHumansTxt(), { status: 200, headers });
+    }
+
+    if (url.pathname === '/robots.txt') {
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      return new Response(buildRobotsTxt(), { status: 200, headers });
+    }
+
+    if (url.pathname === '/sitemap.xml') {
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', 'application/xml; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      return new Response(buildSitemapXml(), { status: 200, headers });
+    }
+
     if (url.pathname === '/api/health') {
       return jsonResponse(
         {
           ok: true,
           service: 'vz-converter',
           domain: 'convert.vz.gay',
-          version: 'v0.2.0-dev',
+          version: APP_VERSION,
           runtime: 'cloudflare-workers-paid',
         },
         200,
@@ -887,7 +973,7 @@ export default {
         {
           service: 'vz-converter',
           domain: 'convert.vz.gay',
-          version: 'v0.2.0-dev',
+          version: APP_VERSION,
           runtime: 'cloudflare-workers-paid',
           retentionMinutes,
           totalFormats: ALL_FORMATS.length,
@@ -946,6 +1032,11 @@ export default {
     }
 
     if (url.pathname === '/api/auth/session') {
+      const clientIp = getClientIp(request);
+      const allowed = await checkKvRateLimit(env.CONVERT_KV, `auth_session:${clientIp}`, 90, 60);
+      if (!allowed) {
+        return jsonResponse({ error: 'Terlalu banyak permintaan verifikasi sesi. Silakan tunggu sebentar.' }, 429, origin);
+      }
       const user = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
         auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
         auth0Audience: env.AUTH0_AUDIENCE,
@@ -953,6 +1044,11 @@ export default {
         allowLocalDevFallback: false,
       });
       return jsonResponse({ ...user, auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay' }, 200, origin);
+    }
+
+    if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+      const evicted = await evictSessionCacheByBearer(request.headers.get('Authorization'));
+      return jsonResponse({ ok: true, evicted }, 200, origin);
     }
 
     // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ──────
@@ -1812,6 +1908,8 @@ export default {
           ? 'Berkas sementara telah dihapus otomatis setelah retensi 3 jam atau tautan tidak ditemukan.'
           : 'Unduh berkas hasil konversi sementara melalui VZ Convert (convert.vz.gay) · otomatis terhapus dalam 3 jam.'
         : seo.description;
+      const effectiveCanonical = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
+      const effectiveOgImg = seo.ogImageUrl;
       const HTMLRewriterCtor = (globalThis as unknown as {
         HTMLRewriter?: new () => {
           on(selector: string, handlers: Record<string, (el: { setInnerContent(s: string): void; setAttribute(k: string, v: string): void }) => void>): unknown;
@@ -1840,6 +1938,46 @@ export default {
             el.setAttribute('content', effectiveDesc);
           },
         });
+        rewriter.on('meta[property="og:url"]', {
+          element(el) {
+            el.setAttribute('content', effectiveCanonical);
+          },
+        });
+        rewriter.on('meta[property="og:image"]', {
+          element(el) {
+            el.setAttribute('content', effectiveOgImg);
+          },
+        });
+        rewriter.on('meta[property="og:image:secure_url"]', {
+          element(el) {
+            el.setAttribute('content', effectiveOgImg);
+          },
+        });
+        rewriter.on('meta[name="twitter:title"]', {
+          element(el) {
+            el.setAttribute('content', effectiveTitle);
+          },
+        });
+        rewriter.on('meta[name="twitter:description"]', {
+          element(el) {
+            el.setAttribute('content', effectiveDesc);
+          },
+        });
+        rewriter.on('meta[name="twitter:url"]', {
+          element(el) {
+            el.setAttribute('content', effectiveCanonical);
+          },
+        });
+        rewriter.on('meta[name="twitter:image"]', {
+          element(el) {
+            el.setAttribute('content', effectiveOgImg);
+          },
+        });
+        rewriter.on('link[rel="canonical"]', {
+          element(el) {
+            el.setAttribute('href', effectiveCanonical);
+          },
+        });
         finalResponse = rewriter.transform(assetResponse);
       }
     }
@@ -1849,6 +1987,7 @@ export default {
     securedHeaders.set('Referrer-Policy', 'strict-origin-when-cross-origin');
     securedHeaders.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     securedHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    securedHeaders.set('Content-Security-Policy', buildContentSecurityPolicyHeader(false));
     if (sharePathToken) {
       securedHeaders.set('X-Robots-Tag', 'noindex, nofollow');
       securedHeaders.set('Cache-Control', 'no-store');

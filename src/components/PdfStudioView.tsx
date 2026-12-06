@@ -40,6 +40,9 @@ interface PdfStudioViewProps {
     outputBytes: number;
     durationMs: number;
   }) => Promise<void>;
+  effectiveIsOffline?: boolean;
+  isPwaInstalled?: boolean;
+  onRequirePwaInstall?: () => void;
 }
 
 interface StudioOutput {
@@ -59,7 +62,13 @@ function uint8ToPdfBlob(bytes: Uint8Array): Blob {
   return new Blob([copy.buffer], { type: 'application/pdf' });
 }
 
-export const PdfStudioView: React.FC<PdfStudioViewProps> = ({ lang, onRecordJob }) => {
+export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
+  lang,
+  onRecordJob,
+  effectiveIsOffline = false,
+  isPwaInstalled = false,
+  onRequirePwaInstall,
+}) => {
   const [tab, setTab] = useState<StudioTab>('merge');
   const [files, setFiles] = useState<File[]>([]);
   const [splitRange, setSplitRange] = useState('1');
@@ -128,6 +137,15 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({ lang, onRecordJob 
   };
 
   const handleRunStudio = async () => {
+    if (effectiveIsOffline && !isPwaInstalled) {
+      setError(
+        lang === 'id'
+          ? 'Syarat Mode Offline: PDF Studio tanpa internet hanya aktif setelah Aplikasi VZ Convert (PWA) terinstal di perangkat Anda.'
+          : 'Offline Mode Requirement: Offline PDF Studio is exclusively unlocked after installing the VZ Convert (PWA) app.'
+      );
+      onRequirePwaInstall?.();
+      return;
+    }
     if (files.length === 0) {
       setError(lang === 'id' ? 'Tambahkan berkas terlebih dahulu.' : 'Please add files first.');
       return;

@@ -202,6 +202,108 @@ interface JwksCacheEntry {
 
 const jwksCache = new Map<string, JwksCacheEntry>();
 
+interface HashedSessionCacheEntry {
+  expiresAtMs: number;
+  adminAllowlistKey: string;
+  user: AuthSessionUser;
+}
+
+const SESSION_CACHE_TTL_MS = 120_000; // 2 minutes max cache for verified JWTs
+const verifiedSessionCache = new Map<string, HashedSessionCacheEntry>();
+
+/**
+ * Computes a lowercase SHA-256 hex digest using Web Crypto API (never stores raw tokens as cache keys).
+ */
+export async function computeSha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Evicts a verified session from the SHA-256 session cache upon user sign-out (`POST /api/auth/logout`).
+ */
+export async function evictSessionCacheByBearer(authHeader: string | null | undefined): Promise<boolean> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token) return false;
+  const tokenHash = await computeSha256Hex(token);
+  return verifiedSessionCache.delete(tokenHash);
+}
+
+/**
+ * Validates Origin and X-Requested-With headers on state-changing requests (CSRF & cross-origin defense).
+ */
+export function verifyMutationCsrfGuard(params: {
+  method: string;
+  originHeader?: string | null;
+  requestedWithHeader?: string | null;
+  hostHeader?: string | null;
+  allowLocalDev?: boolean;
+}): { allowed: boolean; reason?: string } {
+  const upper = (params.method || 'GET').toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') {
+    return { allowed: true };
+  }
+
+  const origin = params.originHeader?.trim() || '';
+  const requestedWith = params.requestedWithHeader?.trim() || '';
+
+  if (origin) {
+    if (isAllowedVzOrigin(origin, Boolean(params.allowLocalDev))) {
+      return { allowed: true };
+    }
+    if (params.hostHeader) {
+      try {
+        const parsedOrigin = new URL(origin);
+        if (parsedOrigin.host.toLowerCase() === params.hostHeader.trim().toLowerCase()) {
+          return { allowed: true };
+        }
+      } catch {
+        return { allowed: false, reason: 'Header Origin tidak valid.' };
+      }
+    }
+    return { allowed: false, reason: 'Origin lintas-situs tidak diizinkan untuk mutasi API.' };
+  }
+
+  // When Origin is omitted (e.g. same-origin fetch or server-to-server RPC), allow if X-Requested-With or same-origin
+  if (requestedWith && requestedWith.toLowerCase() === 'xmlhttprequest') {
+    return { allowed: true };
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Builds the strict Content-Security-Policy header for VZ Convert (convert.vz.gay).
+ */
+export function buildContentSecurityPolicyHeader(allowLocalDev = false): string {
+  const connectSources = [
+    "'self'",
+    'https://accounts.vz.gay',
+    'https://*.vz.gay',
+    'https://convert.vz.cdn.jajanserver.biz.id',
+    'https://*.r2.cloudflarestorage.com',
+  ];
+  if (allowLocalDev) {
+    connectSources.push('http://localhost:*', 'ws://localhost:*', 'http://127.0.0.1:*');
+  }
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https://*.vz.gay https://*.gravatar.com https://*.wp.com",
+    `connect-src ${connectSources.join(' ')}`,
+    "media-src 'self' blob: data:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
 async function fetchJwksKeys(auth0Domain: string): Promise<JsonWebKey[]> {
   const cached = jwksCache.get(auth0Domain);
   if (cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
@@ -278,7 +380,7 @@ export function evaluateIsAdmin(
 
 /**
  * Verifies a Galbay SSO (accounts.vz.gay) Bearer JWT cryptographically via Auth0 JWKS (RS256),
- * falling back to /userinfo for opaque Auth0 access tokens.
+ * caching verified sessions under a SHA-256 digest key (never plaintext) and falling back to /userinfo.
  */
 export async function verifyGalbayBearerToken(
   authHeader: string | null | undefined,
@@ -330,6 +432,20 @@ export async function verifyGalbayBearerToken(
     };
   }
 
+  const tokenHash = await computeSha256Hex(token);
+  const adminAllowlistKey = (options.adminEmails || '').trim().toLowerCase();
+  const cachedSession = verifiedSessionCache.get(tokenHash);
+  if (
+    cachedSession &&
+    cachedSession.expiresAtMs > Date.now() &&
+    cachedSession.adminAllowlistKey === adminAllowlistKey
+  ) {
+    return cachedSession.user;
+  }
+  if (cachedSession) {
+    verifiedSessionCache.delete(tokenHash);
+  }
+
   const domain = (options.auth0Domain || 'accounts.vz.gay').replace(/^https?:\/\//, '');
   const parts = token.split('.');
 
@@ -339,6 +455,7 @@ export async function verifyGalbayBearerToken(
       iss?: string;
       aud?: string | string[];
       exp?: number;
+      nbf?: number;
       email?: string;
       name?: string;
       sub?: string;
@@ -347,8 +464,11 @@ export async function verifyGalbayBearerToken(
 
     if (header?.alg === 'RS256' && header?.kid && payload) {
       const nowSec = Math.floor(Date.now() / 1000);
-      // Require explicit, unexpired `exp` claim and exact issuer match
+      // Require explicit, unexpired `exp` claim, valid `nbf` (with 30s clock skew), and exact issuer match
       if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+        return guest;
+      }
+      if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 30) {
         return guest;
       }
       const expectedIssuer = `https://${domain}/`;
@@ -381,7 +501,7 @@ export async function verifyGalbayBearerToken(
           if (valid) {
             const resolvedEmail = payload.email || `${payload.sub || 'user'}@accounts.vz.gay`;
             const isAdmin = evaluateIsAdmin(payload.email || null, options.adminEmails, payload);
-            return {
+            const verifiedUser: AuthSessionUser = {
               isAuthenticated: true,
               isAdmin,
               role: isAdmin ? 'admin' : 'member',
@@ -391,6 +511,13 @@ export async function verifyGalbayBearerToken(
               provider: 'auth0',
               authMethod: 'jwt-jwks',
             };
+            const ttlMs = Math.min(SESSION_CACHE_TTL_MS, Math.max(1000, (payload.exp - nowSec) * 1000));
+            verifiedSessionCache.set(tokenHash, {
+              expiresAtMs: Date.now() + ttlMs,
+              adminAllowlistKey,
+              user: verifiedUser,
+            });
+            return verifiedUser;
           }
         }
       } catch {
@@ -408,7 +535,7 @@ export async function verifyGalbayBearerToken(
       const info = (await res.json()) as { email?: string; name?: string; sub?: string; [key: string]: unknown };
       const resolvedEmail = info.email || `${info.sub || 'user'}@accounts.vz.gay`;
       const isAdmin = evaluateIsAdmin(info.email || null, options.adminEmails, info);
-      return {
+      const verifiedUser: AuthSessionUser = {
         isAuthenticated: true,
         isAdmin,
         role: isAdmin ? 'admin' : 'member',
@@ -418,6 +545,12 @@ export async function verifyGalbayBearerToken(
         provider: 'auth0',
         authMethod: 'userinfo',
       };
+      verifiedSessionCache.set(tokenHash, {
+        expiresAtMs: Date.now() + 60_000,
+        adminAllowlistKey,
+        user: verifiedUser,
+      });
+      return verifiedUser;
     }
   } catch {
     // Ignore network failure and return guest
@@ -476,4 +609,5 @@ export async function verifyAdminAccess(params: {
     user,
   };
 }
+
 

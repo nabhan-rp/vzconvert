@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0D11" />
+      <stop offset="55%" stop-color="#111827" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+    <linearGradient id="monoGrad" x1="0" y1="0" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bgGrad)" />
+  <rect x="44" y="44" width="1112" height="542" rx="24" fill="#13161C" stroke="#232732" stroke-width="2" />
+  <!-- Brand Lockup -->
+  <g transform="translate(88, 88)">
+    <rect width="72" height="72" rx="16" fill="url(#monoGrad)" />
+    <path d="M14 27L23 53L32 27" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M38 30H56L38 53H57" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="92" y="34" fill="#F8FAFC" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="28" font-weight="700">VZ Convert</text>
+    <text x="92" y="60" fill="#60A5FA" font-family="'JetBrains Mono', monospace" font-size="18" font-weight="500">convert.vz.gay · v0.4.0-dev · Galbay SSO</text>
+  </g>
+  <!-- Headline -->
+  <text x="88" y="246" fill="#FFFFFF" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="48" font-weight="700">Konverter File Multi-Ekstensi &amp; OCR</text>
+  <text x="88" y="302" fill="#94A3B8" font-family="'DM Sans', system-ui, sans-serif" font-size="25" font-weight="400">245 Format · 12 Kategori · 4-Tier Cloud Engine · Auto-Hapus R2 3 Jam</text>
+  <!-- 4 Tier Summary Strip -->
+  <g transform="translate(88, 356)">
+    <rect x="0" y="0" width="242" height="114" rx="14" fill="#181C24" stroke="#2A303E" />
+    <text x="20" y="34" fill="#60A5FA" font-family="'JetBrains Mono', monospace" font-size="14" font-weight="600">TIER 1 · BROWSER / EDGE</text>
+    <text x="20" y="64" fill="#F1F5F9" font-family="'Plus Jakarta Sans', sans-serif" font-size="18" font-weight="700">WebAssembly &amp; Canvas</text>
+    <text x="20" y="90" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="13">DOCX · XLSX · PDF · .vz*</text>
+
+    <rect x="260" y="0" width="242" height="114" rx="14" fill="#181C24" stroke="#2A303E" />
+    <text x="280" y="34" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="14" font-weight="600">TIER 2 · OFFICE &amp; ASSET</text>
+    <text x="280" y="64" fill="#F1F5F9" font-family="'Plus Jakarta Sans', sans-serif" font-size="18" font-weight="700">LibreOffice + OCR + RAW</text>
+    <text x="280" y="90" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="13">basic &amp; lite · 6 Bahasa OCR</text>
+
+    <rect x="520" y="0" width="242" height="114" rx="14" fill="#181C24" stroke="#2A303E" />
+    <text x="540" y="34" fill="#FBBF24" font-family="'JetBrains Mono', monospace" font-size="14" font-weight="600">TIER 3 · HYBRID FFMPEG</text>
+    <text x="540" y="64" fill="#F1F5F9" font-family="'Plus Jakarta Sans', sans-serif" font-size="18" font-weight="700">Video &amp; Audio Pro</text>
+    <text x="540" y="90" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="13">standard-2 · MP4 · FLAC · MKV</text>
+
+    <rect x="780" y="0" width="244" height="114" rx="14" fill="#181C24" stroke="#2A303E" />
+    <text x="800" y="34" fill="#C084FC" font-family="'JetBrains Mono', monospace" font-size="14" font-weight="600">TIER 4 · NICHE ENGINE</text>
+    <text x="800" y="64" fill="#F1F5F9" font-family="'Plus Jakarta Sans', sans-serif" font-size="18" font-weight="700">Calibre · Inkscape · CAD</text>
+    <text x="800" y="90" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="13">standard-1 · MOBI · CDR · DWG</text>
+  </g>
+  <!-- Footer Metadata -->
+  <text x="88" y="538" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="16">PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia · Ekosistem vz.gay (desk · builder · work · files)</text>
+</svg>

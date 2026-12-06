@@ -1,0 +1,21 @@
+/* TEAM & OPERATOR */
+Service: VZ Convert (convert.vz.gay)
+Version: v0.5.0-dev
+Operator: PT Galeri Langkah Bahagia Yuwana ("galbay")
+Jurisdiction: Republic of Indonesia (Republik Indonesia)
+Ecosystem Portal: https://vz.gay
+SSO Identity Provider: https://accounts.vz.gay
+Abuse & Security Contact: abuse@imy.li
+Legal Contact: legal@vz.gay
+Privacy / DPO Contact: privacy@vz.gay
+
+/* ARCHITECTURE & STANDARDS */
+Frontend: React 19, TypeScript, Tailwind CSS v4, Vite, WebAssembly, Canvas & Web Audio
+Edge Runtime: Cloudflare Workers Paid (vzconvert), HTMLRewriter Dynamic SEO, Service Binding RPC (ConverterRPC)
+Storage & Queues: Cloudflare D1 (vz-convert-db), R2 (vz-convert-temp, 3-hour auto-delete), KV, Queues (vz-convert-jobs), Durable Objects
+Containers (4 Tiers, Scale-to-Zero 1m):
+  - Tier 1: Browser Local & Cloudflare Worker Edge (Wasm / Canvas / Tabular / .vz*)
+  - Tier 2: OfficeContainer (basic 1 GiB: LibreOffice nogui + Pandoc + Tesseract OCR 6 langs) & AssetRawArchiveContainer (lite 256 MiB: ImageMagick + LibRaw + librsvg2 + fontforge-nox + 7z/unar)
+  - Tier 3: MediaFfmpegContainer (standard-2 6 GiB: FFmpeg + SoX + FluidSynth + Hybrid Azure Failover)
+  - Tier 4: SpecializedNicheContainer (standard-1 4 GiB / 8 GB Disk: Calibre + Inkscape + GNU LibreDWG + Python ezdxf)
+AI Crawler Indexes: /llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full

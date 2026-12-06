@@ -1,5 +1,5 @@
 import React from 'react';
-import { Globe, Menu, Moon, Sun, UserCheck, UserRound } from 'lucide-react';
+import { Download, Globe, Menu, Moon, Sun, UserCheck, UserRound, WifiOff } from 'lucide-react';
 import { COPY } from '../data/i18n';
 import type { AppView, AuthSessionUser, Language, ThemeMode } from '../types/converter';
 
@@ -12,6 +12,10 @@ interface TopBarProps {
   authUser: AuthSessionUser;
   onOpenAuthModal: () => void;
   onOpenMobileSidebar: () => void;
+  onOpenPwaModal: () => void;
+  isPwaInstalled: boolean;
+  effectiveIsOffline: boolean;
+  canSupportOfflinePwa: boolean;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -23,6 +27,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   authUser,
   onOpenAuthModal,
   onOpenMobileSidebar,
+  onOpenPwaModal,
+  isPwaInstalled,
+  effectiveIsOffline,
+  canSupportOfflinePwa,
 }) => {
   const t = COPY[lang];
 
@@ -32,6 +40,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     'vz-package': t.navItems.vzPackage,
     jobs: t.navItems.jobs,
     ecosystem: t.navItems.ecosystem,
+    changelog: t.navItems.changelog,
     legal: t.navItems.legal,
   };
 
@@ -61,6 +70,47 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Right: Compact single-line utility actions */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenPwaModal}
+          className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            !canSupportOfflinePwa
+              ? 'border-red-300 dark:border-red-500/40 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+              : effectiveIsOffline
+              ? 'border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300'
+              : isPwaInstalled
+              ? 'border-emerald-200 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : 'border-blue-200 dark:border-blue-500/40 bg-blue-50/80 dark:bg-blue-500/15 text-[#1D4ED8] dark:text-blue-300 hover:bg-blue-100/80 dark:hover:bg-blue-500/25'
+          }`}
+        >
+          {effectiveIsOffline ? (
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <Download className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span>
+            {!canSupportOfflinePwa
+              ? lang === 'id'
+                ? 'PWA Nonaktif'
+                : 'PWA Unsupported'
+              : effectiveIsOffline
+              ? isPwaInstalled
+                ? lang === 'id'
+                  ? 'Mode Offline PWA'
+                  : 'PWA Offline Mode'
+                : lang === 'id'
+                ? 'Offline (Wajib PWA)'
+                : 'Offline (Needs PWA)'
+              : isPwaInstalled
+              ? lang === 'id'
+                ? 'PWA & Offline Siap'
+                : 'PWA & Offline Ready'
+              : lang === 'id'
+              ? 'Instal PWA'
+              : 'Install PWA'}
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={onToggleLang}
