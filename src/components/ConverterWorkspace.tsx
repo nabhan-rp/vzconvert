@@ -43,7 +43,10 @@ import type {
   Language,
   OcrLanguageCode,
   OcrMode,
+  QueueStatusResponse,
 } from '../types/converter';
+import { LiveQueueStatusCard } from './LiveQueueStatusCard';
+import { resolvePoolKeyForJob } from '../utils/containerPoolScheduler';
 import {
   formatBytes,
   triggerBlobDownload,
@@ -80,6 +83,7 @@ interface ConverterWorkspaceProps {
   quotaNotices: string[];
   onDismissQuotaNotices: () => void;
   seoPairBanner?: { sourceExt: string; targetExt: string } | null;
+  queueStatus?: QueueStatusResponse | null;
 }
 
 const UNIVERSAL_DEFAULT_TARGETS = [
@@ -139,6 +143,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   quotaNotices,
   onDismissQuotaNotices,
   seoPairBanner,
+  queueStatus,
 }) => {
   const t = COPY[lang];
   const [isDragging, setIsDragging] = useState(false);
@@ -957,6 +962,25 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* Live Cloud Container Queue & Slot Telemetry */}
+                  {item.status === 'converting' && (isCloudOnly || item.queueTelemetry) ? (() => {
+                    const liveTelemetry =
+                      (item.remoteJobId ? queueStatus?.jobs[item.remoteJobId] : undefined) ||
+                      item.queueTelemetry;
+                    const resolvedPool =
+                      liveTelemetry?.poolKey || resolvePoolKeyForJob(liveTier, item.sourceExt);
+                    const poolSnapshot = resolvedPool ? queueStatus?.pools[resolvedPool] : undefined;
+                    return (
+                      <LiveQueueStatusCard
+                        lang={lang}
+                        telemetry={liveTelemetry}
+                        poolSnapshot={poolSnapshot}
+                        isAuthenticated={authUser.isAuthenticated}
+                        onOpenAuthModal={onOpenAuthModal}
+                      />
+                    );
+                  })() : null}
 
                   {/* Status / Notes Row */}
                   {item.status === 'completed' && item.result ? (

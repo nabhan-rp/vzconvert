@@ -1,12 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { Download, RefreshCw, Search, Share2, Trash2 } from 'lucide-react';
+import { Download, Flame, RefreshCw, Search, Share2, ShieldCheck, Trash2 } from 'lucide-react';
 import { COPY } from '../data/i18n';
-import type { Language, ServerConversionJob } from '../types/converter';
+import type { Language, QueueStatusResponse, ServerConversionJob } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
+import { formatEtaLabel } from '../utils/containerPoolScheduler';
+import { CloudPoolCapacityPanel } from './CloudPoolCapacityPanel';
 
 interface JobsHistoryViewProps {
   lang: Language;
   jobs: ServerConversionJob[];
+  queueStatus: QueueStatusResponse | null;
   loading: boolean;
   onRefresh: () => Promise<void>;
   onDeleteJob: (id: string) => Promise<void>;
@@ -17,6 +20,7 @@ interface JobsHistoryViewProps {
 export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
   lang,
   jobs,
+  queueStatus,
   loading,
   onRefresh,
   onDeleteJob,
@@ -80,6 +84,9 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
         </button>
       </div>
 
+      {/* Live 4-Pool Container Capacity Panel */}
+      <CloudPoolCapacityPanel lang={lang} queueStatus={queueStatus} />
+
       {/* Filters Toolbar */}
       <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] p-4 flex flex-col md:flex-row gap-3">
         <div className="relative flex-1">
@@ -115,9 +122,10 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
             className="h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-xs text-slate-700 dark:text-slate-200"
           >
             <option value="all">{lang === 'id' ? 'Semua Status' : 'All Statuses'}</option>
+            <option value="processing">processing</option>
+            <option value="queued">queued</option>
             <option value="completed">completed</option>
             <option value="offloaded">offloaded</option>
-            <option value="queued">queued</option>
             <option value="failed">failed</option>
           </select>
         </div>
@@ -186,9 +194,48 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                       </div>
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap">
-                      <span className={`font-mono font-semibold uppercase text-[11px] ${statusTone[job.status]}`}>
-                        {job.status}
-                      </span>
+                      {(() => {
+                        const live = queueStatus?.jobs[job.id];
+                        const isPriority =
+                          live?.priorityTier === 'sso_priority' || job.priorityTier === 'sso_priority';
+                        return (
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className={`font-mono font-semibold uppercase text-[11px] ${statusTone[job.status]}`}>
+                                {job.status}
+                              </span>
+                              {isPriority && (job.status === 'queued' || job.status === 'processing') ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400"
+                                  title={lang === 'id' ? 'Jalur Prioritas Galbay SSO' : 'Galbay SSO Priority Lane'}
+                                >
+                                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                                  <span>SSO</span>
+                                </span>
+                              ) : null}
+                            </div>
+                            {live && live.status === 'queued' && live.queuePosition !== null ? (
+                              <div className="font-mono tabular-nums text-[10px] text-amber-700 dark:text-amber-400">
+                                #{live.queuePosition}/{Math.max(1, live.totalWaitingInPool)} · {formatEtaLabel(live.etaSeconds, lang)}
+                              </div>
+                            ) : live && live.status === 'processing' && live.assignedSlot !== null ? (
+                              <div className="inline-flex items-center gap-1 font-mono tabular-nums text-[10px] text-[#2563EB] dark:text-blue-400">
+                                <span>Slot #{live.assignedSlot}/{live.maxSlots}</span>
+                                {live.usedWarmSlot ? (
+                                  <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-400">
+                                    <Flame className="w-2.5 h-2.5 shrink-0" />
+                                    <span>Warm</span>
+                                  </span>
+                                ) : null}
+                              </div>
+                            ) : job.assignedSlot ? (
+                              <div className="font-mono tabular-nums text-[10px] text-slate-400">
+                                Slot #{job.assignedSlot}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1">

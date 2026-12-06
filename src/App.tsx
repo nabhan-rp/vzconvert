@@ -27,7 +27,9 @@ import type {
   AuthSessionUser,
   ConversionOptions,
   ConversionQueueItem,
+  JobQueueTelemetry,
   Language,
+  QueueStatusResponse,
   ServerConversionJob,
   ShareLinkRecord,
   SystemCapabilitiesResponse,
@@ -132,6 +134,7 @@ export default function App() {
   const [capabilities, setCapabilities] = useState<SystemCapabilitiesResponse | null>(null);
   const [jobs, setJobs] = useState<ServerConversionJob[]>([]);
   const [jobsLoading, setJobsLoading] = useState(false);
+  const [queueStatus, setQueueStatus] = useState<QueueStatusResponse | null>(null);
   const [queue, setQueue] = useState<ConversionQueueItem[]>([]);
   const [seoPairBanner, setSeoPairBanner] = useState<{ sourceExt: string; targetExt: string } | null>(null);
   const [preferredSourceExt, setPreferredSourceExt] = useState<string>('auto');
@@ -220,10 +223,97 @@ export default function App() {
     }
   }, [authBearerToken]);
 
+  const fetchQueueStatus = useCallback(
+    async (explicitJobIds?: string[]) => {
+      try {
+        const ids = Array.from(
+          new Set((explicitJobIds ?? []).filter((id) => typeof id === 'string' && id.trim().length > 0))
+        ).slice(0, 25);
+        const query = ids.length > 0 ? `?jobIds=${encodeURIComponent(ids.join(','))}` : '';
+        const res = await fetch(`/api/v1/queue/status${query}`, {
+          headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as QueueStatusResponse;
+        if (!data || !data.pools) return;
+        setQueueStatus(data);
+
+        if (data.jobs && Object.keys(data.jobs).length > 0) {
+          setQueue((prev) => {
+            let changed = false;
+            const next = prev.map((item) => {
+              if (!item.remoteJobId) return item;
+              const live = data.jobs[item.remoteJobId];
+              if (!live) return item;
+              changed = true;
+              return {
+                ...item,
+                queueTelemetry: live,
+                progress:
+                  live.status === 'processing'
+                    ? Math.max(item.progress, 70)
+                    : live.status === 'queued'
+                      ? Math.max(item.progress, 45)
+                      : item.progress,
+              };
+            });
+            return changed ? next : prev;
+          });
+        }
+      } catch {
+        // Ignore transient offline / polling errors
+      }
+    },
+    [authBearerToken]
+  );
+
   useEffect(() => {
     fetchCapabilities();
     fetchJobs();
-  }, [fetchCapabilities, fetchJobs]);
+    fetchQueueStatus();
+  }, [fetchCapabilities, fetchJobs, fetchQueueStatus]);
+
+  // Live queue status polling when cloud jobs are active or while inspecting Riwayat & Antrean Job
+  const activeRemoteJobIdsKey = queue
+    .filter((q) => q.status === 'converting' && q.remoteJobId)
+    .map((q) => q.remoteJobId as string)
+    .concat(
+      jobs
+        .filter((j) => j.status === 'queued' || j.status === 'processing')
+        .map((j) => j.id)
+    )
+    .slice(0, 25)
+    .join(',');
+
+  const hasActiveCloudQueue = queue.some(
+    (q) => q.status === 'converting' && (q.tier !== 'browser_edge' || Boolean(q.remoteJobId))
+  );
+
+  useEffect(() => {
+    if (pwa.effectiveIsOffline) return;
+    const shouldPoll = hasActiveCloudQueue || activeView === 'jobs';
+    if (!shouldPoll) return;
+
+    const jobIds = activeRemoteJobIdsKey ? activeRemoteJobIdsKey.split(',').filter(Boolean) : [];
+    const intervalMs = hasActiveCloudQueue ? 1200 : 3000;
+
+    fetchQueueStatus(jobIds);
+    const timer = window.setInterval(() => {
+      fetchQueueStatus(jobIds);
+      if (activeView === 'jobs' && jobIds.length > 0) {
+        fetchJobs();
+      }
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [
+    pwa.effectiveIsOffline,
+    hasActiveCloudQueue,
+    activeView,
+    activeRemoteJobIdsKey,
+    fetchQueueStatus,
+    fetchJobs,
+  ]);
 
   // Initialize official Auth0 SPA SDK (@auth0/auth0-spa-js) for accounts.vz.gay on client mount
   useEffect(() => {
@@ -624,27 +714,35 @@ export default function App() {
           },
           body: uploadForm,
         });
-        const parsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
-          res,
-          lang
-        );
+        const parsed = await parseApiJsonResponse<{
+          job?: ServerConversionJob;
+          queueTelemetry?: JobQueueTelemetry;
+          error?: string;
+        }>(res, lang);
         if (!parsed.ok || !parsed.data?.job) {
           throw new Error(parsed.errorMessage || 'Gagal mengirim job ke antrean cloud.');
         }
         const createdJob = parsed.data.job;
+        const initialTelemetry = parsed.data.queueTelemetry;
         setQueue((prev) =>
           prev.map((item) =>
             item.id === id
               ? {
                   ...item,
                   status: createdJob.status === 'queued' || createdJob.status === 'processing' ? 'converting' : 'offloaded',
-                  progress: createdJob.status === 'queued' || createdJob.status === 'processing' ? 60 : 100,
+                  progress:
+                    createdJob.status === 'processing'
+                      ? 70
+                      : createdJob.status === 'queued'
+                        ? 45
+                        : 100,
                   remoteJobId: createdJob.id,
+                  queueTelemetry: initialTelemetry ?? item.queueTelemetry,
                 }
               : item
           )
         );
-        await fetchJobs();
+        await Promise.all([fetchJobs(), fetchQueueStatus([createdJob.id])]);
 
         if (createdJob.status === 'queued' || createdJob.status === 'processing') {
           const authHeaders: Record<string, string> = authBearerToken
@@ -1160,6 +1258,7 @@ export default function App() {
                   quotaNotices={quotaNotices}
                   onDismissQuotaNotices={() => setQuotaNotices([])}
                   seoPairBanner={seoPairBanner}
+                  queueStatus={queueStatus}
                 />
               ) : null}
 
@@ -1187,8 +1286,11 @@ export default function App() {
                 <JobsHistoryView
                   lang={lang}
                   jobs={jobs}
+                  queueStatus={queueStatus}
                   loading={jobsLoading}
-                  onRefresh={fetchJobs}
+                  onRefresh={async () => {
+                    await Promise.all([fetchJobs(), fetchQueueStatus()]);
+                  }}
                   onDeleteJob={handleDeleteJob}
                   onShareJob={handleShareServerJob}
                   onDownloadJob={async (job) => {

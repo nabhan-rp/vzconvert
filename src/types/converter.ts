@@ -129,6 +129,59 @@ export interface ShareLinkRecord {
   revokeToken?: string;
 }
 
+export type ContainerPoolKey = 'office' | 'asset' | 'media' | 'niche';
+export type JobPriorityTier = 'sso_priority' | 'standard';
+
+export type ContainerSlotState = 'busy' | 'idle_warm' | 'idle_cold';
+
+export interface ContainerSlotSnapshot {
+  slotIndex: number; // 1-based (1..4 or 1..2)
+  poolName: string; // e.g. 'office-basic-pool-1'
+  state: ContainerSlotState;
+  warmRemainingSec: number;
+  leaseRemainingSec: number;
+  activeJobId?: string | null; // only populated for caller's own job or admin
+}
+
+export interface ContainerPoolSnapshot {
+  poolKey: ContainerPoolKey;
+  label: { id: string; en: string };
+  instanceType: string;
+  sleepAfterSec: number;
+  maxSlots: number;
+  busySlots: number;
+  warmIdleSlots: number;
+  coldIdleSlots: number;
+  waitingCount: number;
+  ssoWaitingCount: number;
+  avgDurationSec: number;
+  isFull: boolean;
+  slots: ContainerSlotSnapshot[];
+}
+
+export interface JobQueueTelemetry {
+  jobId: string;
+  poolKey: ContainerPoolKey;
+  status: 'queued' | 'processing' | 'completed' | 'failed';
+  priorityTier: JobPriorityTier;
+  agingBoosted: boolean;
+  queuePosition: number | null; // 1-based when waiting, null when processing/done
+  totalWaitingInPool: number;
+  assignedSlot: number | null;
+  usedWarmSlot: boolean;
+  etaSeconds: number;
+  busySlots: number;
+  maxSlots: number;
+  warmIdleSlots: number;
+  updatedAt: string;
+}
+
+export interface QueueStatusResponse {
+  timestamp: string;
+  pools: Record<ContainerPoolKey, ContainerPoolSnapshot>;
+  jobs: Record<string, JobQueueTelemetry>;
+}
+
 export interface ConversionQueueItem {
   id: string;
   file: File;
@@ -141,6 +194,7 @@ export interface ConversionQueueItem {
   result?: ConversionResultPayload;
   shareLink?: ShareLinkRecord;
   remoteJobId?: string;
+  queueTelemetry?: JobQueueTelemetry;
   error?: string;
 }
 
@@ -155,6 +209,9 @@ export interface ServerConversionJob {
   outputBytes: number | null;
   executionTier: ExecutionTier;
   status: JobStatus;
+  priorityTier?: JobPriorityTier;
+  poolKey?: ContainerPoolKey | null;
+  assignedSlot?: number | null;
   ocrEnabled?: boolean;
   ocrLanguage?: OcrLanguageCode | null;
   r2InputKey: string | null;

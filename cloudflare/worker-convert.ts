@@ -20,13 +20,22 @@ import {
 } from '../src/data/formats';
 import { APP_VERSION } from '../src/data/i18n';
 import type {
+  ContainerPoolKey,
   EcosystemSourceApp,
   FfmpegEngineTarget,
   FfmpegRoutingMode,
+  JobPriorityTier,
+  JobQueueTelemetry,
   OcrLanguageCode,
+  QueueStatusResponse,
   ServerConversionJob,
   ShareLinkRecord,
 } from '../src/types/converter';
+import {
+  ContainerPoolCoordinator,
+  resolvePoolKeyForJob,
+  type AcquireSlotResult,
+} from '../src/utils/containerPoolScheduler';
 import {
   buildContentSecurityPolicyHeader,
   buildSafeTempR2InputKey,
@@ -162,6 +171,9 @@ interface QueueJobMessage {
   r2InputKey: string | null;
   r2OutputKey: string | null;
   executionTier: ServerConversionJob['executionTier'];
+  priorityTier?: JobPriorityTier;
+  poolKey?: ContainerPoolKey | null;
+  inputBytes?: number;
   ffmpegModeOverride?: FfmpegRoutingMode;
 }
 
@@ -378,7 +390,7 @@ async function persistWorkerCircuitToKv(
 let ddlInitialized = false;
 
 const D1_SCHEMA_STATEMENTS: readonly string[] = [
-  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   'CREATE TABLE IF NOT EXISTS abuse_reports (id TEXT PRIMARY KEY, category TEXT NOT NULL, reporter_email TEXT NOT NULL, reference_url TEXT, details TEXT NOT NULL, created_at TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS shared_files (token TEXT PRIMARY KEY, job_id TEXT, actor_email TEXT, file_name TEXT NOT NULL, source_format TEXT, target_format TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT, r2_key TEXT NOT NULL, revoke_hash TEXT NOT NULL, downloads_count INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER NOT NULL DEFAULT 10800, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)',
 ];
@@ -387,6 +399,9 @@ const D1_MIGRATION_STATEMENTS: readonly string[] = [
   'ALTER TABLE conversion_jobs ADD COLUMN ocr_enabled INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE conversion_jobs ADD COLUMN ocr_language TEXT',
   'ALTER TABLE conversion_jobs ADD COLUMN expires_at TEXT',
+  "ALTER TABLE conversion_jobs ADD COLUMN priority_tier TEXT NOT NULL DEFAULT 'standard'",
+  'ALTER TABLE conversion_jobs ADD COLUMN pool_key TEXT',
+  'ALTER TABLE conversion_jobs ADD COLUMN assigned_slot INTEGER',
 ];
 
 async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
@@ -518,17 +533,30 @@ function jsonResponse(payload: unknown, status: number, origin: string | null): 
 }
 
 function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
+  const tier = (row.execution_tier as ServerConversionJob['executionTier']) || 'browser_edge';
+  const src = String(row.source_format || '');
   return {
     id: String(row.id),
     sourceApp: (row.source_app as EcosystemSourceApp) || 'portal',
     actorEmail: row.actor_email ? String(row.actor_email) : null,
     inputFileName: String(row.input_file_name),
-    sourceFormat: String(row.source_format),
+    sourceFormat: src,
     targetFormat: String(row.target_format),
     inputBytes: Number(row.input_bytes || 0),
     outputBytes: row.output_bytes === null || row.output_bytes === undefined ? null : Number(row.output_bytes),
-    executionTier: (row.execution_tier as ServerConversionJob['executionTier']) || 'browser_edge',
+    executionTier: tier,
     status: (row.status as ServerConversionJob['status']) || 'queued',
+    priorityTier:
+      row.priority_tier === 'sso_priority' || Boolean(row.actor_email) ? 'sso_priority' : 'standard',
+    poolKey:
+      row.pool_key === 'office' ||
+      row.pool_key === 'asset' ||
+      row.pool_key === 'media' ||
+      row.pool_key === 'niche'
+        ? row.pool_key
+        : resolvePoolKeyForJob(tier, src),
+    assignedSlot:
+      row.assigned_slot === null || row.assigned_slot === undefined ? null : Number(row.assigned_slot),
     ocrEnabled: Boolean(row.ocr_enabled),
     ocrLanguage: row.ocr_language ? (String(row.ocr_language) as OcrLanguageCode) : null,
     r2InputKey: row.r2_input_key ? String(row.r2_input_key) : null,
@@ -563,6 +591,28 @@ function canActorAccessJob(
   return job.actorEmail === null && job.sourceApp === 'portal';
 }
 
+const GLOBAL_POOL_COORDINATOR_NAME = 'global-pool-coordinator';
+
+async function callPoolCoordinator<T>(
+  env: CfConvertEnv,
+  path: string,
+  payload?: unknown
+): Promise<T | null> {
+  if (!env.JOB_TRACKER_DO) return null;
+  try {
+    const stub = env.JOB_TRACKER_DO.get(env.JOB_TRACKER_DO.idFromName(GLOBAL_POOL_COORDINATOR_NAME));
+    const res = await stub.fetch(`http://pool-coordinator${path}`, {
+      method: payload !== undefined ? 'POST' : 'GET',
+      headers: payload !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
 async function enqueueConversionJobRecord(
   env: CfConvertEnv,
   params: {
@@ -593,6 +643,9 @@ async function enqueueConversionJobRecord(
         : null;
   const inputBytes = Math.max(0, Math.min(Number(params.inputBytes || 0), 2 * 1024 * 1024 * 1024));
   const tier = resolveExecutionTier(src, tgt, inputBytes, ocrEnabled);
+  const poolKey = resolvePoolKeyForJob(tier, src);
+  // Server-authoritative priority assignment: only verified SSO email gets Priority Lane
+  const priorityTier: JobPriorityTier = params.actorEmail ? 'sso_priority' : 'standard';
   const id =
     params.jobIdOverride && /^vzc_[a-zA-Z0-9_-]{6,32}$/.test(params.jobIdOverride)
       ? params.jobIdOverride
@@ -608,8 +661,8 @@ async function enqueueConversionJobRecord(
 
   await env.CONVERT_DB.prepare(
     `INSERT INTO conversion_jobs
-     (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, notes, expires_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, notes, expires_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
@@ -621,6 +674,8 @@ async function enqueueConversionJobRecord(
       inputBytes,
       tier,
       'queued',
+      priorityTier,
+      poolKey,
       ocrEnabled ? 1 : 0,
       ocrLanguage,
       safeR2Key,
@@ -631,6 +686,15 @@ async function enqueueConversionJobRecord(
       now
     )
     .run();
+
+  if (poolKey) {
+    await callPoolCoordinator<JobQueueTelemetry>(env, '/pool/enqueue', {
+      jobId: id,
+      poolKey,
+      priorityTier,
+      inputBytes,
+    });
+  }
 
   if (env.CONVERT_QUEUE) {
     await env.CONVERT_QUEUE.send({
@@ -644,6 +708,9 @@ async function enqueueConversionJobRecord(
       r2InputKey: safeR2Key,
       r2OutputKey,
       executionTier: tier,
+      priorityTier,
+      poolKey,
+      inputBytes,
       ffmpegModeOverride: params.ffmpegModeOverride,
     });
   }
@@ -659,6 +726,9 @@ async function enqueueConversionJobRecord(
     outputBytes: null,
     executionTier: tier,
     status: 'queued',
+    priorityTier,
+    poolKey,
+    assignedSlot: null,
     ocrEnabled,
     ocrLanguage,
     r2InputKey: safeR2Key,
@@ -698,13 +768,117 @@ export class ConverterRPC extends WorkerEntrypoint<CfConvertEnv> {
 }
 
 /**
- * Durable Object coordinating real-time progress updates per job ID.
+ * Durable Object coordinating real-time progress updates AND global multi-slot
+ * container pool leasing (4/4 Office & Asset, 2/2 Media & Niche) with warm-slot reuse.
  */
 export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
   private progress = 0;
   private status = 'queued';
+  private poolCoordinator = new ContainerPoolCoordinator();
 
   async fetch(request: Request): Promise<Response> {
+    const reqUrl = new URL(request.url);
+
+    if (reqUrl.pathname === '/pool/enqueue' && request.method === 'POST') {
+      const parsed = await readJsonBody<{
+        jobId: string;
+        poolKey: ContainerPoolKey;
+        priorityTier?: JobPriorityTier;
+        inputBytes?: number;
+      }>(request, 16_384);
+      if (!parsed.ok || !parsed.data.jobId || !parsed.data.poolKey) {
+        return new Response(JSON.stringify({ error: 'Payload enqueue tidak valid.' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const telemetry = this.poolCoordinator.enqueueJob({
+        jobId: parsed.data.jobId,
+        poolKey: parsed.data.poolKey,
+        priorityTier: parsed.data.priorityTier === 'sso_priority' ? 'sso_priority' : 'standard',
+        inputBytes: parsed.data.inputBytes,
+      });
+      return new Response(JSON.stringify(telemetry), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (reqUrl.pathname === '/pool/acquire' && request.method === 'POST') {
+      const parsed = await readJsonBody<{
+        jobId: string;
+        poolKey: ContainerPoolKey;
+        priorityTier?: JobPriorityTier;
+        inputBytes?: number;
+      }>(request, 16_384);
+      if (!parsed.ok || !parsed.data.jobId || !parsed.data.poolKey) {
+        return new Response(JSON.stringify({ error: 'Payload acquire tidak valid.' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const result = this.poolCoordinator.acquireSlot({
+        jobId: parsed.data.jobId,
+        poolKey: parsed.data.poolKey,
+        priorityTier: parsed.data.priorityTier === 'sso_priority' ? 'sso_priority' : 'standard',
+        inputBytes: parsed.data.inputBytes,
+      });
+      return new Response(JSON.stringify(result), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (reqUrl.pathname === '/pool/release' && request.method === 'POST') {
+      const parsed = await readJsonBody<{
+        jobId: string;
+        poolKey?: ContainerPoolKey;
+        durationMs?: number;
+      }>(request, 16_384);
+      if (!parsed.ok || !parsed.data.jobId) {
+        return new Response(JSON.stringify({ error: 'Payload release tidak valid.' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const released = this.poolCoordinator.releaseSlot({
+        jobId: parsed.data.jobId,
+        poolKey: parsed.data.poolKey,
+        durationMs: parsed.data.durationMs,
+      });
+      return new Response(JSON.stringify(released), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (reqUrl.pathname === '/pool/status') {
+      let authorizedJobIds = new Set<string>();
+      const priorityByJobId = new Map<string, JobPriorityTier>();
+      if (request.method === 'POST') {
+        const parsed = await readJsonBody<{
+          authorizedJobIds?: string[];
+          priorityByJobId?: Record<string, JobPriorityTier>;
+        }>(request, 32_768);
+        if (parsed.ok) {
+          if (Array.isArray(parsed.data.authorizedJobIds)) {
+            authorizedJobIds = new Set(parsed.data.authorizedJobIds.slice(0, 50));
+          }
+          if (parsed.data.priorityByJobId && typeof parsed.data.priorityByJobId === 'object') {
+            for (const [k, v] of Object.entries(parsed.data.priorityByJobId)) {
+              if (v === 'sso_priority' || v === 'standard') {
+                priorityByJobId.set(k, v);
+              }
+            }
+          }
+        }
+      }
+      const snapshot = this.poolCoordinator.buildStatusResponse({
+        authorizedJobIds,
+        priorityByJobId,
+      });
+      return new Response(JSON.stringify(snapshot), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     if (request.method === 'POST') {
       const parsed = await readJsonBody<{ progress?: number; status?: string }>(request, 16_384);
       if (!parsed.ok) {
@@ -732,7 +906,7 @@ export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
  */
 abstract class BaseVzContainer extends DurableObject<CfConvertEnv> {
   abstract readonly defaultPort: number;
-  readonly sleepAfter = '1m';
+  readonly sleepAfter: string = '1m';
 
   protected getContainerEnv(): Record<string, string> {
     const containerEnv: Record<string, string> = {
@@ -826,16 +1000,18 @@ export class AssetRawArchiveContainer extends BaseVzContainer {
  */
 export class MediaFfmpegContainer extends BaseVzContainer {
   readonly defaultPort = 8081;
+  readonly sleepAfter = '45s';
 }
 
 /**
  * Cloudflare Container 4 / Tier 4 (`instance_type = "standard-1"`, 1/2 vCPU, 4 GiB RAM, 8 GB Disk):
  * Isolated scale-to-zero container for heavy niche formats ONLY:
  * Calibre (Kindle/Legacy E-book), Inkscape (CDR/VSD/AI/EMF/WMF), GNU LibreDWG (DWG), and Python ezdxf+matplotlib (DXF).
- * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER output is persisted to R2.
+ * Scales to zero after 45 seconds of idle (`sleepAfter = '45s'`) ONLY AFTER output is persisted to R2.
  */
 export class SpecializedNicheContainer extends BaseVzContainer {
   readonly defaultPort = 8083;
+  readonly sleepAfter = '45s';
 }
 
 async function handleWorkerFetch(
@@ -1151,6 +1327,56 @@ async function handleWorkerFetch(
         azureHost: mediaUrl ? mediaUrl.hostname : null,
       });
       return jsonResponse({ ok: true, actor: adminCheck.actor, routing: snapshot }, 200, origin);
+    }
+
+    // ── Live Multi-Slot Pool Capacity & Anonymized Queue Status Telemetry ──
+    if (url.pathname === '/api/v1/queue/status' && request.method === 'GET') {
+      await ensureD1Schema(env.CONVERT_DB);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+      const rawJobIds = (url.searchParams.get('jobIds') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => /^vzc_[a-zA-Z0-9_-]{4,40}$/.test(s))
+        .slice(0, 40);
+
+      const authorizedJobIds: string[] = [];
+      const priorityByJobId: Record<string, JobPriorityTier> = {};
+
+      for (const jid of rawJobIds) {
+        const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jid).first();
+        if (!row) continue;
+        const job = mapDbRowToJob(row);
+        if (canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+          authorizedJobIds.push(job.id);
+          priorityByJobId[job.id] = job.priorityTier || 'standard';
+        }
+      }
+
+      const doStatus = await callPoolCoordinator<QueueStatusResponse>(env, '/pool/status', {
+        authorizedJobIds,
+        priorityByJobId,
+      });
+      if (doStatus) {
+        return jsonResponse(doStatus, 200, origin);
+      }
+
+      // Fallback when JOB_TRACKER_DO is not bound: synthesize an empty coordinator snapshot
+      const fallback = new ContainerPoolCoordinator().buildStatusResponse({
+        authorizedJobIds: new Set(authorizedJobIds),
+        priorityByJobId: new Map(Object.entries(priorityByJobId)),
+      });
+      return jsonResponse(fallback, 200, origin);
     }
 
     // ── List Scoped Conversion Jobs (Strict Per-User Isolation) ──────────
@@ -2102,7 +2328,14 @@ export default {
   },
 
   async queue(
-    batch: { messages: Array<{ body: QueueJobMessage; attempts?: number; ack(): void; retry(): void }> },
+    batch: {
+      messages: Array<{
+        body: QueueJobMessage;
+        attempts?: number;
+        ack(): void;
+        retry(opts?: { delaySeconds?: number }): void;
+      }>;
+    },
     env: CfConvertEnv
   ) {
     await ensureD1Schema(env.CONVERT_DB);
@@ -2125,64 +2358,144 @@ export default {
     const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
     const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
 
-    for (const msg of batch.messages) {
-      const job = msg.body;
-      const startedAt = Date.now();
-      try {
-        await env.CONVERT_DB.prepare(
-          'UPDATE conversion_jobs SET status = ?, updated_at = ? WHERE id = ?'
-        )
-          .bind('processing', new Date().toISOString(), job.jobId)
-          .run();
+    // Process messages in parallel so all 4/4 (Office/Asset) and 2/2 (Media/Niche) slots scale concurrently!
+    await Promise.allSettled(
+      batch.messages.map(async (msg) => {
+        const job = msg.body;
+        const startedAt = Date.now();
+        const poolKey = job.poolKey ?? resolvePoolKeyForJob(job.executionTier, job.sourceFormat);
+        const priorityTier: JobPriorityTier = job.priorityTier === 'sso_priority' ? 'sso_priority' : 'standard';
+        let leaseAcquired = false;
+        let leasedPoolName: string | null = null;
+        let leasedSlotIndex: number | null = null;
+        let usedWarmSlot = false;
 
-        // Pre-load input object from R2 when available so containers run synchronously and return/upload output before sleep
-        let base64Input: string | undefined;
-        let safeInputKey: string | null = null;
-        if (job.r2InputKey && env.CONVERT_TEMP_R2) {
-          safeInputKey = sanitizeR2ObjectKey(job.r2InputKey);
-          if (safeInputKey) {
-            const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
-            if (obj && obj.size > 0 && obj.size <= 64 * 1024 * 1024) {
-              base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+        try {
+          if (poolKey) {
+            const lease = await callPoolCoordinator<AcquireSlotResult>(env, '/pool/acquire', {
+              jobId: job.jobId,
+              poolKey,
+              priorityTier,
+              inputBytes: job.inputBytes ?? 0,
+            });
+            if (lease && !lease.acquired) {
+              // All slots (4/4 or 2/2) are busy or higher-priority SSO/aged job is ahead: safely re-queue!
+              await env.CONVERT_DB.prepare(
+                'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
+              )
+                .bind(
+                  'queued',
+                  `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${poolKey.toUpperCase()} penuh) · Estimasi ~${lease.etaSeconds} dtk`,
+                  new Date().toISOString(),
+                  job.jobId
+                )
+                .run();
+              msg.retry({ delaySeconds: lease.retryDelaySeconds || 5 });
+              return;
+            }
+            if (lease?.acquired && lease.poolName && lease.slotIndex) {
+              leaseAcquired = true;
+              leasedPoolName = lease.poolName;
+              leasedSlotIndex = lease.slotIndex;
+              usedWarmSlot = lease.usedWarmSlot;
             }
           }
-        }
 
-        if (job.executionTier === 'azure_media_worker') {
-          const activeMode =
-            job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
-              ? job.ffmpegModeOverride
-              : workerFfmpegState.overrideMode ?? defaultMode;
+          await env.CONVERT_DB.prepare(
+            'UPDATE conversion_jobs SET status = ?, assigned_slot = ?, updated_at = ? WHERE id = ?'
+          )
+            .bind('processing', leasedSlotIndex, new Date().toISOString(), job.jobId)
+            .run();
 
-          const outcome = await executeWithHybridFfmpegFailover({
-            state: workerFfmpegState,
-            mode: activeMode,
-            cfConfigured,
-            azureConfigured,
-            cooldownSeconds: cooldownSec,
-            executor: async (engine) => {
-              if (engine === 'azure_worker') {
-                if (!mediaUrl || !env.MEDIA_WORKER_SECRET) {
-                  throw new Error('Azure MEDIA_WORKER_URL atau MEDIA_WORKER_SECRET belum terkonfigurasi.');
+          // Pre-load input object from R2 when available so containers run synchronously and return/upload output before sleep
+          let base64Input: string | undefined;
+          let safeInputKey: string | null = null;
+          if (job.r2InputKey && env.CONVERT_TEMP_R2) {
+            safeInputKey = sanitizeR2ObjectKey(job.r2InputKey);
+            if (safeInputKey) {
+              const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
+              if (obj && obj.size > 0 && obj.size <= 64 * 1024 * 1024) {
+                base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+              }
+            }
+          }
+
+          if (job.executionTier === 'azure_media_worker') {
+            const activeMode =
+              job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
+                ? job.ffmpegModeOverride
+                : workerFfmpegState.overrideMode ?? defaultMode;
+
+            const outcome = await executeWithHybridFfmpegFailover({
+              state: workerFfmpegState,
+              mode: activeMode,
+              cfConfigured,
+              azureConfigured,
+              cooldownSeconds: cooldownSec,
+              executor: async (engine) => {
+                if (engine === 'azure_worker') {
+                  if (!mediaUrl || !env.MEDIA_WORKER_SECRET) {
+                    throw new Error('Azure MEDIA_WORKER_URL atau MEDIA_WORKER_SECRET belum terkonfigurasi.');
+                  }
+                  const endpoint = new URL('/transcode', mediaUrl);
+                  const res = await fetch(endpoint.toString(), {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
+                    },
+                    body: JSON.stringify({
+                      ...job,
+                      ...(base64Input ? { base64Input } : {}),
+                      callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
+                    }),
+                    signal: AbortSignal.timeout(timeoutMs),
+                  });
+                  if (!res.ok) {
+                    throw new Error(`Azure FFmpeg HTTP ${res.status}`);
+                  }
+                  const azJson = (await res.json().catch(() => ({}))) as {
+                    uploadedToR2?: boolean;
+                    outputBase64?: string;
+                    outputBytes?: number;
+                  };
+                  const persisted = await persistContainerOutputToR2({
+                    env,
+                    job,
+                    containerBody: azJson,
+                    retentionSeconds,
+                  });
+                  return {
+                    status: persisted.r2Confirmed ? ('completed' as const) : ('offloaded' as const),
+                    label: `Azure FFmpeg Worker (${mediaUrl.hostname})`,
+                    r2OutputKey: persisted.r2OutputKey,
+                    outputBytes: persisted.outputBytes,
+                  };
                 }
-                const endpoint = new URL('/transcode', mediaUrl);
-                const res = await fetch(endpoint.toString(), {
+
+                if (!env.MEDIA_CONTAINER) {
+                  throw new Error('Cloudflare MediaFfmpegContainer binding tidak tersedia.');
+                }
+                const mediaPoolName = leasedPoolName || 'media-ffmpeg-pool-1';
+                const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName(mediaPoolName));
+                const cfRes = await mediaStub.fetch('http://container/transcode', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
-                    Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
+                    'X-VZ-Internal-Container': '1',
+                    ...(env.MEDIA_WORKER_SECRET ? { Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}` } : {}),
                   },
                   body: JSON.stringify({
                     ...job,
                     ...(base64Input ? { base64Input } : {}),
-                    callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
+                    syncResponse: true,
                   }),
-                  signal: AbortSignal.timeout(timeoutMs),
+                  signal: AbortSignal.timeout(Math.max(timeoutMs, 120_000)),
                 });
-                if (!res.ok) {
-                  throw new Error(`Azure FFmpeg HTTP ${res.status}`);
+                if (!cfRes.ok) {
+                  throw new Error(`CF MediaFfmpegContainer (${mediaPoolName}) HTTP ${cfRes.status}`);
                 }
-                const azJson = (await res.json().catch(() => ({}))) as {
+                const cfJson = (await cfRes.json().catch(() => ({}))) as {
                   uploadedToR2?: boolean;
                   outputBase64?: string;
                   outputBytes?: number;
@@ -2190,212 +2503,177 @@ export default {
                 const persisted = await persistContainerOutputToR2({
                   env,
                   job,
-                  containerBody: azJson,
+                  containerBody: cfJson,
                   retentionSeconds,
                 });
                 return {
-                  status: persisted.r2Confirmed ? ('completed' as const) : ('offloaded' as const),
-                  label: `Azure FFmpeg Worker (${mediaUrl.hostname})`,
+                  status: 'completed' as const,
+                  label: `Cloudflare MediaFfmpegContainer (${mediaPoolName}${usedWarmSlot ? ' · Warm Reuse' : ''})`,
                   r2OutputKey: persisted.r2OutputKey,
                   outputBytes: persisted.outputBytes,
                 };
-              }
+              },
+            });
 
-              if (!env.MEDIA_CONTAINER) {
-                throw new Error('Cloudflare MediaFfmpegContainer binding tidak tersedia.');
-              }
-              const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName('media-ffmpeg-pool-1'));
-              const cfRes = await mediaStub.fetch('http://container/transcode', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-VZ-Internal-Container': '1',
-                  ...(env.MEDIA_WORKER_SECRET ? { Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}` } : {}),
-                },
-                body: JSON.stringify({
-                  ...job,
-                  ...(base64Input ? { base64Input } : {}),
-                  syncResponse: true,
-                }),
-                signal: AbortSignal.timeout(Math.max(timeoutMs, 120_000)),
-              });
-              if (!cfRes.ok) {
-                throw new Error(`CF MediaFfmpegContainer HTTP ${cfRes.status}`);
-              }
-              const cfJson = (await cfRes.json().catch(() => ({}))) as {
-                uploadedToR2?: boolean;
-                outputBase64?: string;
-                outputBytes?: number;
-              };
-              const persisted = await persistContainerOutputToR2({
-                env,
-                job,
-                containerBody: cfJson,
-                retentionSeconds,
-              });
-              return {
-                status: 'completed' as const,
-                label: 'Cloudflare MediaFfmpegContainer (standard-2 · 1 vCPU / 6 GiB)',
-                r2OutputKey: persisted.r2OutputKey,
-                outputBytes: persisted.outputBytes,
-              };
-            },
-          });
+            await persistWorkerCircuitToKv(env, cooldownSec);
 
-          await persistWorkerCircuitToKv(env, cooldownSec);
+            if (!outcome.ok || !outcome.result) {
+              throw new Error(outcome.error || 'Semua engine FFmpeg gagal merespons.');
+            }
 
-          if (!outcome.ok || !outcome.result) {
-            throw new Error(outcome.error || 'Semua engine FFmpeg gagal merespons.');
+            const failoverNote = outcome.didFailover
+              ? ` · Auto-failover instan aktif (mode ${activeMode})`
+              : ` · Mode ${activeMode}`;
+            await env.CONVERT_DB.prepare(
+              'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
+            )
+              .bind(
+                outcome.result.status,
+                outcome.result.r2OutputKey,
+                outcome.result.outputBytes,
+                Math.max(1, Date.now() - startedAt),
+                `Diproses oleh ${outcome.result.label}${failoverNote} · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam)`,
+                new Date().toISOString(),
+                job.jobId
+              )
+              .run();
+          } else if (job.executionTier === 'cf_container' && (env.OFFICE_CONTAINER || env.ASSET_CONTAINER)) {
+            const isAssetPool = poolKey === 'asset';
+            const targetNamespace =
+              isAssetPool && env.ASSET_CONTAINER
+                ? env.ASSET_CONTAINER
+                : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
+            const poolName = leasedPoolName || (isAssetPool ? 'asset-lite-pool-1' : 'office-basic-pool-1');
+            const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
+            const containerRes = await containerStub.fetch('http://container/convert', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-VZ-Internal-Container': '1',
+              },
+              body: JSON.stringify({
+                ...job,
+                ...(base64Input ? { base64Input } : {}),
+              }),
+            });
+            if (!containerRes.ok) {
+              const errBody = (await containerRes.json().catch(() => ({}))) as { error?: string };
+              throw new Error(
+                errBody.error
+                  ? `CF Container (${poolName}): ${errBody.error}`
+                  : `CF Container (${poolName}) HTTP ${containerRes.status}`
+              );
+            }
+            const containerJson = (await containerRes.json().catch(() => ({}))) as {
+              uploadedToR2?: boolean;
+              outputBase64?: string;
+              outputBytes?: number;
+            };
+            const persisted = await persistContainerOutputToR2({
+              env,
+              job,
+              containerBody: containerJson,
+              retentionSeconds,
+            });
+            await env.CONVERT_DB.prepare(
+              'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
+            )
+              .bind(
+                'completed',
+                persisted.r2OutputKey,
+                persisted.outputBytes,
+                Math.max(1, Date.now() - startedAt),
+                `Selesai di Tier 2 Cloudflare Container (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''}) · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam).`,
+                new Date().toISOString(),
+                job.jobId
+              )
+              .run();
+          } else if (job.executionTier === 'cf_niche_container' && env.NICHE_CONTAINER) {
+            const poolName = leasedPoolName || 'niche-standard1-pool-1';
+            const nicheStub = env.NICHE_CONTAINER.get(env.NICHE_CONTAINER.idFromName(poolName));
+            const nicheRes = await nicheStub.fetch('http://container/convert', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-VZ-Internal-Container': '1',
+              },
+              body: JSON.stringify({
+                ...job,
+                ...(base64Input ? { base64Input } : {}),
+              }),
+            });
+            if (!nicheRes.ok) {
+              throw new Error(`CF Niche Container (${poolName}) HTTP ${nicheRes.status}`);
+            }
+            const nicheJson = (await nicheRes.json().catch(() => ({}))) as {
+              uploadedToR2?: boolean;
+              outputBase64?: string;
+              outputBytes?: number;
+            };
+            const persisted = await persistContainerOutputToR2({
+              env,
+              job,
+              containerBody: nicheJson,
+              retentionSeconds,
+            });
+            await env.CONVERT_DB.prepare(
+              'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
+            )
+              .bind(
+                'completed',
+                persisted.r2OutputKey,
+                persisted.outputBytes,
+                Math.max(1, Date.now() - startedAt),
+                `Selesai di Tier 4 SpecializedNicheContainer (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''} · sleep 45s) · Tersimpan di R2 (auto-hapus 3 jam).`,
+                new Date().toISOString(),
+                job.jobId
+              )
+              .run();
           }
 
-          const failoverNote = outcome.didFailover
-            ? ` · Auto-failover instan aktif (mode ${activeMode})`
-            : ` · Mode ${activeMode}`;
-          await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), notes = ?, updated_at = ? WHERE id = ?'
-          )
-            .bind(
-              outcome.result.status,
-              outcome.result.r2OutputKey,
-              outcome.result.outputBytes,
-              `Diproses oleh ${outcome.result.label}${failoverNote} · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam)`,
-              new Date().toISOString(),
-              job.jobId
-            )
-            .run();
-        } else if (job.executionTier === 'cf_container' && (env.OFFICE_CONTAINER || env.ASSET_CONTAINER)) {
-          const spec = getFormatSpec(job.sourceFormat);
-          const isLightweightAssetContainerCategory =
-            spec?.category === 'image' ||
-            spec?.category === 'vector' ||
-            spec?.category === 'cad' ||
-            spec?.category === 'font' ||
-            spec?.category === 'archive';
-          const targetNamespace =
-            isLightweightAssetContainerCategory && env.ASSET_CONTAINER
-              ? env.ASSET_CONTAINER
-              : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
-          const poolName = isLightweightAssetContainerCategory ? 'asset-lite-pool-1' : 'office-basic-pool-1';
-          const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
-          const containerRes = await containerStub.fetch('http://container/convert', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-VZ-Internal-Container': '1',
-            },
-            body: JSON.stringify({
-              ...job,
-              ...(base64Input ? { base64Input } : {}),
-            }),
-          });
-          if (!containerRes.ok) {
-            const errBody = (await containerRes.json().catch(() => ({}))) as { error?: string };
-            throw new Error(
-              errBody.error
-                ? `CF Container (${poolName}): ${errBody.error}`
-                : `CF Container (${poolName}) HTTP ${containerRes.status}`
-            );
+          // Best-effort cleanup of temporary uploaded input binary once conversion succeeds
+          if (safeInputKey && safeInputKey.startsWith('temp/inputs/') && env.CONVERT_TEMP_R2?.delete) {
+            try {
+              await env.CONVERT_TEMP_R2.delete(safeInputKey);
+            } catch {
+              // Cron job also cleans temp/* after retention window
+            }
           }
-          const containerJson = (await containerRes.json().catch(() => ({}))) as {
-            uploadedToR2?: boolean;
-            outputBase64?: string;
-            outputBytes?: number;
-          };
-          const persisted = await persistContainerOutputToR2({
-            env,
-            job,
-            containerBody: containerJson,
-            retentionSeconds,
-          });
-          await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
-          )
-            .bind(
-              'completed',
-              persisted.r2OutputKey,
-              persisted.outputBytes,
-              Math.max(1, Date.now() - startedAt),
-              `Selesai di Tier 2 Cloudflare Container (${poolName}) · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam).`,
-              new Date().toISOString(),
-              job.jobId
-            )
-            .run();
-        } else if (job.executionTier === 'cf_niche_container' && env.NICHE_CONTAINER) {
-          const poolName = 'niche-standard1-pool-1';
-          const nicheStub = env.NICHE_CONTAINER.get(env.NICHE_CONTAINER.idFromName(poolName));
-          const nicheRes = await nicheStub.fetch('http://container/convert', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-VZ-Internal-Container': '1',
-            },
-            body: JSON.stringify({
-              ...job,
-              ...(base64Input ? { base64Input } : {}),
-            }),
-          });
-          if (!nicheRes.ok) {
-            throw new Error(`CF Niche Container (${poolName}) HTTP ${nicheRes.status}`);
-          }
-          const nicheJson = (await nicheRes.json().catch(() => ({}))) as {
-            uploadedToR2?: boolean;
-            outputBase64?: string;
-            outputBytes?: number;
-          };
-          const persisted = await persistContainerOutputToR2({
-            env,
-            job,
-            containerBody: nicheJson,
-            retentionSeconds,
-          });
-          await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
-          )
-            .bind(
-              'completed',
-              persisted.r2OutputKey,
-              persisted.outputBytes,
-              Math.max(1, Date.now() - startedAt),
-              'Selesai di Tier 4 SpecializedNicheContainer (standard-1 · Calibre/Inkscape/LibreDWG/ezdxf · sleep 1m) · Tersimpan di R2 (auto-hapus 3 jam).',
-              new Date().toISOString(),
-              job.jobId
-            )
-            .run();
-        }
-        // Best-effort cleanup of temporary uploaded input binary once conversion succeeds
-        if (safeInputKey && safeInputKey.startsWith('temp/inputs/') && env.CONVERT_TEMP_R2?.delete) {
-          try {
-            await env.CONVERT_TEMP_R2.delete(safeInputKey);
-          } catch {
-            // Cron job also cleans temp/* after retention window
-          }
-        }
-        msg.ack();
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Cloud container conversion failed';
-        const attempts = typeof msg.attempts === 'number' ? msg.attempts : 1;
-        const shouldFail = attempts >= 2;
-        try {
-          await env.CONVERT_DB.prepare(
-            'UPDATE conversion_jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ?'
-          )
-            .bind(
-              shouldFail ? 'failed' : 'queued',
-              `${shouldFail ? 'Konversi cloud gagal' : 'Percobaan ulang antrean cloud'}: ${errMsg.slice(0, 260)}`,
-              new Date().toISOString(),
-              job.jobId
-            )
-            .run();
-        } catch {
-          // Non-fatal DB log error
-        }
-        if (shouldFail) {
           msg.ack();
-        } else {
-          msg.retry();
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'Cloud container conversion failed';
+          const attempts = typeof msg.attempts === 'number' ? msg.attempts : 1;
+          const shouldFail = attempts >= 2;
+          try {
+            await env.CONVERT_DB.prepare(
+              'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
+            )
+              .bind(
+                shouldFail ? 'failed' : 'queued',
+                `${shouldFail ? 'Konversi cloud gagal' : 'Percobaan ulang antrean cloud'}: ${errMsg.slice(0, 260)}`,
+                new Date().toISOString(),
+                job.jobId
+              )
+              .run();
+          } catch {
+            // Non-fatal DB log error
+          }
+          if (shouldFail) {
+            msg.ack();
+          } else {
+            msg.retry({ delaySeconds: 5 });
+          }
+        } finally {
+          if (poolKey && leaseAcquired) {
+            await callPoolCoordinator(env, '/pool/release', {
+              jobId: job.jobId,
+              poolKey,
+              durationMs: Math.max(500, Date.now() - startedAt),
+            });
+          }
         }
-      }
-    }
+      })
+    );
   },
 
   /**

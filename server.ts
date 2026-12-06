@@ -18,13 +18,20 @@ import {
   resolveExecutionTier,
 } from './src/data/formats';
 import type {
+  ContainerPoolKey,
   EcosystemSourceApp,
   FfmpegEngineTarget,
+  JobPriorityTier,
   OcrLanguageCode,
   ServerConversionJob,
   ShareLinkRecord,
   SystemCapabilitiesResponse,
 } from './src/types/converter';
+import {
+  CONTAINER_POOL_CONFIGS,
+  ContainerPoolCoordinator,
+  resolvePoolKeyForJob,
+} from './src/utils/containerPoolScheduler';
 import {
   buildContentSecurityPolicyHeader,
   buildSafeTempR2OutputKey,
@@ -83,6 +90,57 @@ const TEMP_RETENTION_SECONDS = Math.max(
 ); // Strict 3-hour (180-minute) server R2 file retention
 const TEMP_FILE_RETENTION_MS = TEMP_RETENTION_SECONDS * 1000;
 const ffmpegRouterState = createInitialRouterState();
+const devPoolCoordinator = new ContainerPoolCoordinator();
+const devActiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function pumpDevPool(poolKey: ContainerPoolKey) {
+  const cfg = CONTAINER_POOL_CONFIGS[poolKey];
+  // Collect all queued jobs belonging to this pool and try to acquire up to maxSlots concurrently
+  const queuedCandidates = jobsStore.filter(
+    (j) => j.status === 'queued' && (j.poolKey || resolvePoolKeyForJob(j.executionTier, j.sourceFormat)) === poolKey
+  );
+
+  for (const job of queuedCandidates) {
+    const priorityTier: JobPriorityTier = job.priorityTier === 'sso_priority' ? 'sso_priority' : 'standard';
+    const lease = devPoolCoordinator.acquireSlot({
+      jobId: job.id,
+      poolKey,
+      priorityTier,
+      inputBytes: job.inputBytes,
+    });
+    if (!lease.acquired || !lease.slotIndex || !lease.poolName) {
+      job.notes = `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${cfg.label.id} penuh ${cfg.maxSlots}/${cfg.maxSlots}) · Estimasi ~${lease.etaSeconds} dtk`;
+      job.updatedAt = new Date().toISOString();
+      continue;
+    }
+
+    const startedAt = Date.now();
+    job.status = 'processing';
+    job.assignedSlot = lease.slotIndex;
+    job.notes = `Diproses di ${lease.poolName} (${lease.usedWarmSlot ? 'Warm Reuse · 0s cold-start' : 'Slot baru aktif'}) · Auto-hapus server 3 jam`;
+    job.updatedAt = new Date().toISOString();
+
+    const simDurationMs = poolKey === 'media' || poolKey === 'niche' ? 4200 : 2800;
+    const timer = setTimeout(() => {
+      devActiveTimers.delete(job.id);
+      const elapsed = Math.max(500, Date.now() - startedAt);
+      devPoolCoordinator.releaseSlot({
+        jobId: job.id,
+        poolKey,
+        durationMs: elapsed,
+      });
+      if (job.status === 'processing') {
+        job.status = 'offloaded';
+        job.durationMs = elapsed;
+        job.notes = `Dijadwalkan & selesai di ${lease.poolName}${lease.usedWarmSlot ? ' (Warm Reuse)' : ''} · Mode preview lokal (di produksi Cloudflare Containers menyimpan hasil ke R2 3 jam).`;
+        job.updatedAt = new Date().toISOString();
+      }
+      // Immediately hand off this now-warm slot to the next waiting job in priority order!
+      pumpDevPool(poolKey);
+    }, simDurationMs);
+    devActiveTimers.set(job.id, timer);
+  }
+}
 
 function getAdminEmailsConfig(): string {
   return process.env.ADMIN_EMAILS || '';
@@ -747,6 +805,37 @@ async function startServer() {
       },
     });
 
+  // ── Live Multi-Slot Pool Capacity & Anonymized Queue Telemetry ─────────
+  app.get('/api/v1/queue/status', async (req, res) => {
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    const rawIds =
+      typeof req.query.jobIds === 'string'
+        ? req.query.jobIds
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => /^vzc_[a-zA-Z0-9_-]{4,40}$/.test(s))
+            .slice(0, 40)
+        : [];
+
+    const authorizedJobIds = new Set<string>();
+    const priorityByJobId = new Map<string, JobPriorityTier>();
+
+    for (const jid of rawIds) {
+      const found = jobsStore.find((j) => j.id === jid);
+      if (found && canActorAccessJob(found, session.email, session.isAuthenticated, actor.authorized)) {
+        authorizedJobIds.add(found.id);
+        priorityByJobId.set(found.id, found.priorityTier || (found.actorEmail ? 'sso_priority' : 'standard'));
+      }
+    }
+
+    const snapshot = devPoolCoordinator.buildStatusResponse({
+      authorizedJobIds,
+      priorityByJobId,
+    });
+    res.json(snapshot);
+  });
+
   // ── List & Inspect Conversion Jobs (Strict Per-User Scoping) ───────────
   app.get('/api/v1/convert/jobs', async (req, res) => {
     purgeExpiredTempReferences();
@@ -1021,78 +1110,27 @@ async function startServer() {
       }
     }
 
-    // Tier 3 Hybrid FFmpeg dispatch (CF MediaFfmpegContainer <-> Azure Container Apps with instant failover & 5m cooldown)
-    if (status === 'queued' && tier === 'azure_media_worker') {
-      const cfg = getFfmpegRouterEnvConfig();
-      const headerMode =
-        typeof req.headers['x-vz-ffmpeg-mode'] === 'string' ? req.headers['x-vz-ffmpeg-mode'] : null;
-      const canOverrideHeader = Boolean(actor.authorized);
-      const activeMode =
-        canOverrideHeader && isValidFfmpegRoutingMode(headerMode)
-          ? headerMode
-          : ffmpegRouterState.overrideMode ?? cfg.defaultMode;
+    const poolKey = resolvePoolKeyForJob(tier, sourceFormat);
+    const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
 
-      const outcome = await executeWithHybridFfmpegFailover({
-        state: ffmpegRouterState,
-        mode: activeMode,
-        cfConfigured: cfg.cfConfigured,
-        azureConfigured: cfg.azureConfigured,
-        cooldownSeconds: cfg.cooldownSeconds,
-        executor: async (engine) => {
-          if (engine === 'azure_worker') {
-            if (!cfg.mediaUrl || !process.env.MEDIA_WORKER_SECRET) {
-              throw new Error('Azure MEDIA_WORKER_URL belum terkonfigurasi.');
-            }
-            const targetEndpoint = new URL('/transcode', cfg.mediaUrl);
-            const dispatchRes = await fetch(targetEndpoint.toString(), {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${process.env.MEDIA_WORKER_SECRET}`,
-              },
-              body: JSON.stringify({
-                jobId: id,
-                sourceApp,
-                inputFileName,
-                sourceFormat,
-                targetFormat,
-                r2InputKey,
-                r2OutputKey,
-                callbackUrl: `${process.env.APP_URL || `http://localhost:${PORT}`}/api/v1/callbacks/media-worker`,
-              }),
-              signal: AbortSignal.timeout(Math.min(cfg.requestTimeoutMs, 4000)),
-            });
-            if (!dispatchRes.ok) {
-              throw new Error(`Azure FFmpeg HTTP ${dispatchRes.status}`);
-            }
-            return {
-              status: 'offloaded' as const,
-              note: `Diproses oleh Azure FFmpeg Worker (${cfg.mediaUrl.hostname}) · Mode ${activeMode}`,
-            };
-          }
-
-          return {
-            status: 'offloaded' as const,
-            note: `Dijadwalkan ke Cloudflare MediaFfmpegContainer (standard-2 · 1 vCPU / 6 GiB · sleep 1m) · Mode ${activeMode}`,
-          };
-        },
-      });
-
-      if (outcome.ok && outcome.result) {
-        status = outcome.result.status;
-        notes = outcome.didFailover
-          ? `${outcome.result.note} · Auto-failover instan aktif (cooldown 5m diterapkan).`
-          : `${outcome.result.note} · Tersimpan di R2 · Auto-hapus server 3 jam.`;
+    // Cloud container tiers route through the multi-slot pool coordinator (4/4 Office/Asset, 2/2 Media/Niche)
+    if (status === 'queued' && poolKey) {
+      if (tier === 'azure_media_worker') {
+        const cfg = getFfmpegRouterEnvConfig();
+        const headerMode =
+          typeof req.headers['x-vz-ffmpeg-mode'] === 'string' ? req.headers['x-vz-ffmpeg-mode'] : null;
+        const canOverrideHeader = Boolean(actor.authorized);
+        const activeMode =
+          canOverrideHeader && isValidFfmpegRoutingMode(headerMode)
+            ? headerMode
+            : ffmpegRouterState.overrideMode ?? cfg.defaultMode;
+        notes = `Antrean Media FFmpeg (2 slot standard-2 · Mode ${activeMode}) · Auto-hapus server 3 jam.`;
+      } else if (tier === 'cf_niche_container') {
+        notes =
+          'Antrean Tier 4 SpecializedNicheContainer (2 slot standard-1 · Calibre/Inkscape/LibreDWG · sleep 45s) · Auto-hapus server 3 jam.';
       } else {
-        status = 'queued';
-        notes = `Antrean retry FFmpeg (${activeMode}): ${outcome.error || 'menunggu engine tersedia'}.`;
+        notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Antrean Tier 2 Cloudflare Container (${poolKey === 'asset' ? '4 slot Asset Lite' : '4 slot Office Basic'} · sleep 60s) · Auto-hapus server 3 jam.`;
       }
-    } else if (status === 'queued' && tier === 'cf_niche_container') {
-      status = 'offloaded';
-      notes = 'Dijadwalkan ke Tier 4 SpecializedNicheContainer (standard-1 · 4 GiB / 8 GB disk · sleep 1m · Calibre / Inkscape / GNU LibreDWG + ezdxf) · Auto-hapus server 3 jam.';
-    } else if (status === 'queued' && tier === 'cf_container') {
-      status = 'offloaded';
-      notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Dijadwalkan ke Tier 2 Cloudflare Container (Office basic / Asset lite · LibreOffice / ImageMagick / 7z) · Auto-hapus server 3 jam.`;
     } else if (status === 'queued') {
       status = 'completed';
       outputBytes = Math.max(256, Math.round((inputBytes || 4096) * 0.82));
@@ -1111,11 +1149,14 @@ async function startServer() {
       outputBytes,
       executionTier: tier,
       status,
+      priorityTier,
+      poolKey,
+      assignedSlot: null,
       ocrEnabled,
       ocrLanguage,
       r2InputKey,
       r2OutputKey,
-      durationMs,
+      durationMs: poolKey ? null : durationMs,
       notes,
       expiresAt,
       createdAt: now,
@@ -1125,8 +1166,24 @@ async function startServer() {
     jobsStore.unshift(job);
     if (jobsStore.length > 200) jobsStore.length = 200;
 
+    let initialTelemetry = undefined;
+    if (poolKey && job.status === 'queued') {
+      devPoolCoordinator.enqueueJob({
+        jobId: job.id,
+        poolKey,
+        priorityTier,
+        inputBytes,
+      });
+      pumpDevPool(poolKey);
+      initialTelemetry = devPoolCoordinator.getJobTelemetry(job.id, poolKey) ?? undefined;
+      if (initialTelemetry) {
+        initialTelemetry.priorityTier = priorityTier;
+      }
+    }
+
     res.status(202).json({
       job,
+      ...(initialTelemetry ? { queueTelemetry: initialTelemetry } : {}),
       ...(outputPreview ? { outputPreview } : {}),
     });
   });
@@ -1143,7 +1200,19 @@ async function startServer() {
       res.status(403).json({ error: 'Akses ditolak (403). Anda tidak berwenang menghapus job milik pengguna lain.' });
       return;
     }
-    jobsStore.splice(idx, 1);
+    const removed = jobsStore.splice(idx, 1)[0];
+    if (removed) {
+      const activeTimer = devActiveTimers.get(removed.id);
+      if (activeTimer) {
+        clearTimeout(activeTimer);
+        devActiveTimers.delete(removed.id);
+      }
+      const removedPool = removed.poolKey || resolvePoolKeyForJob(removed.executionTier, removed.sourceFormat);
+      if (removedPool) {
+        devPoolCoordinator.releaseSlot({ jobId: removed.id, poolKey: removedPool });
+        pumpDevPool(removedPool);
+      }
+    }
     res.json({ deleted: true, id: req.params.id });
   });
 
