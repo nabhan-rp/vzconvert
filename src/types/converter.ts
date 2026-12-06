@@ -106,6 +106,27 @@ export interface ConversionResultPayload {
   sha256?: string;
 }
 
+export interface ShareLinkRecord {
+  token: string;
+  fileName: string;
+  sourceFormat?: string | null;
+  targetFormat?: string | null;
+  mimeType: string;
+  sizeBytes: number;
+  sha256?: string | null;
+  r2Key: string;
+  shareUrl: string;
+  downloadUrl: string;
+  cdnDirectUrl: string;
+  cdnEnabled: boolean;
+  cdnDomain: string;
+  downloadsCount: number;
+  retentionSeconds: number;
+  createdAt: string;
+  expiresAt: string;
+  revokeToken?: string;
+}
+
 export interface ConversionQueueItem {
   id: string;
   file: File;
@@ -116,6 +137,7 @@ export interface ConversionQueueItem {
   tier: ExecutionTier;
   options: ConversionOptions;
   result?: ConversionResultPayload;
+  shareLink?: ShareLinkRecord;
   remoteJobId?: string;
   error?: string;
 }
@@ -245,6 +267,7 @@ export interface SystemCapabilitiesResponse {
     cronRetentionCleanup: string;
     serviceBindings: string[];
   };
+  r2CdnDomain?: string;
   auth0Domain: string;
   auth0Configured: boolean;
 }

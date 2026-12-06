@@ -10,6 +10,8 @@ import { EcosystemIntegrationView } from './components/EcosystemIntegrationView'
 import { JobsHistoryView } from './components/JobsHistoryView';
 import { LegalAndReleaseView } from './components/LegalAndReleaseView';
 import { PdfStudioView } from './components/PdfStudioView';
+import { ShareDownloadView } from './components/ShareDownloadView';
+import { ShareLinkModal } from './components/ShareLinkModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { VzPackageView } from './components/VzPackageView';
@@ -26,6 +28,7 @@ import type {
   ConversionQueueItem,
   Language,
   ServerConversionJob,
+  ShareLinkRecord,
   SystemCapabilitiesResponse,
   ThemeMode,
 } from './types/converter';
@@ -47,6 +50,10 @@ import {
   resolveQuotaPolicy,
   validateFileAgainstQuota,
 } from './utils/quotaConfig';
+import {
+  extractShareTokenFromPath,
+  isShareExpired,
+} from './utils/shareLinkConfig';
 
 function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';
@@ -85,6 +92,16 @@ export default function App() {
   const [quotaNotices, setQuotaNotices] = useState<string[]>([]);
   const [zipBundling, setZipBundling] = useState(false);
 
+  // Share link state (3-hour temporary R2 download links & /s/:token route)
+  const [activeShareRouteToken, setActiveShareRouteToken] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? extractShareTokenFromPath(window.location.pathname) : null
+  );
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [shareModalRecord, setShareModalRecord] = useState<ShareLinkRecord | null>(null);
+  const [shareModalLoading, setShareModalLoading] = useState(false);
+  const [shareModalError, setShareModalError] = useState<string | null>(null);
+  const [shareRevoking, setShareRevoking] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync dark mode class & vz_theme localStorage (shared preference key across desk.vz.gay & builder.vz.gay)
@@ -107,13 +124,22 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [activeView]);
 
-  // Detect dynamic SEO format-pair path (e.g. /docx-ke-pdf or /vzdoc-ke-pdf)
+  // Detect dynamic SEO format-pair path (e.g. /docx-ke-pdf) and browser history changes for /s/:token
   useEffect(() => {
-    const seo = resolveDynamicSeoMeta(window.location.pathname);
-    document.title = seo.title;
-    if (seo.sourceExt && seo.targetExt) {
-      setSeoPairBanner({ sourceExt: seo.sourceExt, targetExt: seo.targetExt });
-    }
+    const syncRoute = () => {
+      const shareTok = extractShareTokenFromPath(window.location.pathname);
+      setActiveShareRouteToken(shareTok);
+      if (!shareTok) {
+        const seo = resolveDynamicSeoMeta(window.location.pathname);
+        document.title = seo.title;
+        if (seo.sourceExt && seo.targetExt) {
+          setSeoPairBanner({ sourceExt: seo.sourceExt, targetExt: seo.targetExt });
+        }
+      }
+    };
+    syncRoute();
+    window.addEventListener('popstate', syncRoute);
+    return () => window.removeEventListener('popstate', syncRoute);
   }, []);
 
   const fetchCapabilities = useCallback(async () => {
@@ -583,12 +609,159 @@ export default function App() {
     [authBearerToken]
   );
 
+  const handleOpenSharePage = useCallback((token: string) => {
+    const nextPath = `/s/${encodeURIComponent(token)}`;
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setActiveShareRouteToken(token);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
+  const handleExitSharePage = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.pushState({}, '', '/');
+    }
+    setActiveShareRouteToken(null);
+    setActiveView('converter');
+  }, []);
+
+  const handleSelectMainView = useCallback(
+    (view: AppView) => {
+      if (activeShareRouteToken) {
+        if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+          window.history.pushState({}, '', '/');
+        }
+        setActiveShareRouteToken(null);
+      }
+      setActiveView(view);
+    },
+    [activeShareRouteToken]
+  );
+
+  const handleShareQueueItem = useCallback(
+    async (id: string) => {
+      const targetItem = queue.find((q) => q.id === id);
+      if (!targetItem?.result?.blob) return;
+
+      if (targetItem.shareLink && !isShareExpired(targetItem.shareLink.expiresAt)) {
+        setShareModalError(null);
+        setShareModalLoading(false);
+        setShareModalRecord(targetItem.shareLink);
+        setShareModalOpen(true);
+        return;
+      }
+
+      setShareModalOpen(true);
+      setShareModalLoading(true);
+      setShareModalError(null);
+      setShareModalRecord(null);
+
+      try {
+        const res = await fetch('/api/v1/shares', {
+          method: 'POST',
+          headers: {
+            'Content-Type': targetItem.result.outputMime || 'application/octet-stream',
+            'X-VZ-File-Name': encodeURIComponent(targetItem.result.outputFileName),
+            'X-VZ-Source-Format': targetItem.sourceExt,
+            'X-VZ-Target-Format': targetItem.targetExt,
+            ...(targetItem.result.sha256 ? { 'X-VZ-SHA256': targetItem.result.sha256 } : {}),
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
+          body: targetItem.result.blob,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          share?: ShareLinkRecord;
+          error?: string;
+        };
+        if (!res.ok || !data.share) {
+          throw new Error(data.error || 'Gagal mengunggah berkas untuk tautan berbagi.');
+        }
+        setShareModalRecord(data.share);
+        setQueue((prev) =>
+          prev.map((q) => (q.id === id ? { ...q, shareLink: data.share } : q))
+        );
+      } catch (err) {
+        setShareModalError(
+          err instanceof Error ? err.message : 'Gagal membuat tautan berbagi sementara.'
+        );
+      } finally {
+        setShareModalLoading(false);
+      }
+    },
+    [queue, authBearerToken]
+  );
+
+  const handleShareServerJob = useCallback(
+    async (jobId: string) => {
+      setShareModalOpen(true);
+      setShareModalLoading(true);
+      setShareModalError(null);
+      setShareModalRecord(null);
+      try {
+        const res = await fetch(`/api/v1/shares/from-job/${encodeURIComponent(jobId)}`, {
+          method: 'POST',
+          headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          share?: ShareLinkRecord;
+          error?: string;
+        };
+        if (!res.ok || !data.share) {
+          throw new Error(data.error || 'Berkas hasil job tidak tersedia untuk dibagikan.');
+        }
+        setShareModalRecord(data.share);
+      } catch (err) {
+        setShareModalError(
+          err instanceof Error ? err.message : 'Gagal membuat tautan berbagi dari job cloud.'
+        );
+      } finally {
+        setShareModalLoading(false);
+      }
+    },
+    [authBearerToken]
+  );
+
+  const handleRevokeShare = useCallback(
+    async (share: ShareLinkRecord) => {
+      setShareRevoking(true);
+      try {
+        const res = await fetch(`/api/v1/shares/${encodeURIComponent(share.token)}`, {
+          method: 'DELETE',
+          headers: {
+            ...(share.revokeToken ? { 'X-VZ-Revoke-Token': share.revokeToken } : {}),
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Gagal mencabut tautan berbagi.');
+        }
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.shareLink?.token === share.token ? { ...q, shareLink: undefined } : q
+          )
+        );
+        setShareModalRecord(null);
+        setShareModalOpen(false);
+      } catch (err) {
+        setShareModalError(err instanceof Error ? err.message : 'Gagal mencabut tautan.');
+      } finally {
+        setShareRevoking(false);
+      }
+    },
+    [authBearerToken]
+  );
+
   return (
     <div className="min-h-screen flex bg-[#FAFAFA] dark:bg-[#0B0D11] text-slate-900 dark:text-slate-100">
       <Sidebar
         activeView={activeView}
-        onSelectView={setActiveView}
-        onTriggerAddFiles={() => setTimeout(() => fileInputRef.current?.click(), 50)}
+        onSelectView={handleSelectMainView}
+        onTriggerAddFiles={() => {
+          if (activeShareRouteToken) handleExitSharePage();
+          setTimeout(() => fileInputRef.current?.click(), 50);
+        }}
         lang={lang}
         queueCount={queue.length}
         mobileOpen={mobileSidebarOpen}
@@ -609,75 +782,87 @@ export default function App() {
         />
 
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          {activeView === 'converter' ? (
-            <ConverterWorkspace
+          {activeShareRouteToken ? (
+            <ShareDownloadView
+              token={activeShareRouteToken}
               lang={lang}
-              queue={queue}
-              fileInputRef={fileInputRef}
-              onAddFiles={handleAddFiles}
-              onLoadSample={handleLoadSample}
-              onUpdateTarget={handleUpdateTarget}
-              onUpdateOptions={handleUpdateOptions}
-              onRemoveItem={handleRemoveItem}
-              onConvertOne={handleConvertOne}
-              onConvertAll={handleConvertAll}
-              onClearCompleted={handleClearCompleted}
-              onDownloadAllZip={handleDownloadAllZip}
-              zipBundling={zipBundling}
-              authUser={authUser}
-              onOpenAuthModal={() => setAuthModalOpen(true)}
-              preferredSourceExt={preferredSourceExt}
-              preferredTargetExt={preferredTargetExt}
-              onChangePreferredSourceExt={(src) => {
-                setPreferredSourceExt(src);
-                if (src !== 'auto') {
-                  const targets = getSupportedTargets(src);
-                  if (targets.length > 0 && !targets.includes(preferredTargetExt)) {
-                    setPreferredTargetExt(targets[0]);
-                  }
-                }
-              }}
-              onChangePreferredTargetExt={setPreferredTargetExt}
-              onApplyTargetToAll={handleApplyTargetToAll}
-              quotaNotices={quotaNotices}
-              onDismissQuotaNotices={() => setQuotaNotices([])}
-              seoPairBanner={seoPairBanner}
+              onGoHome={handleExitSharePage}
             />
-          ) : null}
+          ) : (
+            <>
+              {activeView === 'converter' ? (
+                <ConverterWorkspace
+                  lang={lang}
+                  queue={queue}
+                  fileInputRef={fileInputRef}
+                  onAddFiles={handleAddFiles}
+                  onLoadSample={handleLoadSample}
+                  onUpdateTarget={handleUpdateTarget}
+                  onUpdateOptions={handleUpdateOptions}
+                  onRemoveItem={handleRemoveItem}
+                  onConvertOne={handleConvertOne}
+                  onConvertAll={handleConvertAll}
+                  onClearCompleted={handleClearCompleted}
+                  onDownloadAllZip={handleDownloadAllZip}
+                  onShareItem={handleShareQueueItem}
+                  zipBundling={zipBundling}
+                  authUser={authUser}
+                  onOpenAuthModal={() => setAuthModalOpen(true)}
+                  preferredSourceExt={preferredSourceExt}
+                  preferredTargetExt={preferredTargetExt}
+                  onChangePreferredSourceExt={(src) => {
+                    setPreferredSourceExt(src);
+                    if (src !== 'auto') {
+                      const targets = getSupportedTargets(src);
+                      if (targets.length > 0 && !targets.includes(preferredTargetExt)) {
+                        setPreferredTargetExt(targets[0]);
+                      }
+                    }
+                  }}
+                  onChangePreferredTargetExt={setPreferredTargetExt}
+                  onApplyTargetToAll={handleApplyTargetToAll}
+                  quotaNotices={quotaNotices}
+                  onDismissQuotaNotices={() => setQuotaNotices([])}
+                  seoPairBanner={seoPairBanner}
+                />
+              ) : null}
 
-          {activeView === 'pdf-studio' ? (
-            <PdfStudioView lang={lang} onRecordJob={recordClientConversionJob} />
-          ) : null}
+              {activeView === 'pdf-studio' ? (
+                <PdfStudioView lang={lang} onRecordJob={recordClientConversionJob} />
+              ) : null}
 
-          {activeView === 'vz-package' ? (
-            <VzPackageView lang={lang} onRecordJob={recordClientConversionJob} />
-          ) : null}
+              {activeView === 'vz-package' ? (
+                <VzPackageView lang={lang} onRecordJob={recordClientConversionJob} />
+              ) : null}
 
-          {activeView === 'jobs' ? (
-            <JobsHistoryView
-              lang={lang}
-              jobs={jobs}
-              loading={jobsLoading}
-              onRefresh={fetchJobs}
-              onDeleteJob={handleDeleteJob}
-            />
-          ) : null}
+              {activeView === 'jobs' ? (
+                <JobsHistoryView
+                  lang={lang}
+                  jobs={jobs}
+                  loading={jobsLoading}
+                  onRefresh={fetchJobs}
+                  onDeleteJob={handleDeleteJob}
+                  onShareJob={handleShareServerJob}
+                />
+              ) : null}
 
-          {activeView === 'ecosystem' ? (
-            <EcosystemIntegrationView
-              lang={lang}
-              capabilities={capabilities}
-              authUser={authUser}
-              authBearerToken={authBearerToken}
-              onJobDispatched={fetchJobs}
-              onNavigateToJobs={() => setActiveView('jobs')}
-            />
-          ) : null}
+              {activeView === 'ecosystem' ? (
+                <EcosystemIntegrationView
+                  lang={lang}
+                  capabilities={capabilities}
+                  authUser={authUser}
+                  authBearerToken={authBearerToken}
+                  onJobDispatched={fetchJobs}
+                  onNavigateToJobs={() => handleSelectMainView('jobs')}
+                />
+              ) : null}
 
-          {activeView === 'legal' ? <LegalAndReleaseView lang={lang} /> : null}
+              {activeView === 'legal' ? <LegalAndReleaseView lang={lang} /> : null}
+            </>
+          )}
         </main>
 
-        <BrandFooter lang={lang} onSelectView={setActiveView} />
+        <BrandFooter lang={lang} onSelectView={handleSelectMainView} />
       </div>
 
       <AuthSsoModal
@@ -692,6 +877,18 @@ export default function App() {
         onActivateAdminPreviewSession={() => handleActivatePreviewSession(true)}
         onSignOut={handleSignOut}
         lang={lang}
+      />
+
+      <ShareLinkModal
+        open={shareModalOpen}
+        lang={lang}
+        share={shareModalRecord}
+        loading={shareModalLoading}
+        error={shareModalError}
+        revoking={shareRevoking}
+        onClose={() => setShareModalOpen(false)}
+        onRevoke={handleRevokeShare}
+        onOpenSharePage={handleOpenSharePage}
       />
     </div>
   );

@@ -18,6 +18,7 @@ import {
   Play,
   Presentation,
   ScanText,
+  Share2,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -67,6 +68,7 @@ interface ConverterWorkspaceProps {
   onConvertAll: () => Promise<void>;
   onClearCompleted: () => void;
   onDownloadAllZip: () => Promise<void>;
+  onShareItem: (id: string) => Promise<void>;
   zipBundling: boolean;
   authUser: AuthSessionUser;
   onOpenAuthModal: () => void;
@@ -125,6 +127,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   onConvertAll,
   onClearCompleted,
   onDownloadAllZip,
+  onShareItem,
   zipBundling,
   authUser,
   onOpenAuthModal,
@@ -903,8 +906,28 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                           ) : null}
                           <button
                             type="button"
+                            onClick={() => onShareItem(item.id)}
+                            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                              item.shareLink
+                                ? 'border-[#2563EB] bg-blue-50 text-[#1D4ED8] dark:bg-blue-500/20 dark:text-blue-300'
+                                : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
+                            }`}
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            <span>
+                              {item.shareLink
+                                ? lang === 'id'
+                                  ? 'Tautan 3 Jam'
+                                  : '3h Link'
+                                : lang === 'id'
+                                  ? 'Bagikan'
+                                  : 'Share'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => triggerBlobDownload(item.result!.blob, item.result!.outputFileName)}
-                            className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
                           >
                             <Download className="w-3.5 h-3.5" />
                             <span>{t.queue.download}</span>

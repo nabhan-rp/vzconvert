@@ -19,8 +19,10 @@ import {
 } from './src/data/formats';
 import type {
   EcosystemSourceApp,
+  FfmpegEngineTarget,
   OcrLanguageCode,
   ServerConversionJob,
+  ShareLinkRecord,
   SystemCapabilitiesResponse,
 } from './src/types/converter';
 import {
@@ -37,6 +39,18 @@ import { convertTabularData } from './src/utils/tabularEngine';
 import { markdownToStandaloneHtml, markdownToPlainText } from './src/utils/documentEngine';
 import { resolveQuotaPolicy, validateFileAgainstQuota } from './src/utils/quotaConfig';
 import {
+  buildShareR2ObjectKey,
+  buildShareUrls,
+  DEFAULT_R2_CDN_DOMAIN,
+  extractShareTokenFromPath,
+  generateUrlSafeShareToken,
+  isShareExpired,
+  isValidShareToken,
+  MAX_BROWSER_SHARE_UPLOAD_BYTES,
+  normalizeR2CdnBaseUrl,
+  sanitizeShareFileName,
+} from './src/utils/shareLinkConfig';
+import {
   buildFfmpegRoutingSnapshot,
   createInitialRouterState,
   DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC,
@@ -47,7 +61,6 @@ import {
   parsePositiveInt,
   resetFfmpegCircuitBreaker,
 } from './src/utils/ffmpegRouter';
-import type { FfmpegEngineTarget } from './src/types/converter';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -200,6 +213,78 @@ interface AbuseReportRecord {
 
 const abuseReports: AbuseReportRecord[] = [];
 
+interface LocalShareStoreEntry {
+  token: string;
+  jobId: string | null;
+  actorEmail: string | null;
+  fileName: string;
+  sourceFormat: string | null;
+  targetFormat: string | null;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string | null;
+  r2Key: string;
+  revokeHash: string;
+  downloadsCount: number;
+  retentionSeconds: number;
+  createdAt: string;
+  expiresAt: string;
+  bytes: Buffer;
+}
+
+const shareStore = new Map<string, LocalShareStoreEntry>();
+
+function sha256HexNode(input: string): string {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+function purgeExpiredShares() {
+  const nowMs = Date.now();
+  for (const [tok, entry] of shareStore.entries()) {
+    if (isShareExpired(entry.expiresAt, nowMs)) {
+      shareStore.delete(tok);
+    }
+  }
+}
+
+function formatShareResponse(
+  entry: LocalShareStoreEntry,
+  req: express.Request,
+  includeRevokeToken?: string
+): ShareLinkRecord {
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+  const host = req.get('host') || `localhost:${PORT}`;
+  const appOrigin = `${proto}://${host}`;
+  const cdnBase = normalizeR2CdnBaseUrl(process.env.R2_CDN_URL);
+  const cdnDomain = new URL(cdnBase).hostname || DEFAULT_R2_CDN_DOMAIN;
+  const urls = buildShareUrls({
+    appOrigin,
+    r2CdnUrl: cdnBase,
+    token: entry.token,
+    r2Key: entry.r2Key,
+  });
+  return {
+    token: entry.token,
+    fileName: entry.fileName,
+    sourceFormat: entry.sourceFormat,
+    targetFormat: entry.targetFormat,
+    mimeType: entry.mimeType,
+    sizeBytes: entry.sizeBytes,
+    sha256: entry.sha256,
+    r2Key: entry.r2Key,
+    shareUrl: urls.shareUrl,
+    downloadUrl: urls.downloadUrl,
+    cdnDirectUrl: urls.cdnDirectUrl,
+    cdnEnabled: Boolean(process.env.R2_CDN_URL || DEFAULT_R2_CDN_DOMAIN),
+    cdnDomain,
+    downloadsCount: entry.downloadsCount,
+    retentionSeconds: entry.retentionSeconds,
+    createdAt: entry.createdAt,
+    expiresAt: entry.expiresAt,
+    ...(includeRevokeToken ? { revokeToken: includeRevokeToken } : {}),
+  };
+}
+
 // Simple sliding-window rate limiter for API mutations
 const rateBucket = new Map<string, { count: number; resetAt: number }>();
 function checkRateLimit(key: string, maxRequests = 60, windowMs = 60_000): boolean {
@@ -306,6 +391,7 @@ function buildCapabilities(): SystemCapabilitiesResponse {
       cronRetentionCleanup: `*/15 * * * * (auto-purge R2 temp > ${Math.round(TEMP_RETENTION_SECONDS / 60)}m)`,
       serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
     },
+    r2CdnDomain: new URL(normalizeR2CdnBaseUrl(process.env.R2_CDN_URL)).hostname,
     auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
     auth0Configured: Boolean(process.env.AUTH0_CLIENT_ID),
   };
@@ -344,7 +430,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode'
+        'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode, X-VZ-File-Name, X-VZ-Source-Format, X-VZ-Target-Format, X-VZ-SHA256, X-VZ-Revoke-Token'
       );
     }
 
@@ -942,7 +1028,243 @@ async function startServer() {
     });
   });
 
+  // ── Temporary 3-Hour Share Links (Upload, Job Share, Inspect, Download, Revoke) ──
+  app.post(
+    '/api/v1/shares',
+    express.raw({ type: '*/*', limit: `${Math.ceil(MAX_BROWSER_SHARE_UPLOAD_BYTES / (1024 * 1024))}mb` }),
+    async (req, res) => {
+      purgeExpiredShares();
+      const clientIp = req.ip || 'local';
+      if (!checkRateLimit(`share:${clientIp}`, 30, 60_000)) {
+        res.status(429).json({ error: 'Batas unggah tautan berbagi tercapai. Coba lagi sebentar.' });
+        return;
+      }
+
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (rawBuf.byteLength === 0) {
+        res.status(400).json({ error: 'Berkas kosong tidak dapat dibagikan.' });
+        return;
+      }
+      if (rawBuf.byteLength > MAX_BROWSER_SHARE_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Ukuran berkas untuk tautan berbagi langsung melebihi batas 25 MB.' });
+        return;
+      }
+
+      const session = await verifyGalbayBearerToken(req.headers.authorization, {
+        auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: process.env.AUTH0_AUDIENCE,
+        adminEmails: getAdminEmailsConfig(),
+        allowLocalDevFallback: !IS_PROD,
+      });
+
+      const rawHeaderName = String(req.headers['x-vz-file-name'] || 'vz-converted.bin');
+      let decodedName = rawHeaderName;
+      try {
+        decodedName = decodeURIComponent(rawHeaderName);
+      } catch {
+        decodedName = rawHeaderName;
+      }
+      const targetFormat = normalizeExtension(String(req.headers['x-vz-target-format'] || ''));
+      const sourceFormat = normalizeExtension(String(req.headers['x-vz-source-format'] || ''));
+      const safeFileName = sanitizeShareFileName(decodedName, targetFormat || 'bin');
+      const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
+      const quotaCheck = validateFileAgainstQuota(safeFileName, rawBuf.byteLength, session.isAuthenticated, policy);
+      if (!quotaCheck.allowed) {
+        res.status(413).json({ error: quotaCheck.reasonId });
+        return;
+      }
+
+      const token = generateUrlSafeShareToken(16);
+      const revokeToken = generateUrlSafeShareToken(16);
+      const r2Key = buildShareR2ObjectKey(token, safeFileName);
+      const now = new Date();
+      const createdAt = now.toISOString();
+      const expiresAt = new Date(now.getTime() + TEMP_FILE_RETENTION_MS).toISOString();
+      const mimeType = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+      const providedSha = String(req.headers['x-vz-sha256'] || '').trim();
+      const sha256 = /^[a-f0-9]{64}$/i.test(providedSha)
+        ? providedSha.toLowerCase()
+        : crypto.createHash('sha256').update(rawBuf).digest('hex');
+
+      const entry: LocalShareStoreEntry = {
+        token,
+        jobId: null,
+        actorEmail: session.email,
+        fileName: safeFileName,
+        sourceFormat: sourceFormat || null,
+        targetFormat: targetFormat || null,
+        mimeType,
+        sizeBytes: rawBuf.byteLength,
+        sha256,
+        r2Key,
+        revokeHash: sha256HexNode(revokeToken),
+        downloadsCount: 0,
+        retentionSeconds: TEMP_RETENTION_SECONDS,
+        createdAt,
+        expiresAt,
+        bytes: rawBuf,
+      };
+      shareStore.set(token, entry);
+      if (shareStore.size > 100) {
+        const oldestKey = shareStore.keys().next().value;
+        if (oldestKey) shareStore.delete(oldestKey);
+      }
+
+      res.status(201).json({ share: formatShareResponse(entry, req, revokeToken) });
+    }
+  );
+
+  app.post('/api/v1/shares/from-job/:id', async (req, res) => {
+    purgeExpiredShares();
+    purgeExpiredTempReferences();
+    const job = jobsStore.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job konversi tidak ditemukan.' });
+      return;
+    }
+    const actor = await resolveRequestActor(req);
+    if (!canActorAccessJob(job, actor.user.email, actor.user.isAuthenticated, actor.authorized)) {
+      res.status(403).json({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' });
+      return;
+    }
+    if (!job.r2OutputKey || (job.expiresAt && isShareExpired(job.expiresAt))) {
+      res.status(404).json({ error: 'Berkas hasil konversi sudah tidak tersedia atau telah melewati retensi 3 jam.' });
+      return;
+    }
+
+    const token = generateUrlSafeShareToken(16);
+    const revokeToken = generateUrlSafeShareToken(16);
+    const safeFileName = sanitizeShareFileName(
+      `${job.inputFileName.replace(/\.[^/.]+$/, '')}.${job.targetFormat}`,
+      job.targetFormat
+    );
+    const spec = getFormatSpec(job.targetFormat);
+    const mimeType = spec?.mimeType || 'application/octet-stream';
+    const now = new Date();
+    const createdAt = now.toISOString();
+    const expiresAt = job.expiresAt || new Date(now.getTime() + TEMP_FILE_RETENTION_MS).toISOString();
+    const sampleBytes = Buffer.from(
+      `VZ Convert Preview Artifact\nJob ID: ${job.id}\nFile: ${safeFileName}\nR2 Key: ${job.r2OutputKey}\n`,
+      'utf8'
+    );
+
+    const entry: LocalShareStoreEntry = {
+      token,
+      jobId: job.id,
+      actorEmail: actor.user.email,
+      fileName: safeFileName,
+      sourceFormat: job.sourceFormat,
+      targetFormat: job.targetFormat,
+      mimeType,
+      sizeBytes: job.outputBytes || sampleBytes.byteLength,
+      sha256: crypto.createHash('sha256').update(sampleBytes).digest('hex'),
+      r2Key: job.r2OutputKey,
+      revokeHash: sha256HexNode(revokeToken),
+      downloadsCount: 0,
+      retentionSeconds: TEMP_RETENTION_SECONDS,
+      createdAt,
+      expiresAt,
+      bytes: sampleBytes,
+    };
+    shareStore.set(token, entry);
+    res.status(201).json({ share: formatShareResponse(entry, req, revokeToken) });
+  });
+
+  app.get('/api/v1/shares/:token', (req, res) => {
+    purgeExpiredShares();
+    const token = req.params.token;
+    if (!isValidShareToken(token)) {
+      res.status(404).json({
+        error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.',
+        expired: true,
+      });
+      return;
+    }
+    const entry = shareStore.get(token);
+    if (!entry || isShareExpired(entry.expiresAt)) {
+      shareStore.delete(token);
+      res.status(404).json({
+        error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.',
+        expired: true,
+      });
+      return;
+    }
+    res.json({ share: formatShareResponse(entry, req) });
+  });
+
+  app.get('/api/v1/shares/:token/download', (req, res) => {
+    purgeExpiredShares();
+    const token = req.params.token;
+    const entry = isValidShareToken(token) ? shareStore.get(token) : undefined;
+    if (!entry || isShareExpired(entry.expiresAt)) {
+      shareStore.delete(token);
+      res.status(404).json({
+        error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.',
+        expired: true,
+      });
+      return;
+    }
+    entry.downloadsCount += 1;
+    const safeFileName = sanitizeShareFileName(entry.fileName);
+    res.setHeader('Content-Type', entry.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(entry.bytes);
+  });
+
+  app.delete('/api/v1/shares/:token', async (req, res) => {
+    purgeExpiredShares();
+    const token = req.params.token;
+    const entry = isValidShareToken(token) ? shareStore.get(token) : undefined;
+    if (!entry) {
+      res.status(404).json({ error: 'Tautan berbagi tidak ditemukan atau sudah terhapus.' });
+      return;
+    }
+    const providedRevoke = typeof req.headers['x-vz-revoke-token'] === 'string' ? req.headers['x-vz-revoke-token'] : '';
+    let authorized = false;
+    if (providedRevoke) {
+      authorized = await timingSafeStringEqual(entry.revokeHash, sha256HexNode(providedRevoke.trim()));
+    }
+    if (!authorized) {
+      const actor = await resolveRequestActor(req);
+      if (actor.authorized) {
+        authorized = true;
+      } else if (
+        actor.user.isAuthenticated &&
+        actor.user.email &&
+        entry.actorEmail &&
+        entry.actorEmail.toLowerCase() === actor.user.email.toLowerCase()
+      ) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      res.status(403).json({ error: 'Akses ditolak (403). Anda tidak berwenang mencabut tautan berbagi ini.' });
+      return;
+    }
+    shareStore.delete(token);
+    res.json({ deleted: true, token });
+  });
+
   // ── Vite Middleware (Dev) or Static Dist + Dynamic SEO (Prod) ──────────
+  const resolveShareRouteStatus = (pathname: string): { status: number; titleOverride: string | null } => {
+    const tok = extractShareTokenFromPath(pathname);
+    if (!tok) return { status: 200, titleOverride: null };
+    purgeExpiredShares();
+    const entry = isValidShareToken(tok) ? shareStore.get(tok) : undefined;
+    if (!entry || isShareExpired(entry.expiresAt)) {
+      return {
+        status: 404,
+        titleOverride: '404 — Tautan Berbagi Kedaluwarsa atau Tidak Ditemukan · VZ Convert',
+      };
+    }
+    return {
+      status: 200,
+      titleOverride: `Unduh ${entry.fileName} · Tautan Sementara 3 Jam · VZ Convert`,
+    };
+  };
+
   if (!IS_PROD) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -952,11 +1274,18 @@ async function startServer() {
 
     app.use('*', async (req, res, next) => {
       try {
+        const cleanPath = req.originalUrl.split('?')[0];
+        const shareMeta = resolveShareRouteStatus(cleanPath);
         const templatePath = path.resolve(process.cwd(), 'index.html');
         let html = fs.readFileSync(templatePath, 'utf-8');
-        html = injectDynamicSeoIntoHtml(html, req.originalUrl.split('?')[0]);
+        html = injectDynamicSeoIntoHtml(html, cleanPath);
+        if (shareMeta.titleOverride) {
+          html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(shareMeta.titleOverride)}</title>`);
+          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+          res.setHeader('Cache-Control', 'no-store');
+        }
         html = await vite.transformIndexHtml(req.originalUrl, html);
-        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(html);
+        res.status(shareMeta.status).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(html);
       } catch (err) {
         vite.ssrFixStacktrace(err as Error);
         next(err);
@@ -966,9 +1295,16 @@ async function startServer() {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir, { index: false }));
     app.use('*', (req, res) => {
+      const cleanPath = req.originalUrl.split('?')[0];
+      const shareMeta = resolveShareRouteStatus(cleanPath);
       const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8');
-      const finalHtml = injectDynamicSeoIntoHtml(indexHtml, req.originalUrl.split('?')[0]);
-      res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(finalHtml);
+      let finalHtml = injectDynamicSeoIntoHtml(indexHtml, cleanPath);
+      if (shareMeta.titleOverride) {
+        finalHtml = finalHtml.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(shareMeta.titleOverride)}</title>`);
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      res.status(shareMeta.status).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(finalHtml);
     });
   }
 

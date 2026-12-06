@@ -23,6 +23,7 @@ import type {
   FfmpegRoutingMode,
   OcrLanguageCode,
   ServerConversionJob,
+  ShareLinkRecord,
 } from '../src/types/converter';
 import {
   buildSafeTempR2OutputKey,
@@ -38,6 +39,19 @@ import {
   resolveQuotaPolicy,
   validateFileAgainstQuota,
 } from '../src/utils/quotaConfig';
+import {
+  buildShareR2ObjectKey,
+  buildShareUrls,
+  DEFAULT_R2_CDN_DOMAIN,
+  DEFAULT_SHARE_TTL_SECONDS,
+  extractShareTokenFromPath,
+  generateUrlSafeShareToken,
+  isShareExpired,
+  isValidShareToken,
+  MAX_BROWSER_SHARE_UPLOAD_BYTES,
+  normalizeR2CdnBaseUrl,
+  sanitizeShareFileName,
+} from '../src/utils/shareLinkConfig';
 import {
   buildFfmpegRoutingSnapshot,
   createInitialRouterState,
@@ -69,7 +83,8 @@ interface KVNamespaceLike {
 }
 
 interface R2BucketLike {
-  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; size: number } | null>;
+  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; body?: ReadableStream<Uint8Array> | null; size: number } | null>;
+  head?(key: string): Promise<{ size: number; uploaded: Date } | null>;
   put(key: string, value: ArrayBuffer | Uint8Array | string, opts?: Record<string, unknown>): Promise<unknown>;
   list?(opts?: { prefix?: string; cursor?: string }): Promise<{ objects: Array<{ key: string; uploaded: Date }>; truncated: boolean; cursor?: string }>;
   delete?(keys: string | string[]): Promise<void>;
@@ -97,6 +112,7 @@ export interface CfConvertEnv {
   ASSET_CONTAINER?: DurableObjectNamespaceLike;
   MEDIA_CONTAINER?: DurableObjectNamespaceLike;
   APP_URL?: string;
+  R2_CDN_URL?: string;
   AUTH0_DOMAIN?: string;
   AUTH0_CLIENT_ID?: string;
   AUTH0_AUDIENCE?: string;
@@ -377,6 +393,23 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
       details TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS shared_files (
+      token TEXT PRIMARY KEY,
+      job_id TEXT,
+      actor_email TEXT,
+      file_name TEXT NOT NULL,
+      source_format TEXT,
+      target_format TEXT,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      sha256 TEXT,
+      r2_key TEXT NOT NULL,
+      revoke_hash TEXT NOT NULL,
+      downloads_count INTEGER NOT NULL DEFAULT 0,
+      retention_seconds INTEGER NOT NULL DEFAULT 10800,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `);
   // Non-fatal schema migration for databases provisioned before ocr/expires columns existed
   for (const alterSql of [
@@ -393,6 +426,91 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
   ddlInitialized = true;
 }
 
+async function sha256HexString(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function mapDbRowToShareRecord(
+  row: Record<string, unknown>,
+  env: CfConvertEnv,
+  requestOrigin: string,
+  includeRevokeToken?: string
+): ShareLinkRecord {
+  const token = String(row.token);
+  const r2Key = String(row.r2_key);
+  const cdnBase = normalizeR2CdnBaseUrl(env.R2_CDN_URL);
+  const cdnDomain = new URL(cdnBase).hostname || DEFAULT_R2_CDN_DOMAIN;
+  const appOrigin = (env.APP_URL || requestOrigin || 'https://convert.vz.gay').replace(/\/+$/, '');
+  const urls = buildShareUrls({
+    appOrigin,
+    r2CdnUrl: cdnBase,
+    token,
+    r2Key,
+  });
+  return {
+    token,
+    fileName: String(row.file_name),
+    sourceFormat: row.source_format ? String(row.source_format) : null,
+    targetFormat: row.target_format ? String(row.target_format) : null,
+    mimeType: String(row.mime_type || 'application/octet-stream'),
+    sizeBytes: Number(row.size_bytes || 0),
+    sha256: row.sha256 ? String(row.sha256) : null,
+    r2Key,
+    shareUrl: urls.shareUrl,
+    downloadUrl: urls.downloadUrl,
+    cdnDirectUrl: urls.cdnDirectUrl,
+    cdnEnabled: true,
+    cdnDomain,
+    downloadsCount: Number(row.downloads_count || 0),
+    retentionSeconds: Number(row.retention_seconds || DEFAULT_SHARE_TTL_SECONDS),
+    createdAt: String(row.created_at),
+    expiresAt: String(row.expires_at),
+    ...(includeRevokeToken ? { revokeToken: includeRevokeToken } : {}),
+  };
+}
+
+async function resolveActiveShareRow(
+  env: CfConvertEnv,
+  token: string
+): Promise<Record<string, unknown> | null> {
+  if (!isValidShareToken(token)) return null;
+  await ensureD1Schema(env.CONVERT_DB);
+  const row = await env.CONVERT_DB.prepare('SELECT * FROM shared_files WHERE token = ?')
+    .bind(token)
+    .first();
+  if (!row) return null;
+
+  const r2Key = String(row.r2_key || '');
+  const expired = isShareExpired(String(row.expires_at || ''));
+  let fileMissing = false;
+  if (!expired && env.CONVERT_TEMP_R2) {
+    if (env.CONVERT_TEMP_R2.head) {
+      const head = await env.CONVERT_TEMP_R2.head(r2Key);
+      fileMissing = !head;
+    } else {
+      const obj = await env.CONVERT_TEMP_R2.get(r2Key);
+      fileMissing = !obj;
+    }
+  }
+
+  if (expired || fileMissing) {
+    await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE token = ?').bind(token).run();
+    if (expired && r2Key.startsWith('temp/shares/') && env.CONVERT_TEMP_R2?.delete) {
+      try {
+        await env.CONVERT_TEMP_R2.delete(r2Key);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    return null;
+  }
+
+  return row;
+}
+
 function buildSecurityHeaders(origin: string | null, includeCors = true): Headers {
   const headers = new Headers({
     'X-Content-Type-Options': 'nosniff',
@@ -407,7 +525,7 @@ function buildSecurityHeaders(origin: string | null, includeCors = true): Header
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     headers.set(
       'Access-Control-Allow-Headers',
-      'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode'
+      'Authorization, Content-Type, X-VZ-Source-App, X-VZ-Signature, X-VZ-Admin-Secret, X-VZ-FFmpeg-Mode, X-VZ-File-Name, X-VZ-Source-Format, X-VZ-Target-Format, X-VZ-SHA256, X-VZ-Revoke-Token'
     );
   }
   return headers;
@@ -795,6 +913,7 @@ export default {
             cronRetentionCleanup: `*/15 * * * * (auto-purge R2 temp > ${retentionMinutes}m)`,
             serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
           },
+          r2CdnDomain: new URL(normalizeR2CdnBaseUrl(env.R2_CDN_URL)).hostname,
           auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
           auth0Configured: Boolean(env.AUTH0_DOMAIN),
         },
@@ -1316,13 +1435,360 @@ export default {
       return jsonResponse({ ok: true, jobId: payload.jobId }, 200, origin);
     }
 
+    // ── Temporary 3-Hour Share Links (Upload, Job Share, Inspect, Download, Revoke) ──
+    if (url.pathname === '/api/v1/shares' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(env.CONVERT_KV, `share:${getClientIp(request)}`, 30, 60);
+      if (!allowedRate) {
+        return jsonResponse({ error: 'Batas unggah tautan berbagi tercapai. Coba lagi sebentar.' }, 429, origin);
+      }
+
+      const contentLength = Number(request.headers.get('Content-Length') || '0');
+      if (Number.isFinite(contentLength) && contentLength > MAX_BROWSER_SHARE_UPLOAD_BYTES) {
+        return jsonResponse(
+          { error: 'Ukuran berkas untuk tautan berbagi langsung melebihi batas 25 MB.' },
+          413,
+          origin
+        );
+      }
+
+      const rawBytes = new Uint8Array(await request.arrayBuffer());
+      if (rawBytes.byteLength === 0) {
+        return jsonResponse({ error: 'Berkas kosong tidak dapat dibagikan.' }, 400, origin);
+      }
+      if (rawBytes.byteLength > MAX_BROWSER_SHARE_UPLOAD_BYTES) {
+        return jsonResponse(
+          { error: 'Ukuran berkas untuk tautan berbagi langsung melebihi batas 25 MB.' },
+          413,
+          origin
+        );
+      }
+
+      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
+        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: env.AUTH0_AUDIENCE,
+        adminEmails: env.ADMIN_EMAILS,
+        allowLocalDevFallback: false,
+      });
+
+      const rawFileNameHeader = request.headers.get('X-VZ-File-Name') || 'vz-converted.bin';
+      let decodedName = rawFileNameHeader;
+      try {
+        decodedName = decodeURIComponent(rawFileNameHeader);
+      } catch {
+        decodedName = rawFileNameHeader;
+      }
+      const targetFormat = normalizeExtension(request.headers.get('X-VZ-Target-Format') || '');
+      const sourceFormat = normalizeExtension(request.headers.get('X-VZ-Source-Format') || '');
+      const safeFileName = sanitizeShareFileName(decodedName, targetFormat || 'bin');
+      const policy = resolveQuotaPolicy({
+        MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
+        MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
+        MAX_MB_ARCHIVE_SSO: env.MAX_MB_ARCHIVE_SSO,
+        MAX_MB_MEDIA_SSO: env.MAX_MB_MEDIA_SSO,
+        GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
+      });
+      const quotaCheck = validateFileAgainstQuota(safeFileName, rawBytes.byteLength, session.isAuthenticated, policy);
+      if (!quotaCheck.allowed) {
+        return jsonResponse({ error: quotaCheck.reasonId }, 413, origin);
+      }
+
+      const token = generateUrlSafeShareToken(16);
+      const revokeToken = generateUrlSafeShareToken(16);
+      const revokeHash = await sha256HexString(revokeToken);
+      const r2Key = buildShareR2ObjectKey(token, safeFileName);
+      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_SHARE_TTL_SECONDS));
+      const now = new Date();
+      const createdAt = now.toISOString();
+      const expiresAt = new Date(now.getTime() + retentionSeconds * 1000).toISOString();
+      const mimeType = (request.headers.get('Content-Type') || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+      const providedSha = (request.headers.get('X-VZ-SHA256') || '').trim();
+      const sha256 = /^[a-f0-9]{64}$/i.test(providedSha) ? providedSha.toLowerCase() : null;
+
+      await env.CONVERT_TEMP_R2.put(r2Key, rawBytes, {
+        httpMetadata: {
+          contentType: mimeType,
+          contentDisposition: `attachment; filename="${safeFileName}"`,
+          cacheControl: 'public, max-age=300',
+        },
+        customMetadata: {
+          shareToken: token,
+          fileName: safeFileName,
+          expiresAt,
+        },
+      });
+
+      await ensureD1Schema(env.CONVERT_DB);
+      await env.CONVERT_DB.prepare(
+        `INSERT INTO shared_files
+         (token, job_id, actor_email, file_name, source_format, target_format, mime_type, size_bytes, sha256, r2_key, revoke_hash, downloads_count, retention_seconds, created_at, expires_at)
+         VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      )
+        .bind(
+          token,
+          session.email,
+          safeFileName,
+          sourceFormat || null,
+          targetFormat || null,
+          mimeType,
+          rawBytes.byteLength,
+          sha256,
+          r2Key,
+          revokeHash,
+          retentionSeconds,
+          createdAt,
+          expiresAt
+        )
+        .run();
+
+      const share = mapDbRowToShareRecord(
+        {
+          token,
+          file_name: safeFileName,
+          source_format: sourceFormat || null,
+          target_format: targetFormat || null,
+          mime_type: mimeType,
+          size_bytes: rawBytes.byteLength,
+          sha256,
+          r2_key: r2Key,
+          downloads_count: 0,
+          retention_seconds: retentionSeconds,
+          created_at: createdAt,
+          expires_at: expiresAt,
+        },
+        env,
+        url.origin,
+        revokeToken
+      );
+      return jsonResponse({ share }, 201, origin);
+    }
+
+    const shareFromJobMatch = url.pathname.match(/^\/api\/v1\/shares\/from-job\/([a-zA-Z0-9_-]{4,64})$/);
+    if (shareFromJobMatch && request.method === 'POST') {
+      const jobId = shareFromJobMatch[1];
+      await ensureD1Schema(env.CONVERT_DB);
+      const jobRow = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jobId).first();
+      if (!jobRow) {
+        return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
+      }
+      const job = mapDbRowToJob(jobRow);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      if (!canActorAccessJob(job, adminCheck.user.email, adminCheck.user.isAuthenticated, adminCheck.authorized)) {
+        return jsonResponse({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' }, 403, origin);
+      }
+      if (!job.r2OutputKey || (job.expiresAt && isShareExpired(job.expiresAt))) {
+        return jsonResponse({ error: 'Berkas hasil konversi sudah tidak tersedia atau telah melewati retensi 3 jam.' }, 404, origin);
+      }
+      const safeKey = sanitizeR2ObjectKey(job.r2OutputKey);
+      if (!safeKey) {
+        return jsonResponse({ error: 'Kunci berkas R2 tidak valid.' }, 400, origin);
+      }
+      let sizeBytes = job.outputBytes || 0;
+      if (env.CONVERT_TEMP_R2?.head) {
+        const head = await env.CONVERT_TEMP_R2.head(safeKey);
+        if (!head) {
+          return jsonResponse({ error: 'Berkas hasil konversi tidak ditemukan di penyimpanan R2 (404).' }, 404, origin);
+        }
+        sizeBytes = head.size;
+      }
+
+      const token = generateUrlSafeShareToken(16);
+      const revokeToken = generateUrlSafeShareToken(16);
+      const revokeHash = await sha256HexString(revokeToken);
+      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_SHARE_TTL_SECONDS));
+      const now = new Date();
+      const createdAt = now.toISOString();
+      const fallbackExpires = new Date(now.getTime() + retentionSeconds * 1000).toISOString();
+      const expiresAt = job.expiresAt || fallbackExpires;
+      const safeFileName = sanitizeShareFileName(
+        `${job.inputFileName.replace(/\.[^/.]+$/, '')}.${job.targetFormat}`,
+        job.targetFormat
+      );
+      const spec = getFormatSpec(job.targetFormat);
+      const mimeType = spec?.mimeType || 'application/octet-stream';
+
+      await env.CONVERT_DB.prepare(
+        `INSERT INTO shared_files
+         (token, job_id, actor_email, file_name, source_format, target_format, mime_type, size_bytes, sha256, r2_key, revoke_hash, downloads_count, retention_seconds, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?)`
+      )
+        .bind(
+          token,
+          job.id,
+          adminCheck.user.email,
+          safeFileName,
+          job.sourceFormat,
+          job.targetFormat,
+          mimeType,
+          sizeBytes,
+          safeKey,
+          revokeHash,
+          retentionSeconds,
+          createdAt,
+          expiresAt
+        )
+        .run();
+
+      const share = mapDbRowToShareRecord(
+        {
+          token,
+          file_name: safeFileName,
+          source_format: job.sourceFormat,
+          target_format: job.targetFormat,
+          mime_type: mimeType,
+          size_bytes: sizeBytes,
+          sha256: null,
+          r2_key: safeKey,
+          downloads_count: 0,
+          retention_seconds: retentionSeconds,
+          created_at: createdAt,
+          expires_at: expiresAt,
+        },
+        env,
+        url.origin,
+        revokeToken
+      );
+      return jsonResponse({ share }, 201, origin);
+    }
+
+    const shareDownloadMatch = url.pathname.match(/^\/api\/v1\/shares\/([A-Za-z0-9_-]{12,48})\/download$/);
+    if (shareDownloadMatch && request.method === 'GET') {
+      const token = shareDownloadMatch[1];
+      const row = await resolveActiveShareRow(env, token);
+      if (!row) {
+        return jsonResponse(
+          { error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.', expired: true },
+          404,
+          origin
+        );
+      }
+      const r2Key = String(row.r2_key);
+      const obj = await env.CONVERT_TEMP_R2.get(r2Key);
+      if (!obj) {
+        await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE token = ?').bind(token).run();
+        return jsonResponse(
+          { error: 'Berkas tidak ditemukan di server (sudah terhapus otomatis setelah 3 jam).', expired: true },
+          404,
+          origin
+        );
+      }
+
+      await env.CONVERT_DB.prepare('UPDATE shared_files SET downloads_count = downloads_count + 1 WHERE token = ?')
+        .bind(token)
+        .run();
+
+      const safeFileName = sanitizeShareFileName(String(row.file_name));
+      const headers = buildSecurityHeaders(origin, true);
+      headers.set('Content-Type', String(row.mime_type || 'application/octet-stream'));
+      headers.set('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+      headers.set('Cache-Control', 'private, no-store');
+      const payloadBody = obj.body ?? (await obj.arrayBuffer());
+      return new Response(payloadBody, { status: 200, headers });
+    }
+
+    const shareItemMatch = url.pathname.match(/^\/api\/v1\/shares\/([A-Za-z0-9_-]{12,48})$/);
+    if (shareItemMatch && (request.method === 'GET' || request.method === 'DELETE')) {
+      const token = shareItemMatch[1];
+      if (request.method === 'GET') {
+        const row = await resolveActiveShareRow(env, token);
+        if (!row) {
+          return jsonResponse(
+            { error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.', expired: true },
+            404,
+            origin
+          );
+        }
+        return jsonResponse({ share: mapDbRowToShareRecord(row, env, url.origin) }, 200, origin);
+      }
+
+      await ensureD1Schema(env.CONVERT_DB);
+      const row = await env.CONVERT_DB.prepare('SELECT * FROM shared_files WHERE token = ?').bind(token).first();
+      if (!row) {
+        return jsonResponse({ error: 'Tautan berbagi tidak ditemukan atau sudah terhapus.' }, 404, origin);
+      }
+      const providedRevoke = request.headers.get('X-VZ-Revoke-Token') || '';
+      let authorized = false;
+      if (providedRevoke) {
+        const providedHash = await sha256HexString(providedRevoke.trim());
+        authorized = await timingSafeStringEqual(String(row.revoke_hash || ''), providedHash);
+      }
+      if (!authorized) {
+        const adminCheck = await verifyAdminAccess({
+          authHeader: request.headers.get('Authorization'),
+          adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+          expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+          authOptions: {
+            auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+            auth0Audience: env.AUTH0_AUDIENCE,
+            adminEmails: env.ADMIN_EMAILS,
+            allowLocalDevFallback: false,
+          },
+        });
+        if (adminCheck.authorized) {
+          authorized = true;
+        } else if (
+          adminCheck.user.isAuthenticated &&
+          adminCheck.user.email &&
+          row.actor_email &&
+          String(row.actor_email).toLowerCase() === adminCheck.user.email.toLowerCase()
+        ) {
+          authorized = true;
+        }
+      }
+      if (!authorized) {
+        return jsonResponse({ error: 'Akses ditolak (403). Anda tidak berwenang mencabut tautan berbagi ini.' }, 403, origin);
+      }
+
+      await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE token = ?').bind(token).run();
+      const r2Key = String(row.r2_key || '');
+      if (r2Key.startsWith('temp/shares/') && env.CONVERT_TEMP_R2?.delete) {
+        try {
+          await env.CONVERT_TEMP_R2.delete(r2Key);
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+      return jsonResponse({ deleted: true, token }, 200, origin);
+    }
+
     // Serve Vite SPA assets & apply Cloudflare HTMLRewriter for dynamic format-pair SEO (`/<src>-ke-<tgt>`)
+    // Also enforce true HTTP 404 status on `/s/<token>` when a share link is expired or deleted!
+    const sharePathToken = extractShareTokenFromPath(url.pathname);
+    let sharePathStatus: number | null = null;
+    let sharePageTitle: string | null = null;
+    if (sharePathToken) {
+      const activeShare = await resolveActiveShareRow(env, sharePathToken);
+      if (!activeShare) {
+        sharePathStatus = 404;
+        sharePageTitle = '404 — Tautan Berbagi Kedaluwarsa atau Tidak Ditemukan · VZ Convert';
+      } else {
+        sharePathStatus = 200;
+        sharePageTitle = `Unduh ${String(activeShare.file_name)} · Tautan Sementara 3 Jam · VZ Convert`;
+      }
+    }
+
     const assetResponse = await env.ASSETS.fetch(request);
     const contentType = assetResponse.headers.get('Content-Type') || '';
     let finalResponse = assetResponse;
 
     if (contentType.includes('text/html')) {
       const seo = resolveDynamicSeoMeta(url.pathname);
+      const effectiveTitle = sharePageTitle || seo.title;
+      const effectiveDesc = sharePathToken
+        ? sharePathStatus === 404
+          ? 'Berkas sementara telah dihapus otomatis setelah retensi 3 jam atau tautan tidak ditemukan.'
+          : 'Unduh berkas hasil konversi sementara melalui VZ Convert (convert.vz.gay) · otomatis terhapus dalam 3 jam.'
+        : seo.description;
       const HTMLRewriterCtor = (globalThis as unknown as {
         HTMLRewriter?: new () => {
           on(selector: string, handlers: Record<string, (el: { setInnerContent(s: string): void; setAttribute(k: string, v: string): void }) => void>): unknown;
@@ -1333,22 +1799,22 @@ export default {
         const rewriter = new HTMLRewriterCtor();
         rewriter.on('title', {
           element(el) {
-            el.setInnerContent(seo.title);
+            el.setInnerContent(effectiveTitle);
           },
         });
         rewriter.on('meta[name="description"]', {
           element(el) {
-            el.setAttribute('content', seo.description);
+            el.setAttribute('content', effectiveDesc);
           },
         });
         rewriter.on('meta[property="og:title"]', {
           element(el) {
-            el.setAttribute('content', seo.title);
+            el.setAttribute('content', effectiveTitle);
           },
         });
         rewriter.on('meta[property="og:description"]', {
           element(el) {
-            el.setAttribute('content', seo.description);
+            el.setAttribute('content', effectiveDesc);
           },
         });
         finalResponse = rewriter.transform(assetResponse);
@@ -1360,9 +1826,13 @@ export default {
     securedHeaders.set('Referrer-Policy', 'strict-origin-when-cross-origin');
     securedHeaders.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     securedHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    if (sharePathToken) {
+      securedHeaders.set('X-Robots-Tag', 'noindex, nofollow');
+      securedHeaders.set('Cache-Control', 'no-store');
+    }
     return new Response(finalResponse.body, {
-      status: finalResponse.status,
-      statusText: finalResponse.statusText,
+      status: sharePathStatus ?? finalResponse.status,
+      statusText: sharePathStatus === 404 ? 'Not Found' : finalResponse.statusText,
       headers: securedHeaders,
     });
   },
@@ -1594,13 +2064,17 @@ export default {
 
     if (env.CONVERT_DB) {
       await ensureD1Schema(env.CONVERT_DB);
+      const nowIso = new Date().toISOString();
       const cutoffIso = new Date(cutoffMs).toISOString();
       await env.CONVERT_DB.prepare(
         `UPDATE conversion_jobs
          SET r2_output_key = NULL, updated_at = ?
          WHERE r2_output_key IS NOT NULL AND created_at < ?`
       )
-        .bind(new Date().toISOString(), cutoffIso)
+        .bind(nowIso, cutoffIso)
+        .run();
+      await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE expires_at <= ?')
+        .bind(nowIso)
         .run();
     }
   },

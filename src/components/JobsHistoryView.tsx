@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { RefreshCw, Search, Trash2 } from 'lucide-react';
+import { RefreshCw, Search, Share2, Trash2 } from 'lucide-react';
 import { COPY } from '../data/i18n';
 import type { Language, ServerConversionJob } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
@@ -10,6 +10,7 @@ interface JobsHistoryViewProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onDeleteJob: (id: string) => Promise<void>;
+  onShareJob: (jobId: string) => Promise<void>;
 }
 
 export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
@@ -18,6 +19,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
   loading,
   onRefresh,
   onDeleteJob,
+  onShareJob,
 }) => {
   const t = COPY[lang];
   const [sourceFilter, setSourceFilter] = useState<string>('all');
@@ -187,14 +189,27 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onDeleteJob(job.id)}
-                        aria-label={`Hapus catatan ${job.id}`}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1">
+                        {job.status === 'completed' && job.r2OutputKey ? (
+                          <button
+                            type="button"
+                            onClick={() => onShareJob(job.id)}
+                            aria-label={`Bagikan tautan ${job.id}`}
+                            title={lang === 'id' ? 'Bagikan tautan sementara (3 jam)' : 'Share temporary link (3 hours)'}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#2563EB] hover:bg-blue-50 dark:hover:text-blue-400 dark:hover:bg-blue-500/10 cursor-pointer"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => onDeleteJob(job.id)}
+                          aria-label={`Hapus catatan ${job.id}`}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))

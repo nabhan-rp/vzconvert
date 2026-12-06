@@ -333,6 +333,46 @@ test('Security regression: blocks private/metadata HTTPS URLs, neutralizes filen
   assert.equal(noExpResult.isAuthenticated, false);
 });
 
+test('3-Hour Share Links build confined R2 keys, custom CDN URLs (convert.vz.cdn.jajanserver.biz.id), and strict expiry checks', async () => {
+  const {
+    buildShareR2ObjectKey,
+    buildShareUrls,
+    DEFAULT_R2_CDN_DOMAIN,
+    extractShareTokenFromPath,
+    isShareExpired,
+    normalizeR2CdnBaseUrl,
+  } = await import('./shareLinkConfig');
+
+  assert.equal(normalizeR2CdnBaseUrl(undefined), `https://${DEFAULT_R2_CDN_DOMAIN}`);
+  assert.equal(normalizeR2CdnBaseUrl('convert.vz.cdn.jajanserver.biz.id/'), 'https://convert.vz.cdn.jajanserver.biz.id');
+  assert.equal(normalizeR2CdnBaseUrl('http://127.0.0.1:9000'), `https://${DEFAULT_R2_CDN_DOMAIN}`);
+
+  const safeKey = buildShareR2ObjectKey('AbCdEf1234567890', '../../evil/report final.pdf');
+  assert.equal(safeKey, 'temp/shares/AbCdEf1234567890/report_final.pdf');
+  assert.equal(safeKey.includes('..'), false);
+
+  const urls = buildShareUrls({
+    appOrigin: 'https://convert.vz.gay',
+    r2CdnUrl: 'https://convert.vz.cdn.jajanserver.biz.id',
+    token: 'AbCdEf1234567890',
+    r2Key: safeKey,
+  });
+  assert.equal(urls.shareUrl, 'https://convert.vz.gay/s/AbCdEf1234567890');
+  assert.equal(urls.downloadUrl, 'https://convert.vz.gay/api/v1/shares/AbCdEf1234567890/download');
+  assert.equal(
+    urls.cdnDirectUrl,
+    'https://convert.vz.cdn.jajanserver.biz.id/temp/shares/AbCdEf1234567890/report_final.pdf'
+  );
+
+  assert.equal(extractShareTokenFromPath('/s/AbCdEf1234567890'), 'AbCdEf1234567890');
+  assert.equal(extractShareTokenFromPath('/docx-ke-pdf'), null);
+
+  const now = 1_770_000_000_000;
+  assert.equal(isShareExpired(new Date(now + 10_800_000).toISOString(), now), false);
+  assert.equal(isShareExpired(new Date(now - 1000).toISOString(), now), true);
+});
+
+
 
 
 
