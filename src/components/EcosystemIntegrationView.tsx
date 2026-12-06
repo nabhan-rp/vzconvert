@@ -180,6 +180,96 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
         </div>
       </section>
 
+      {/* 4-Tier Modular Execution Architecture (Zero-Pill Flat Table) */}
+      <section className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-[#232732] flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
+              {lang === 'id' ? 'Arsitektur Eksekusi Modular 4-Tier (Scale-to-Zero)' : '4-Tier Modular Execution Architecture (Scale-to-Zero)'}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'id'
+                ? 'Pemisahan workload harian ringan dari container niche berat menjaga biaya idle tetap $0 dan waktu respon tetap cepat.'
+                : 'Separating everyday lightweight conversions from heavy niche containers keeps idle cost at $0 and response latency low.'}
+            </p>
+          </div>
+          <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {capabilities?.totalFormats ?? 245} format · 4 tier
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1218] text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                <th className="py-2.5 px-5">{lang === 'id' ? 'Tier & Jalur' : 'Tier & Route'}</th>
+                <th className="py-2.5 px-4">{lang === 'id' ? 'Profil Resource' : 'Resource Profile'}</th>
+                <th className="py-2.5 px-4">{lang === 'id' ? 'Engine & Cakupan Format' : 'Engines & Format Coverage'}</th>
+                <th className="py-2.5 px-5 text-right">{lang === 'id' ? 'Siklus Hidup' : 'Lifecycle'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-[#232732]">
+              <tr className="hover:bg-slate-50/70 dark:hover:bg-[#171B23]">
+                <td className="py-3 px-5 whitespace-nowrap font-medium text-slate-900 dark:text-slate-100">
+                  Tier 1 · Browser / Edge
+                </td>
+                <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  WASM Lokal · ≤ {capabilities?.tiers.tier1EdgeWasm.maxInputMb ?? 32} MB
+                </td>
+                <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                  DOCX, PDF, PPTX, XLSX, CSV/JSON/YAML, PNG/JPG/WebP/SVG, EPUB, Paket .vz*
+                </td>
+                <td className="py-3 px-5 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                  Zero-Upload · Instan
+                </td>
+              </tr>
+              <tr className="hover:bg-slate-50/70 dark:hover:bg-[#171B23]">
+                <td className="py-3 px-5 whitespace-nowrap font-medium text-slate-900 dark:text-slate-100">
+                  Tier 2 · Office &amp; Asset Slim
+                </td>
+                <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  basic (1 GiB) · lite (256 MiB)
+                </td>
+                <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                  LibreOffice nogui, Tesseract OCR (5 bahasa), Pandoc, DjVu · ImageMagick, LibRaw, HEIC/JXL, librsvg2, fontforge-nox, 39 Arsip
+                </td>
+                <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  Sleep 1m · R2 3 jam
+                </td>
+              </tr>
+              <tr className="hover:bg-slate-50/70 dark:hover:bg-[#171B23]">
+                <td className="py-3 px-5 whitespace-nowrap font-medium text-slate-900 dark:text-slate-100">
+                  Tier 3 · Media Video &amp; Audio
+                </td>
+                <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  standard-2 (6 GiB / 12 GB)
+                </td>
+                <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                  FFmpeg, SoX, FluidSynth (28 Video · 21 Audio) dengan auto-failover Hybrid Azure + Circuit Breaker 5 menit
+                </td>
+                <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  Sleep 1m · R2 3 jam
+                </td>
+              </tr>
+              <tr className="hover:bg-slate-50/70 dark:hover:bg-[#171B23]">
+                <td className="py-3 px-5 whitespace-nowrap font-medium text-[#2563EB] dark:text-blue-400">
+                  Tier 4 · Specialized Niche
+                </td>
+                <td className="py-3 px-4 font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                  {capabilities?.tiers.tier4SpecializedNiche?.instanceType ?? 'standard-1 (1/2 vCPU · 4 GiB RAM · 8 GB Disk)'}
+                </td>
+                <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                  Calibre (MOBI, AZW3, LIT, LRF, PDB, CHM) · Inkscape (CDR, VSD, AI, EMF, WMF) · GNU LibreDWG + ezdxf/matplotlib (DWG, DXF, DGN)
+                </td>
+                <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  {capabilities?.tiers.tier4SpecializedNiche?.scaleToZero ?? 'sleep 1m · max_instances 2'}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Public REST v1 Endpoint Reference Table */}
       <section className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-[#232732] flex flex-wrap items-center justify-between gap-2">
@@ -343,6 +433,10 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
               <option value="heic">heic</option>
               <option value="mp4">mp4</option>
               <option value="epub">epub</option>
+              <option value="mobi">mobi (Tier 4 Niche)</option>
+              <option value="cdr">cdr (Tier 4 Niche)</option>
+              <option value="dwg">dwg (Tier 4 Niche)</option>
+              <option value="dxf">dxf (Tier 4 Niche)</option>
               <option value="tar.gz">tar.gz</option>
             </select>
           </label>
@@ -358,6 +452,9 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
             >
               <option value="docx">docx</option>
               <option value="pdf">pdf</option>
+              <option value="svg">svg</option>
+              <option value="dxf">dxf</option>
+              <option value="epub">epub</option>
               <option value="txt">txt</option>
               <option value="json">json</option>
               <option value="webp">webp</option>

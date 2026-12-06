@@ -4,9 +4,10 @@
  *  - default { fetch, queue, scheduled } : Static SPA + HTMLRewriter Dynamic SEO + REST v1 API + Queue consumer + Cron purge
  *  - ConverterRPC                        : Zero-latency Service Binding RPC for desk.vz.gay & builder.vz.gay
  *  - ConvertJobTrackerDO                 : Durable Object for real-time job status coordination
- *  - OfficeContainer                     : Cloudflare Container 1 (basic 1 GiB · sleep 1m · LibreOffice + OCR + Calibre)
- *  - AssetRawArchiveContainer            : Cloudflare Container 2 (lite 256 MiB · sleep 1m · ImageMagick + LibRaw + 7z/unar)
+ *  - OfficeContainer                     : Cloudflare Container 1 (basic 1 GiB · sleep 1m · LibreOffice + OCR + Pandoc)
+ *  - AssetRawArchiveContainer            : Cloudflare Container 2 (lite 256 MiB · sleep 1m · ImageMagick + LibRaw + librsvg2 + 7z/unar)
  *  - MediaFfmpegContainer                : Cloudflare Container 3 (standard-2 6 GiB · sleep 1m · FFmpeg + SoX + FluidSynth)
+ *  - SpecializedNicheContainer           : Cloudflare Container 4 (standard-1 4 GiB / 8 GB disk · sleep 1m · Calibre + Inkscape + GNU LibreDWG + ezdxf)
  */
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import {
@@ -111,6 +112,7 @@ export interface CfConvertEnv {
   OFFICE_CONTAINER?: DurableObjectNamespaceLike;
   ASSET_CONTAINER?: DurableObjectNamespaceLike;
   MEDIA_CONTAINER?: DurableObjectNamespaceLike;
+  NICHE_CONTAINER?: DurableObjectNamespaceLike;
   APP_URL?: string;
   R2_CDN_URL?: string;
   AUTH0_DOMAIN?: string;
@@ -844,6 +846,16 @@ export class MediaFfmpegContainer extends BaseVzContainer {
   readonly defaultPort = 8081;
 }
 
+/**
+ * Cloudflare Container 4 / Tier 4 (`instance_type = "standard-1"`, 1/2 vCPU, 4 GiB RAM, 8 GB Disk):
+ * Isolated scale-to-zero container for heavy niche formats ONLY:
+ * Calibre (Kindle/Legacy E-book), Inkscape (CDR/VSD/AI/EMF/WMF), GNU LibreDWG (DWG), and Python ezdxf+matplotlib (DXF).
+ * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER output is persisted to R2.
+ */
+export class SpecializedNicheContainer extends BaseVzContainer {
+  readonly defaultPort = 8083;
+}
+
 export default {
   async fetch(request: Request, env: CfConvertEnv): Promise<Response> {
     const url = new URL(request.url);
@@ -885,8 +897,8 @@ export default {
             tier2CfContainer: {
               enabled: true,
               engines: [
-                'OfficeContainer (basic 1 GiB · sleep 1m · LibreOffice + Tesseract OCR + Calibre)',
-                'AssetRawArchiveContainer (lite 256 MiB · sleep 1m · ImageMagick 180MiB + LibRaw + 7z/unar)',
+                'OfficeContainer (basic 1 GiB · sleep 1m · LibreOffice nogui + Tesseract OCR + Pandoc + DjVu)',
+                'AssetRawArchiveContainer (lite 256 MiB · sleep 1m · ImageMagick 180MiB + LibRaw + librsvg2 + fontforge-nox + 7z/unar)',
               ],
               ocrEngines: ['Tesseract OCR (ind+eng/jpn/ara/chi_sim)', 'OCRmyPDF Searchable Layer'],
               configured: Boolean(env.OFFICE_CONTAINER || env.ASSET_CONTAINER),
@@ -897,6 +909,17 @@ export default {
               provider: mediaUrl
                 ? `Hybrid CF standard-2 + External HTTP Worker (${mediaUrl.hostname})`
                 : 'Cloudflare Container Native (MediaFfmpegContainer · standard-2 · 1 vCPU / 6 GiB · sleep 1m)',
+            },
+            tier4SpecializedNiche: {
+              enabled: true,
+              configured: Boolean(env.NICHE_CONTAINER),
+              instanceType: 'standard-1 (1/2 vCPU · 4 GiB RAM · 8 GB Disk)',
+              scaleToZero: 'sleep 1m · max_instances 2',
+              engines: [
+                'Calibre (Kindle/Legacy E-book: MOBI, AZW3, LIT, LRF, PDB, CHM)',
+                'Inkscape (Proprietary Vector: CDR, VSD, AI, EMF, WMF)',
+                'GNU LibreDWG + Python ezdxf/matplotlib (CAD: DWG, DXF, DGN)',
+              ],
             },
             optionalCloudConvertApi: {
               configured: Boolean(env.CLOUDCONVERT_API_KEY),
@@ -2031,6 +2054,46 @@ export default {
             'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), updated_at = ? WHERE id = ?'
           )
             .bind('completed', persisted.r2OutputKey, persisted.outputBytes, new Date().toISOString(), job.jobId)
+            .run();
+        } else if (job.executionTier === 'cf_niche_container' && env.NICHE_CONTAINER) {
+          const poolName = 'niche-standard1-pool-1';
+          const nicheStub = env.NICHE_CONTAINER.get(env.NICHE_CONTAINER.idFromName(poolName));
+          const nicheRes = await nicheStub.fetch('http://container/convert', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-VZ-Internal-Container': '1',
+            },
+            body: JSON.stringify({
+              ...job,
+              ...(base64Input ? { base64Input } : {}),
+            }),
+          });
+          if (!nicheRes.ok) {
+            throw new Error(`CF Niche Container (${poolName}) HTTP ${nicheRes.status}`);
+          }
+          const nicheJson = (await nicheRes.json().catch(() => ({}))) as {
+            uploadedToR2?: boolean;
+            outputBase64?: string;
+            outputBytes?: number;
+          };
+          const persisted = await persistContainerOutputToR2({
+            env,
+            job,
+            containerBody: nicheJson,
+            retentionSeconds,
+          });
+          await env.CONVERT_DB.prepare(
+            'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), notes = ?, updated_at = ? WHERE id = ?'
+          )
+            .bind(
+              'completed',
+              persisted.r2OutputKey,
+              persisted.outputBytes,
+              'Selesai di Tier 4 SpecializedNicheContainer (standard-1 · Calibre/Inkscape/LibreDWG/ezdxf · sleep 1m) · Tersimpan di R2 (auto-hapus 3 jam).',
+              new Date().toISOString(),
+              job.jobId
+            )
             .run();
         }
         msg.ack();

@@ -757,7 +757,10 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 item.file.size,
                 ocrOn
               );
-              const isCloudOnly = liveTier === 'azure_media_worker' || liveTier === 'cf_container';
+              const isCloudOnly =
+                liveTier === 'azure_media_worker' ||
+                liveTier === 'cf_container' ||
+                liveTier === 'cf_niche_container';
               const showOptions = openOptionsId === item.id;
               const isImage = ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'ico', 'svg'].includes(item.sourceExt);
               const isTabular = ['csv', 'tsv', 'xlsx', 'ods', 'json', 'yaml', 'xml'].includes(item.sourceExt);

@@ -27,7 +27,8 @@ export type ExecutionTier =
   | 'browser_edge'
   | 'cf_worker'
   | 'cf_container'
-  | 'azure_media_worker';
+  | 'azure_media_worker'
+  | 'cf_niche_container';
 
 export type EcosystemSourceApp =
   | 'portal'
@@ -256,6 +257,13 @@ export interface SystemCapabilitiesResponse {
     tier1EdgeWasm: { enabled: boolean; maxInputMb: number; cpuLimitSec: number };
     tier2CfContainer: { enabled: boolean; engines: string[]; ocrEngines: string[]; configured: boolean };
     tier3MediaWorker: { enabled: boolean; configured: boolean; provider: string };
+    tier4SpecializedNiche?: {
+      enabled: boolean;
+      configured: boolean;
+      instanceType: string;
+      scaleToZero: string;
+      engines: string[];
+    };
     optionalCloudConvertApi: { configured: boolean; freeCreditsPerDay: number; paidStartUsd: number };
   };
   bindings: {

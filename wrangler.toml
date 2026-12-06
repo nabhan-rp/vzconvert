@@ -73,9 +73,13 @@ class_name = "AssetRawArchiveContainer"
 name = "MEDIA_CONTAINER"
 class_name = "MediaFfmpegContainer"
 
+[[durable_objects.bindings]]
+name = "NICHE_CONTAINER"
+class_name = "SpecializedNicheContainer"
+
 # ── Cloudflare Containers (Modular Split for Fast Cold-Start & Optimal RAM Sizing) ──
-# Container 1: Office (LibreOffice), Slides, Tesseract OCR (5 langs), OCRmyPDF, Pandoc, DjVu, Calibre
-# Requires `basic` (1/4 vCPU, 1 GiB RAM, 4 GB disk) because headless LibreOffice + Tesseract OCR + Calibre OOM inside 256 MiB (`lite`).
+# Container 1: Office (LibreOffice nogui), Slides, Tesseract OCR (5 langs), OCRmyPDF, Pandoc (EPUB/FB2/RST/TeX/MD), DjVu
+# Slimmed to ~1.05 GB unpacked (fits comfortably inside `basic` 2000 MB image limit / 4 GB disk, 1/4 vCPU, 1 GiB RAM).
 # Auto-sleeps to 0 instances after 1 minute of idle (`sleepAfter = "1m"`) ONLY AFTER conversion & R2 upload complete.
 [[containers]]
 class_name = "OfficeContainer"
@@ -83,8 +87,8 @@ image = "./containers/office-pdf/Dockerfile"
 instance_type = "basic"
 max_instances = 4
 
-# Container 2: Images/Camera RAW (ImageMagick capped at 180MiB, LibRaw, HEIF, JXL), Vector (Inkscape), CAD (ezdxf), Fonts (FontForge/woff2), Archives (7z/unar/tar/zstd)
-# Uses lightweight `lite` (1/16 vCPU, 256 MiB RAM, 2 GB disk) with `sleepAfter = "1m"` after output is safely stored in R2.
+# Container 2: Images/Camera RAW (ImageMagick capped at 180MiB, LibRaw, HEIF, JXL), Vector (librsvg2), Fonts (fontforge-nox/woff2), Archives (7z/unar/tar/zstd)
+# Slimmed to ~500 MB unpacked so it fits safely inside lightweight `lite` (1/16 vCPU, 256 MiB RAM, 2 GB disk) with `sleepAfter = "1m"`.
 [[containers]]
 class_name = "AssetRawArchiveContainer"
 image = "./containers/media-raw-archive/Dockerfile"
@@ -100,9 +104,25 @@ image = "./containers/motion-ffmpeg/Dockerfile"
 instance_type = "standard-2"
 max_instances = 2
 
+# Container 4 (Tier 4): Specialized Niche Engine (`instance_type = "standard-1"`, 1/2 vCPU, 4 GiB RAM, 8 GB Disk, `sleepAfter = "1m"`, `max_instances = 2`)
+# Isolated scale-to-zero container for heavy niche formats ONLY:
+#   - Calibre (Kindle/Legacy E-book: MOBI/AZW3/LIT/LRF/PDB/CHM)
+#   - Inkscape (Proprietary Vector: CDR/VSD/AI/EMF/WMF)
+#   - GNU LibreDWG (dwg2dxf/dwg2SVG/dxf2dwg) + Python ezdxf/matplotlib (CAD: DWG/DXF/DGN)
+# Keeps everyday Office (`basic`) and Asset/RAW/Archive (`lite`) containers lean, fast, and low-cost!
+[[containers]]
+class_name = "SpecializedNicheContainer"
+image = "./containers/niche-ebook-vector-cad/Dockerfile"
+instance_type = "standard-1"
+max_instances = 2
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ConvertJobTrackerDO", "OfficeContainer", "AssetRawArchiveContainer", "MediaFfmpegContainer"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["SpecializedNicheContainer"]
 
 # ── Cron Trigger (Strict 3-Hour / 180-Minute Auto-Purge on vz-convert-temp) ───
 [triggers]

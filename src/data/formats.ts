@@ -628,9 +628,29 @@ const LOCAL_BROWSER_DOC_INPUTS = new Set(['md', 'html', 'txt', 'rtf', 'docx', 'o
 const LOCAL_BROWSER_DATA_INPUTS = new Set(['csv', 'tsv', 'json', 'yaml', 'xml', 'xlsx', 'ods']);
 const LOCAL_BROWSER_AUDIO_INPUTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'weba', 'flac', 'aac', 'opus']);
 
+// Tier 4 Specialized Niche Container (Calibre + Inkscape + GNU LibreDWG + ezdxf/matplotlib on standard-1)
+export const TIER4_NICHE_EBOOK_FORMATS = new Set([
+  'azw', 'azw3', 'azw4', 'cbc', 'cbr', 'cbz', 'chm',
+  'htmlz', 'lit', 'lrf', 'mobi', 'oeb', 'pdb', 'pml', 'prc', 'rb', 'snb', 'tcr', 'txtz',
+]);
+export const TIER4_NICHE_VECTOR_FORMATS = new Set(['ai', 'cdr', 'cgm', 'emf', 'sk', 'sk1', 'vsd', 'wmf']);
+export const TIER4_NICHE_CAD_FORMATS = new Set(['dwg', 'dxf', 'dgn']);
+
+export function isSpecializedNichePair(sourceExtRaw: string, targetExtRaw: string): boolean {
+  const src = normalizeExtension(sourceExtRaw);
+  const tgt = normalizeExtension(targetExtRaw);
+  if (TIER4_NICHE_CAD_FORMATS.has(src) || TIER4_NICHE_CAD_FORMATS.has(tgt)) return true;
+  if (TIER4_NICHE_VECTOR_FORMATS.has(src) || TIER4_NICHE_VECTOR_FORMATS.has(tgt)) return true;
+  if (TIER4_NICHE_EBOOK_FORMATS.has(src) || TIER4_NICHE_EBOOK_FORMATS.has(tgt)) return true;
+  return false;
+}
+
 /**
- * Determines which execution tier handles a given conversion pair in the
- * Cloudflare Workers Paid + CF Containers (LibreOffice/Tesseract/Calibre/ImageMagick) + Optional Azure FFmpeg stack.
+ * Determines which execution tier handles a given conversion pair in the 4-tier architecture:
+ * - Tier 1: Browser/Edge WASM (instant local)
+ * - Tier 2: Slim CF Containers — Office (`basic` 1 GiB) & Asset/RAW/Archive/Fonts (`lite` 256 MiB)
+ * - Tier 3: Hybrid Media Engine — CF MediaFfmpegContainer (`standard-2` 6 GiB) + Optional Azure fallback
+ * - Tier 4: Specialized Niche Container (`standard-1` 4 GiB / 8 GB disk · scale-to-zero 1m) — Calibre, Inkscape, GNU LibreDWG, ezdxf
  */
 export function resolveExecutionTier(
   sourceExtRaw: string,
@@ -643,7 +663,7 @@ export function resolveExecutionTier(
   const srcSpec = getFormatSpec(src);
   const tgtSpec = getFormatSpec(tgt);
 
-  // Heavy video / audio transcoding -> Tier 3 (Optional Azure Edu Container Apps FFmpeg via MEDIA_WORKER_URL)
+  // Tier 3: Heavy video / audio transcoding -> MediaFfmpegContainer / Optional Azure FFmpeg
   if (
     srcSpec?.category === 'video' ||
     tgtSpec?.category === 'video' ||
@@ -654,15 +674,15 @@ export function resolveExecutionTier(
     return 'azure_media_worker';
   }
 
-  // OCR on scanned binary PDFs/DjVu/RAW images or exotic non-browser containers -> Tier 2 CF Container (Tesseract OCR / LibreOffice / Calibre / ImageMagick)
+  // Tier 2 OCR: OCR on scanned binary PDFs/DjVu/RAW images -> OfficeContainer (Tesseract OCR / OCRmyPDF)
   if (
     ocrEnabled &&
-    (src === 'djvu' || src === 'xps' || (src === 'pdf' && tgt === 'docx') || srcSpec?.category === 'image' && !LOCAL_BROWSER_IMAGE_INPUTS.has(src))
+    (src === 'djvu' || src === 'xps' || (src === 'pdf' && tgt === 'docx') || (srcSpec?.category === 'image' && !LOCAL_BROWSER_IMAGE_INPUTS.has(src)))
   ) {
     return 'cf_container';
   }
 
-  // Local instant Tier 1 Browser/Edge pipelines
+  // Local instant Tier 1 Browser/Edge pipelines (keeps everyday docs/tables/images/epub/svg off cloud containers)
   if (tgt === 'zip') return 'browser_edge';
   if (srcSpec?.category === 'vz_native' && tgt !== 'mp4' && tgt !== 'webm' && tgt !== 'gif') {
     return 'browser_edge';
@@ -673,7 +693,11 @@ export function resolveExecutionTier(
   if (src === 'epub' && ['txt', 'md', 'html', 'pdf', 'docx'].includes(tgt)) {
     return 'browser_edge';
   }
-  if (LOCAL_BROWSER_DOC_INPUTS.has(src) && !(src === 'pdf' && (tgt === 'png' || tgt === 'jpg' || tgt === 'docx'))) {
+  if (
+    LOCAL_BROWSER_DOC_INPUTS.has(src) &&
+    !isSpecializedNichePair(src, tgt) &&
+    !(src === 'pdf' && (tgt === 'png' || tgt === 'jpg' || tgt === 'docx'))
+  ) {
     return inputBytes > 10 * 1024 * 1024 ? 'cf_worker' : 'browser_edge';
   }
   if (LOCAL_BROWSER_DATA_INPUTS.has(src) && ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'vzsheet'].includes(tgt)) {
@@ -689,7 +713,12 @@ export function resolveExecutionTier(
     return 'browser_edge';
   }
 
-  // Everything else (Camera RAW, CAD, Fonts, Legacy Office doc/ppt/xls/pages/key/numbers, RAR/7z/TAR, MOBI/AZW, Vector AI/CDR) -> Tier 2 CF Container
+  // Tier 4: Specialized Niche Container (Kindle/legacy E-books via Calibre, CDR/VSD/AI/WMF via Inkscape, DWG/DXF via LibreDWG + ezdxf)
+  if (isSpecializedNichePair(src, tgt)) {
+    return 'cf_niche_container';
+  }
+
+  // Tier 2: Everything else (Office doc/ppt/xls/pages/key/numbers, Camera RAW, HEIC/JXL, Fonts, RAR/7z/TAR, SVGZ/EPUB via Pandoc)
   return 'cf_container';
 }
 

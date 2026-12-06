@@ -1,12 +1,11 @@
 # ==============================================================================
-# VZ Convert (convert.vz.gay) — Container 2: Images/RAW, Vector, CAD, Fonts & Archives
-# Covers:
+# VZ Convert (convert.vz.gay) — Container 2: Images/RAW, Vector, Fonts & Archives
+# Slimmed (~500 MB unpacked) to fit cleanly inside Cloudflare `lite` (2 GB disk):
 #   - Images & Camera RAW (51): ImageMagick + libheif (HEIC/HEIF/AVIF) + libjxl (JXL)
 #     + LibRaw/dcraw (CR2/CR3/NEF/ARW/DNG/RAF/ORF/RW2/PEF/3FR/X3F/IIQ) + WebP
 #     + icnsutils (ICNS) + MuPDF (XPS) + Ghostscript (PS/EPS)
-#   - Vector (10): Inkscape (AI/CDR/EMF/WMF/VSD/SVG/SVGZ) + librsvg2 (fast SVG raster)
-#   - CAD (3): LibreDWG / Python ezdxf + matplotlib (DXF/DWG -> SVG/PDF/PNG)
-#   - Fonts (5): FontForge + woff2 + fonttools/brotli (TTF/OTF/WOFF/WOFF2/EOT)
+#   - Vector: librsvg2 (rsvg-convert for SVG/SVGZ -> PNG/PDF/PS/EPS) + ImageMagick/GS
+#   - Fonts (5): FontForge headless (`fontforge-nox`) + woff2 + python3-fonttools/brotli
 #   - Archives (39): p7zip-full + unar (RAR/ACE/ALZ/DMG/ISO/LHA) + tar/gzip/bzip2/
 #     xz-utils/lzop/lzip/ncompress/cpio/cabextract/rpm2cpio/binutils(ar)/arj/zip/zstd
 # ==============================================================================
@@ -23,12 +22,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     icnsutils \
     mupdf-tools \
     ghostscript \
-    inkscape \
     librsvg2-bin \
-    fontforge \
+    fontforge-nox \
     woff2 \
     python3 \
-    python3-pip \
     python3-fonttools \
     python3-brotli \
     p7zip-full \
@@ -50,10 +47,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
     ca-certificates \
     nodejs \
-    npm \
-  && pip3 install --no-cache-dir --break-system-packages ezdxf matplotlib \
   && apt-get clean \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 # Harden ImageMagick policy against untrusted delegates and cap memory to 180MiB so it runs safely inside a 256 MiB `lite` Cloudflare Container
 RUN sed -i 's/name="memory" value="[^"]*"/name="memory" value="180MiB"/g' /etc/ImageMagick-6/policy.xml || true \
@@ -151,7 +146,6 @@ const server = http.createServer(async (req, res) => {
           'cjxl',
           'dcraw_emu',
           'mutool',
-          'inkscape',
           'rsvg-convert',
           'fontforge',
           'woff2_compress',
@@ -160,7 +154,6 @@ const server = http.createServer(async (req, res) => {
           'unar',
           'tar',
           'zstd',
-          'ezdxf',
         ],
       })
     );
@@ -219,7 +212,11 @@ const server = http.createServer(async (req, res) => {
         } else if (srcExt === 'xps') {
           await runCmd('mutool', ['convert', '-o', outputPath, inputPath]);
         } else if (VECTOR_EXTS.has(srcExt)) {
-          await runCmd('inkscape', [inputPath, `--export-filename=${outputPath}`]);
+          if ((srcExt === 'svg' || srcExt === 'svgz') && ['png', 'pdf', 'ps', 'eps'].includes(dstExt)) {
+            await runCmd('rsvg-convert', ['-f', dstExt, '-o', outputPath, inputPath]);
+          } else {
+            await runCmd('convert', [inputPath, outputPath]);
+          }
         } else if (FONT_EXTS.has(srcExt) && FONT_EXTS.has(dstExt)) {
           if (srcExt === 'ttf' && dstExt === 'woff2') {
             await runCmd('woff2_compress', [inputPath]);

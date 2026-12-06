@@ -40,7 +40,7 @@ import {
   inspectVzOrZipArchive,
 } from './vzPackageEngine';
 
-test('format catalog covers 245 formats across 12 categories, compound .tar.*, OCR flags, and 3-tier routing', () => {
+test('format catalog covers 245 formats across 12 categories, compound .tar.*, OCR flags, and 4-tier routing', () => {
   assert.equal(FORMAT_CATEGORIES.length, 12);
   assert.ok(ALL_FORMATS.length >= 245);
 
@@ -58,14 +58,32 @@ test('format catalog covers 245 formats across 12 categories, compound .tar.*, O
   assert.equal(supportsOcrForFormat('djvu'), true);
   assert.equal(supportsOcrForFormat('csv'), false);
 
+  // Tier 1: Local Browser / Edge (keeps everyday docs, SVG, EPUB off cloud containers)
   assert.equal(resolveExecutionTier('md', 'pdf', 1024), 'browser_edge');
+  assert.equal(resolveExecutionTier('docx', 'pdf', 2048), 'browser_edge');
   assert.equal(resolveExecutionTier('csv', 'xlsx', 2048), 'browser_edge');
   assert.equal(resolveExecutionTier('pptx', 'txt', 2048, true), 'browser_edge');
+  assert.equal(resolveExecutionTier('svg', 'png', 2048), 'browser_edge');
+  assert.equal(resolveExecutionTier('epub', 'pdf', 2048), 'browser_edge');
+
+  // Tier 2: Slim Office (basic) & Asset/RAW/Fonts/Archive (lite)
   assert.equal(resolveExecutionTier('pdf', 'docx', 2048, true), 'cf_container');
-  assert.equal(resolveExecutionTier('dwg', 'dxf', 2048), 'cf_container');
   assert.equal(resolveExecutionTier('ttf', 'woff2', 2048), 'cf_container');
+  assert.equal(resolveExecutionTier('heic', 'webp', 2048), 'cf_container');
+  assert.equal(resolveExecutionTier('rar', 'tar.gz', 2048), 'cf_container');
+
+  // Tier 3: Hybrid Media Engine (FFmpeg standard-2 + Optional Azure fallback)
   assert.equal(resolveExecutionTier('vzmotion', 'mp4', 4096), 'azure_media_worker');
   assert.equal(resolveExecutionTier('wav', 'mp3', 4096), 'azure_media_worker');
+
+  // Tier 4: Specialized Niche Container (standard-1 · Calibre + Inkscape + GNU LibreDWG + ezdxf)
+  assert.equal(resolveExecutionTier('dwg', 'dxf', 2048), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('dxf', 'svg', 2048), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('mobi', 'epub', 2048), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('azw3', 'pdf', 2048), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('docx', 'mobi', 2048), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('cdr', 'svg', 2048), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('vsd', 'pdf', 2048), 'cf_niche_container');
 
   const docTargets = getSupportedTargets('vzdoc');
   assert.ok(docTargets.includes('pdf'));

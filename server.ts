@@ -367,14 +367,28 @@ function buildCapabilities(): SystemCapabilitiesResponse {
       },
       tier2CfContainer: {
         enabled: true,
-        engines: ['LibreOffice + Liberation/Noto/Carlito Fonts', 'ImageMagick / libvips', 'Poppler PDF', 'Calibre E-book', '7-Zip / Archive'],
-        ocrEngines: ['Tesseract OCR (ind+eng)', 'OCRmyPDF Searchable Layer'],
+        engines: [
+          'OfficeContainer (basic 1 GiB · LibreOffice nogui + Pandoc + DjVu)',
+          'AssetRawArchiveContainer (lite 256 MiB · ImageMagick + LibRaw + librsvg2 + fontforge-nox + 7-Zip/unar)',
+        ],
+        ocrEngines: ['Tesseract OCR (ind+eng/jpn/ara/chi_sim)', 'OCRmyPDF Searchable Layer'],
         configured: Boolean(process.env.CF_CONTAINER_BRIDGE_URL),
       },
       tier3MediaWorker: {
         enabled: true,
         configured: Boolean(mediaWorkerUrl),
-        provider: mediaWorkerUrl ? `External HTTP Worker (${mediaWorkerUrl.hostname})` : 'Optional Azure Edu Container Apps / Portable VPS (MEDIA_WORKER_URL)',
+        provider: mediaWorkerUrl ? `External HTTP Worker (${mediaWorkerUrl.hostname})` : 'Cloudflare MediaFfmpegContainer (standard-2) + Optional Azure Fallback',
+      },
+      tier4SpecializedNiche: {
+        enabled: true,
+        configured: true,
+        instanceType: 'standard-1 (1/2 vCPU · 4 GiB RAM · 8 GB Disk)',
+        scaleToZero: 'sleep 1m · max_instances 2',
+        engines: [
+          'Calibre (Kindle/Legacy E-book: MOBI, AZW3, LIT, LRF, PDB, CHM)',
+          'Inkscape (Proprietary Vector: CDR, VSD, AI, EMF, WMF)',
+          'GNU LibreDWG + Python ezdxf/matplotlib (CAD: DWG, DXF, DGN)',
+        ],
       },
       optionalCloudConvertApi: {
         configured: Boolean(process.env.CLOUDCONVERT_API_KEY),
@@ -898,9 +912,12 @@ async function startServer() {
         status = 'queued';
         notes = `Antrean retry FFmpeg (${activeMode}): ${outcome.error || 'menunggu engine tersedia'}.`;
       }
+    } else if (status === 'queued' && tier === 'cf_niche_container') {
+      status = 'offloaded';
+      notes = 'Dijadwalkan ke Tier 4 SpecializedNicheContainer (standard-1 · 4 GiB / 8 GB disk · sleep 1m · Calibre / Inkscape / GNU LibreDWG + ezdxf) · Auto-hapus server 3 jam.';
     } else if (status === 'queued' && tier === 'cf_container') {
       status = 'offloaded';
-      notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Dijadwalkan ke Tier 2 Cloudflare Container (LibreOffice / Calibre / ImageMagick) · Auto-hapus server 3 jam.`;
+      notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Dijadwalkan ke Tier 2 Cloudflare Container (Office basic / Asset lite · LibreOffice / ImageMagick / 7z) · Auto-hapus server 3 jam.`;
     } else if (status === 'queued') {
       status = 'completed';
       outputBytes = Math.max(256, Math.round((inputBytes || 4096) * 0.82));

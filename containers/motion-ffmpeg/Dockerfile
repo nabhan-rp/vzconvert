@@ -14,10 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sox \
     libsox-fmt-all \
     fluidsynth \
-    fluid-soundfont-gm \
+    timgm6mb-soundfont \
     ca-certificates \
   && apt-get clean \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 WORKDIR /app
 RUN cat <<'EOF' > /app/server.mjs

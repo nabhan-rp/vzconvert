@@ -467,7 +467,7 @@ export default function App() {
         targetItem.file.size,
         Boolean(targetItem.options.ocrEnabled)
       );
-      if (tier === 'azure_media_worker' || tier === 'cf_container') {
+      if (tier === 'azure_media_worker' || tier === 'cf_container' || tier === 'cf_niche_container') {
         try {
           const res = await fetch('/api/v1/convert/jobs', {
             method: 'POST',

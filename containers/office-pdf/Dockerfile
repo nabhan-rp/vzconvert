@@ -1,11 +1,12 @@
 # ==============================================================================
 # VZ Convert (convert.vz.gay) — Container 1: Office, Slides, OCR & E-book Engine
-# Covers:
-#   - Documents (23): LibreOffice Writer/Draw, Pandoc (RST/TeX/MD), DjVuLibre (.djvu),
-#     Poppler + Ghostscript (.pdf/.ps), Tesseract OCR (ind/eng/jpn/ara/chi_sim) + OCRmyPDF
+# Slimmed (<1.2 GB unpacked) to fit Cloudflare Containers `basic` 2000 MB image
+# limit and speed up Docker builds:
+#   - Documents (23): LibreOffice Writer/Draw (nogui), Pandoc (EPUB/FB2/RST/TeX/MD),
+#     DjVuLibre (.djvu), Poppler + Ghostscript (.pdf/.ps), Tesseract OCR
+#     (ind/eng/jpn/ara/chi_sim) + OCRmyPDF, libchm-bin (.chm)
 #   - Spreadsheets (12): LibreOffice Calc (.xls/.xlsx/.xlsm/.ods/.sdc/.et/.numbers)
 #   - Presentations / Slides (11): LibreOffice Impress (.ppt/.pptx/.odp/.key/.dps/.sda)
-#   - E-books (22): Calibre ebook-convert (.epub/.mobi/.azw/.azw3/.fb2/.lit/.lrf/.pdb/.chm)
 # ==============================================================================
 FROM debian:bookworm-slim
 
@@ -26,18 +27,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-ara \
     tesseract-ocr-chi-sim \
     ocrmypdf \
-    calibre \
     libchm-bin \
     fonts-liberation \
-    fonts-noto-core \
-    fonts-noto-cjk \
     fonts-crosextra-carlito \
     fonts-dejavu-core \
+    fonts-wqy-microhei \
     ca-certificates \
     nodejs \
-    npm \
   && apt-get clean \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/libreoffice/help/*
 
 WORKDIR /app
 RUN cat <<'EOF' > /app/server.mjs
@@ -53,11 +51,8 @@ const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
 const SHARED_SECRET = process.env.CONTAINER_SHARED_SECRET || process.env.MEDIA_WORKER_SECRET || '';
 const MAX_BODY_BYTES = 48 * 1024 * 1024;
 
-const EBOOK_EXTS = new Set([
-  'azw', 'azw3', 'azw4', 'cbc', 'cbr', 'cbz', 'chm', 'epub', 'fb2',
-  'htmlz', 'lit', 'lrf', 'mobi', 'oeb', 'pdb', 'pml', 'prc', 'rb', 'snb', 'tcr', 'txtz',
-]);
-const PANDOC_EXTS = new Set(['rst', 'tex', 'md']);
+const PANDOC_EXTS = new Set(['rst', 'tex', 'md', 'epub', 'fb2', 'org']);
+const PANDOC_TARGETS = new Set(['docx', 'odt', 'rtf', 'html', 'rst', 'tex', 'epub', 'fb2', 'md', 'txt']);
 const ALLOWED_OCR_LANGS = new Set(['ind+eng', 'ind', 'eng', 'jpn', 'ara', 'chi_sim']);
 
 function timingSafeEqualStr(a, b) {
@@ -126,7 +121,6 @@ const server = http.createServer(async (req, res) => {
           'djvutxt',
           'tesseract',
           'ocrmypdf',
-          'ebook-convert',
         ],
       })
     );
@@ -181,10 +175,13 @@ const server = http.createServer(async (req, res) => {
             expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
             await runCmd('ddjvu', ['-format=pdf', inputPath, expectedOutputPath]);
           }
-        } else if (EBOOK_EXTS.has(srcExt) || EBOOK_EXTS.has(dstExt)) {
-          await runCmd('ebook-convert', [inputPath, expectedOutputPath]);
-        } else if (PANDOC_EXTS.has(srcExt) && ['docx', 'odt', 'rtf', 'html', 'rst', 'tex', 'epub', 'txt'].includes(dstExt)) {
+        } else if (PANDOC_EXTS.has(srcExt) && PANDOC_TARGETS.has(dstExt)) {
           await runCmd('pandoc', [inputPath, '-o', expectedOutputPath]);
+        } else if (PANDOC_EXTS.has(srcExt) && dstExt === 'pdf') {
+          const tmpHtml = assertConfinedPath(workDir, `${outputBase}.html`);
+          await runCmd('pandoc', [inputPath, '-o', tmpHtml]);
+          await runCmd('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', workDir, tmpHtml]);
+          expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
         } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'pdf') {
           expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
           await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, expectedOutputPath]);

@@ -70,6 +70,7 @@ export interface CopyDict {
     cf_worker: string;
     cf_container: string;
     azure_media_worker: string;
+    cf_niche_container: string;
   };
   footer: {
     tagline: string;
@@ -133,8 +134,9 @@ export const COPY: Record<Language, CopyDict> = {
     tiers: {
       browser_edge: 'Browser Lokal (Instan)',
       cf_worker: 'Edge Engine',
-      cf_container: 'Cloud Engine (Dokumen & OCR)',
-      azure_media_worker: 'Cloud Media Engine (Video/Audio)',
+      cf_container: 'Tier 2 · Cloud Engine (Dokumen, OCR & Aset)',
+      azure_media_worker: 'Tier 3 · Cloud Media Engine (Video/Audio)',
+      cf_niche_container: 'Tier 4 · Cloud Niche Engine (E-book/Vektor/CAD)',
     },
     footer: {
       tagline:
@@ -197,8 +199,9 @@ export const COPY: Record<Language, CopyDict> = {
     tiers: {
       browser_edge: 'Local Browser (Instant)',
       cf_worker: 'Edge Engine',
-      cf_container: 'Cloud Engine (Docs & OCR)',
-      azure_media_worker: 'Cloud Media Engine (Video/Audio)',
+      cf_container: 'Tier 2 · Cloud Engine (Docs, OCR & Assets)',
+      azure_media_worker: 'Tier 3 · Cloud Media Engine (Video/Audio)',
+      cf_niche_container: 'Tier 4 · Cloud Niche Engine (E-book/Vector/CAD)',
     },
     footer: {
       tagline:
