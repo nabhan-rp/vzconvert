@@ -31,7 +31,7 @@ RUN (curl -fsSL "https://ftpmirror.gnu.org/gnu/libredwg/libredwg-${LIBREDWG_VERS
   && ./configure --prefix=/opt/libredwg --disable-bindings --disable-docs --enable-static --disable-shared \
   && make -j"$(nproc)" \
   && make install \
-  && strip /opt/libredwg/bin/dwg2dxf /opt/libredwg/bin/dwg2SVG /opt/libredwg/bin/dxf2dwg || true
+  && strip /opt/libredwg/bin/* 2>/dev/null || true
 
 # ── Stage 2: Runtime Container (Calibre + Inkscape + LibreDWG + ezdxf/matplotlib) ──
 FROM debian:bookworm-slim
@@ -59,7 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
   && mkdir -p /tmp/runtime-niche
 
-COPY --from=libredwg-builder /opt/libredwg/bin/dwg2dxf /opt/libredwg/bin/dwg2SVG /opt/libredwg/bin/dxf2dwg /usr/local/bin/
+COPY --from=libredwg-builder /opt/libredwg/bin/ /usr/local/bin/
 
 WORKDIR /app
 
@@ -161,7 +161,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         container: 'niche-ebook-vector-cad',
         tier: 'tier4_specialized_niche',
-        binaries: ['ebook-convert', 'inkscape', 'dwg2dxf', 'dwg2SVG', 'dxf2dwg', 'ezdxf'],
+        binaries: ['ebook-convert', 'inkscape', 'dwg2dxf', 'dwg2SVG', 'ezdxf'],
         scaleToZeroReady: true,
       })
     );
@@ -224,7 +224,7 @@ const server = http.createServer(async (req, res) => {
           }
         } else if (CAD_EXTS.has(srcExt)) {
           if (dstExt === 'dwg') {
-            await runCmd('dxf2dwg', ['-y', '-o', outputPath, inputPath]);
+            throw new Error('Ekspor balik ke biner .dwg proprietary belum didukung di mode read-only LibreDWG; gunakan target .dxf, .svg, .pdf, atau .png.');
           } else {
             await runCmd('python3', ['/app/render_dxf.py', inputPath, outputPath]);
           }
