@@ -3,7 +3,7 @@
 # Aligned with desk.vz.gay (nabhan-rp/vzdesk) & builder.vz.gay (nabhan-rp/vzbuilder)
 # Operator: PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia
 # ==============================================================================
-name = "vz-converter"
+name = "vzconvert"
 main = "cloudflare/worker-convert.ts"
 compatibility_date = "2026-03-01"
 compatibility_flags = ["nodejs_compat"]

@@ -28,10 +28,10 @@ RUN (curl -fsSL "https://ftpmirror.gnu.org/gnu/libredwg/libredwg-${LIBREDWG_VERS
       || curl -fsSL "https://ftp.gnu.org/gnu/libredwg/libredwg-${LIBREDWG_VERSION}.tar.xz" -o libredwg.tar.xz) \
   && tar -xJf libredwg.tar.xz \
   && cd "libredwg-${LIBREDWG_VERSION}" \
-  && ./configure --prefix=/opt/libredwg --disable-bindings --disable-docs --enable-static --disable-shared \
+  && ./configure --prefix=/opt/libredwg --disable-bindings --disable-python --disable-werror --enable-static --disable-shared \
   && make -j"$(nproc)" \
   && make install \
-  && strip /opt/libredwg/bin/* 2>/dev/null || true
+  && (strip /opt/libredwg/bin/* 2>/dev/null || true)
 
 # ── Stage 2: Runtime Container (Calibre + Inkscape + LibreDWG + ezdxf/matplotlib) ──
 FROM debian:bookworm-slim
@@ -48,6 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     python3-matplotlib \
     libpcre2-8-0 \
+    libpcre2-16-0 \
     fonts-liberation \
     fonts-dejavu-core \
     fonts-wqy-microhei \
@@ -161,7 +162,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         container: 'niche-ebook-vector-cad',
         tier: 'tier4_specialized_niche',
-        binaries: ['ebook-convert', 'inkscape', 'dwg2dxf', 'dwg2SVG', 'ezdxf'],
+        binaries: ['ebook-convert', 'inkscape', 'dwg2dxf', 'dwg2SVG', 'dxf2dwg', 'ezdxf'],
         scaleToZeroReady: true,
       })
     );
@@ -224,7 +225,7 @@ const server = http.createServer(async (req, res) => {
           }
         } else if (CAD_EXTS.has(srcExt)) {
           if (dstExt === 'dwg') {
-            throw new Error('Ekspor balik ke biner .dwg proprietary belum didukung di mode read-only LibreDWG; gunakan target .dxf, .svg, .pdf, atau .png.');
+            await runCmd('dxf2dwg', ['-y', '-o', outputPath, inputPath]);
           } else {
             await runCmd('python3', ['/app/render_dxf.py', inputPath, outputPath]);
           }

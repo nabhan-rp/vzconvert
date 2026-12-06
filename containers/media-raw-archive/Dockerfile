@@ -25,9 +25,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     librsvg2-bin \
     fontforge-nox \
     woff2 \
-    python3 \
-    python3-fonttools \
-    python3-brotli \
     p7zip-full \
     unar \
     tar \
