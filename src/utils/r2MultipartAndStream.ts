@@ -23,8 +23,40 @@ import { computeHmacSha256Hex, timingSafeStringEqual } from './auth0Verify';
 
 export const DEFAULT_MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB per part (>= 5 MiB R2 minimum, <= 100 MB CF cap)
 export const MIN_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024; // 5 MiB R2 minimum part size (except last part)
+export const DIRECT_STREAM_PART_BYTES = 8 * 1024 * 1024; // 8 MiB streaming chunk for CF Container -> Worker -> R2 (keeps Worker RAM constant << 128 MB)
 export const MAX_SINGLE_PART_UPLOAD_BYTES = 20 * 1024 * 1024; // Switch to multipart when file > 20 MiB
 export const MAX_CONTAINER_INLINE_BASE64_BYTES = 16 * 1024 * 1024; // Only inline base64 for files <= 16 MiB
+
+export interface R2StreamMultipartHandle {
+  uploadId: string;
+  key: string;
+  uploadPart(
+    partNumber: number,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array | string
+  ): Promise<{ partNumber: number; etag: string }>;
+  complete(uploadedParts: Array<{ partNumber: number; etag: string }>): Promise<{ key: string; etag?: string }>;
+  abort(): Promise<void>;
+}
+
+export interface R2StreamTargetBucket {
+  put(
+    key: string,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array | string,
+    opts?: Record<string, unknown>
+  ): Promise<unknown>;
+  createMultipartUpload?(
+    key: string,
+    opts?: Record<string, unknown>
+  ): Promise<R2StreamMultipartHandle>;
+}
+
+export interface StreamReadableToR2Result {
+  r2Key: string;
+  totalBytes: number;
+  usedMultipart: boolean;
+  partsCount: number;
+  peakBufferedBytes: number;
+}
 
 export interface MultipartPartDescriptor {
   partNumber: number; // 1-based (1..10000)
@@ -686,3 +718,150 @@ export async function uploadCloudJobWithProgressAndMultipart(
     throw err;
   }
 }
+
+/**
+ * Pure streaming ReadableStream -> Cloudflare R2 native binding writer.
+ *
+ * Used by Cloudflare Containers' zero-outbound-egress Direct Response Stream (`tcpPort.fetch`):
+ * - NEVER calls `.arrayBuffer()` on the HTTP response body (respects Cloudflare Workers' 128 MB RAM limit even for 768 MB outputs).
+ * - Buffers at most `partSizeBytes` (default 8 MiB, >= R2's 5 MiB minimum part size) at a time and immediately uploads each part via `createMultipartUpload().uploadPart()`, allowing GC to reclaim memory between parts.
+ * - Uses single `bucket.put()` automatically for small outputs (< `partSizeBytes`) with zero multipart overhead.
+ * - Immediately calls `multipart.abort()` on any stream/upload failure or byte-count truncation so 0 orphan parts remain in R2.
+ */
+export async function streamReadableToR2Multipart(params: {
+  bucket: R2StreamTargetBucket;
+  r2Key: string;
+  stream: ReadableStream<Uint8Array>;
+  customMetadata?: Record<string, string>;
+  partSizeBytes?: number;
+  expectedBytes?: number | null;
+}): Promise<StreamReadableToR2Result> {
+  const partSize = Math.max(1024, Math.floor(params.partSizeBytes ?? DIRECT_STREAM_PART_BYTES));
+  const reader = params.stream.getReader();
+
+  let stagedChunks: Uint8Array[] = [];
+  let stagedBytes = 0;
+  let totalBytes = 0;
+  let peakBufferedBytes = 0;
+  let multipart: R2StreamMultipartHandle | null = null;
+  const uploadedParts: UploadedMultipartPart[] = [];
+  let nextPartNumber = 1;
+
+  const takeExactBytes = (count: number): Uint8Array => {
+    const out = new Uint8Array(count);
+    let written = 0;
+    while (written < count && stagedChunks.length > 0) {
+      const head = stagedChunks[0];
+      const needed = count - written;
+      if (head.byteLength <= needed) {
+        out.set(head, written);
+        written += head.byteLength;
+        stagedChunks.shift();
+      } else {
+        out.set(head.subarray(0, needed), written);
+        stagedChunks[0] = head.subarray(needed);
+        written += needed;
+      }
+    }
+    stagedBytes -= written;
+    return out;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      stagedChunks.push(chunk);
+      stagedBytes += chunk.byteLength;
+      totalBytes += chunk.byteLength;
+      if (stagedBytes > peakBufferedBytes) {
+        peakBufferedBytes = stagedBytes;
+      }
+
+      // Flush fixed-size parts immediately so Worker RAM stays constant (~8 MiB) even for 768 MB videos
+      while (stagedBytes >= partSize) {
+        if (!params.bucket.createMultipartUpload) {
+          throw new Error('R2 bucket binding tidak mendukung createMultipartUpload untuk berkas streaming besar.');
+        }
+        if (!multipart) {
+          multipart = await params.bucket.createMultipartUpload(params.r2Key, {
+            customMetadata: params.customMetadata,
+          });
+        }
+        const partBytes = takeExactBytes(partSize);
+        const partNum = nextPartNumber++;
+        const uploaded = await multipart.uploadPart(partNum, partBytes);
+        uploadedParts.push({ partNumber: uploaded.partNumber || partNum, etag: uploaded.etag });
+      }
+    }
+
+    if (
+      typeof params.expectedBytes === 'number' &&
+      Number.isFinite(params.expectedBytes) &&
+      params.expectedBytes > 0 &&
+      totalBytes !== params.expectedBytes
+    ) {
+      throw new Error(
+        `Stream hasil konversi terputus sebelum lengkap (${totalBytes} dari ${params.expectedBytes} byte diterima).`
+      );
+    }
+
+    if (!multipart) {
+      // Output fit below 1 part (< 8 MiB) -> single native R2 put with zero multipart overhead
+      const singleBuf = stagedBytes > 0 ? takeExactBytes(stagedBytes) : new Uint8Array(0);
+      await params.bucket.put(params.r2Key, singleBuf, {
+        customMetadata: params.customMetadata,
+      });
+      return {
+        r2Key: params.r2Key,
+        totalBytes,
+        usedMultipart: false,
+        partsCount: 1,
+        peakBufferedBytes,
+      };
+    }
+
+    // Final trailing part (R2 allows last part to be smaller than 5 MiB)
+    if (stagedBytes > 0) {
+      const tailBytes = takeExactBytes(stagedBytes);
+      const partNum = nextPartNumber++;
+      const uploaded = await multipart.uploadPart(partNum, tailBytes);
+      uploadedParts.push({ partNumber: uploaded.partNumber || partNum, etag: uploaded.etag });
+    }
+
+    await multipart.complete(uploadedParts);
+    return {
+      r2Key: params.r2Key,
+      totalBytes,
+      usedMultipart: true,
+      partsCount: uploadedParts.length,
+      peakBufferedBytes,
+    };
+  } catch (err) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore reader cancel failure
+    }
+    if (multipart) {
+      try {
+        await multipart.abort();
+      } catch {
+        // ignore abort cleanup failure
+      }
+    }
+    throw err;
+  } finally {
+    stagedChunks = [];
+    stagedBytes = 0;
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+

@@ -57,7 +57,7 @@ RUN cat <<'EOF' > /app/server.mjs
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -357,6 +357,17 @@ const server = http.createServer(async (req, res) => {
 
         const stat = await fs.stat(outputPath);
         outputBytes = stat.size;
+        if (isInternalCf && Boolean(payload.directStreamResponse)) {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(outputBytes),
+            'X-VZ-Direct-Stream': '1',
+            'X-VZ-Output-Bytes': String(outputBytes),
+            'X-VZ-Job-Id': String(payload.jobId || ''),
+          });
+          await pipeline(createReadStream(outputPath), res);
+          return;
+        }
         if (resolvedOutputUrl) {
           await uploadOutputFileToR2Stream(resolvedOutputUrl, outputPath, outputBytes);
           uploadedToR2 = true;
@@ -378,8 +389,12 @@ const server = http.createServer(async (req, res) => {
         })
       );
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Asset container error' }));
+      if (res.headersSent) {
+        res.destroy(err instanceof Error ? err : new Error('Asset container stream error'));
+      } else {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Asset container error' }));
+      }
     } finally {
       await fs.rm(workDir, { recursive: true, force: true });
     }

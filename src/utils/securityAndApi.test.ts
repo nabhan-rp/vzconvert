@@ -787,3 +787,175 @@ test('R2 Multipart Chunked Upload (20 MiB parts up to 768 MiB), HMAC internal R2
   }
 });
 
+test('Zero-outbound-egress Direct Response Stream pipes Cloudflare Container output to R2 in 8 MiB chunks without full-file RAM buffering while preserving Azure r2-stream', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { DIRECT_STREAM_PART_BYTES, streamReadableToR2Multipart } = await import('./r2MultipartAndStream');
+
+  assert.equal(DIRECT_STREAM_PART_BYTES, 8 * 1024 * 1024);
+
+  // 1. Large stream (21 MiB emitted in 64 KiB network chunks) -> chunked 8 MiB R2 multipart (3 parts: 8+8+5 MiB)
+  const totalLargeBytes = 21 * 1024 * 1024;
+  const chunkSize = 64 * 1024;
+  const largeStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let offset = 0;
+      while (offset < totalLargeBytes) {
+        const len = Math.min(chunkSize, totalLargeBytes - offset);
+        const buf = new Uint8Array(len);
+        buf.fill((offset / chunkSize) & 0xff);
+        controller.enqueue(buf);
+        offset += len;
+      }
+      controller.close();
+    },
+  });
+
+  const uploadedPartSizes: number[] = [];
+  let completedPartsCount = 0;
+  let abortedCount = 0;
+  let putCalls = 0;
+
+  const mockBucket = {
+    async put(_key: string, _val: unknown) {
+      putCalls++;
+    },
+    async createMultipartUpload(key: string) {
+      return {
+        uploadId: 'mp-direct-1',
+        key,
+        async uploadPart(partNumber: number, value: Uint8Array | ArrayBuffer | ReadableStream<Uint8Array> | string) {
+          const bytes = value instanceof Uint8Array ? value : new Uint8Array(0);
+          uploadedPartSizes.push(bytes.byteLength);
+          return { partNumber, etag: `etag-${partNumber}` };
+        },
+        async complete(parts: Array<{ partNumber: number; etag: string }>) {
+          completedPartsCount = parts.length;
+          return { key, etag: 'final-etag' };
+        },
+        async abort() {
+          abortedCount++;
+        },
+      };
+    },
+  };
+
+  const largeRes = await streamReadableToR2Multipart({
+    bucket: mockBucket,
+    r2Key: 'temp/outputs/vzc_big/video.mp4',
+    stream: largeStream,
+    customMetadata: { jobId: 'vzc_big' },
+    partSizeBytes: DIRECT_STREAM_PART_BYTES,
+    expectedBytes: totalLargeBytes,
+  });
+
+  assert.equal(largeRes.totalBytes, totalLargeBytes);
+  assert.equal(largeRes.usedMultipart, true);
+  assert.equal(largeRes.partsCount, 3);
+  assert.deepEqual(uploadedPartSizes, [8 * 1024 * 1024, 8 * 1024 * 1024, 5 * 1024 * 1024]);
+  assert.equal(completedPartsCount, 3);
+  assert.equal(putCalls, 0);
+  assert.equal(abortedCount, 0);
+  // Peak buffered memory stays strictly bounded around 1 part (8 MiB), proving constant low Worker RAM << 128 MB
+  assert.ok(
+    largeRes.peakBufferedBytes <= DIRECT_STREAM_PART_BYTES + chunkSize,
+    `Expected peak buffered bytes <= 8 MiB + 64 KiB, got ${largeRes.peakBufferedBytes}`
+  );
+
+  // 2. Small stream (< 8 MiB) -> single native R2 put with zero multipart overhead
+  const smallBytes = new Uint8Array(512 * 1024);
+  smallBytes.fill(0x42);
+  let putPayloadSize = 0;
+  const smallBucket = {
+    async put(_key: string, val: Uint8Array | ArrayBuffer | ReadableStream<Uint8Array> | string) {
+      putPayloadSize = val instanceof Uint8Array ? val.byteLength : 0;
+    },
+    async createMultipartUpload() {
+      throw new Error('Should not start multipart for < 8 MiB stream');
+    },
+  };
+  const smallStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(smallBytes);
+      controller.close();
+    },
+  });
+  const smallRes = await streamReadableToR2Multipart({
+    bucket: smallBucket,
+    r2Key: 'temp/outputs/vzc_small/doc.pdf',
+    stream: smallStream,
+    partSizeBytes: DIRECT_STREAM_PART_BYTES,
+    expectedBytes: smallBytes.byteLength,
+  });
+  assert.equal(smallRes.usedMultipart, false);
+  assert.equal(smallRes.totalBytes, smallBytes.byteLength);
+  assert.equal(putPayloadSize, smallBytes.byteLength);
+
+  // 3. Truncated stream (container crashed mid-stream) -> must reject AND call multipart.abort() immediately
+  let abortCalledOnTruncate = false;
+  const truncBucket = {
+    async put() {},
+    async createMultipartUpload(key: string) {
+      return {
+        uploadId: 'mp-trunc',
+        key,
+        async uploadPart(partNumber: number) {
+          return { partNumber, etag: `etag-${partNumber}` };
+        },
+        async complete() {
+          throw new Error('Should not complete truncated stream');
+        },
+        async abort() {
+          abortCalledOnTruncate = true;
+        },
+      };
+    },
+  };
+  const truncStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(9 * 1024 * 1024));
+      controller.close(); // Prematurely closed before 20 MiB expectedBytes
+    },
+  });
+  await assert.rejects(
+    () =>
+      streamReadableToR2Multipart({
+        bucket: truncBucket,
+        r2Key: 'temp/outputs/vzc_trunc/out.mp4',
+        stream: truncStream,
+        partSizeBytes: DIRECT_STREAM_PART_BYTES,
+        expectedBytes: 20 * 1024 * 1024,
+      }),
+    /terputus sebelum lengkap/i
+  );
+  assert.equal(abortCalledOnTruncate, true);
+
+  // 4. Verify all 4 Dockerfiles implement zero-egress X-VZ-Direct-Stream + createReadStream pipeline + safe headersSent destroy
+  const dockerfiles = [
+    'containers/office-pdf/Dockerfile',
+    'containers/media-raw-archive/Dockerfile',
+    'containers/motion-ffmpeg/Dockerfile',
+    'containers/niche-ebook-vector-cad/Dockerfile',
+  ];
+  for (const rel of dockerfiles) {
+    const src = fs.readFileSync(path.resolve(rel), 'utf8');
+    assert.ok(src.includes('createReadStream'), `${rel} missing createReadStream`);
+    assert.ok(src.includes('directStreamResponse'), `${rel} missing directStreamResponse`);
+    assert.ok(src.includes("'X-VZ-Direct-Stream': '1'"), `${rel} missing X-VZ-Direct-Stream header`);
+    assert.ok(src.includes('if (res.headersSent)'), `${rel} missing res.headersSent stream error guard`);
+  }
+
+  // 5. Verify cloudflare/worker-convert.ts wires directStreamResponse for all 4 CF Containers while preserving Azure outputStreamUrl
+  const workerSrc = fs.readFileSync(path.resolve('cloudflare/worker-convert.ts'), 'utf8');
+  assert.ok(workerSrc.includes('persistContainerResponseToR2'), 'worker-convert.ts missing persistContainerResponseToR2');
+  assert.ok(workerSrc.includes('streamReadableToR2Multipart'), 'worker-convert.ts missing streamReadableToR2Multipart');
+  const directStreamMatches = workerSrc.match(/directStreamResponse:\s*true/g) || [];
+  assert.equal(directStreamMatches.length, 3, 'Expected directStreamResponse: true on Media, Tier 2 (Office/Asset), and Tier 4 (Niche) CF container dispatchers');
+  assert.ok(
+    workerSrc.includes('invokeAzurePoolEndpoint') &&
+      workerSrc.includes("outputStreamUrl: params.outputStreamUrl, presignedOutputUrl: params.outputStreamUrl"),
+    'Azure Container Apps must preserve HTTPS outputStreamUrl (/api/v1/internal/r2-stream)'
+  );
+});
+
+

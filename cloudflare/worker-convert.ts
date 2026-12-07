@@ -104,7 +104,9 @@ import {
   buildSignedContainerR2StreamUrls,
   createSignedUploadSessionToken,
   DEFAULT_MULTIPART_CHUNK_BYTES,
+  DIRECT_STREAM_PART_BYTES,
   MAX_CONTAINER_INLINE_BASE64_BYTES,
+  streamReadableToR2Multipart,
   verifyInternalR2StreamParams,
   verifySignedUploadSessionToken,
   type UploadedMultipartPart,
@@ -477,6 +479,72 @@ async function persistContainerOutputToR2(params: {
     outputBytes: typeof params.containerBody.outputBytes === 'number' ? params.containerBody.outputBytes : null,
     r2Confirmed: false,
   };
+}
+
+/**
+ * Consumes a Cloudflare Container `tcpPort.fetch()` Response using pure streaming
+ * (`X-VZ-Direct-Stream: 1`) into `env.CONVERT_TEMP_R2` via 8 MiB chunked multipart upload.
+ * - NEVER calls `.arrayBuffer()` on the Response (keeps Worker RAM constant << 128 MB even for 768 MB outputs).
+ * - Eliminates Cloudflare Container outbound egress completely (0 bytes sent over public internet).
+ * - Falls back cleanly to JSON payload parsing if a container responds with legacy JSON.
+ */
+async function persistContainerResponseToR2(params: {
+  env: CfConvertEnv;
+  job: QueueJobMessage;
+  response: Response;
+  retentionSeconds: number;
+}): Promise<{ r2OutputKey: string | null; outputBytes: number | null; r2Confirmed: boolean }> {
+  const isDirectStream = params.response.headers.get('X-VZ-Direct-Stream') === '1';
+  if (isDirectStream) {
+    if (!params.env.CONVERT_TEMP_R2) {
+      throw new Error('Binding CONVERT_TEMP_R2 tidak tersedia untuk menyimpan stream hasil konversi.');
+    }
+    if (!params.response.body) {
+      throw new Error('Body stream hasil konversi dari Cloudflare Container kosong.');
+    }
+    const safeOutputKey =
+      sanitizeR2ObjectKey(
+        params.job.r2OutputKey || buildSafeTempR2OutputKey(params.job.jobId, params.job.inputFileName, params.job.targetFormat)
+      ) || buildSafeTempR2OutputKey(params.job.jobId, params.job.inputFileName, params.job.targetFormat);
+    const expiresAt = new Date(Date.now() + params.retentionSeconds * 1000).toISOString();
+    const rawHeaderBytes =
+      params.response.headers.get('X-VZ-Output-Bytes') || params.response.headers.get('Content-Length');
+    const parsedExpectedBytes = rawHeaderBytes ? Number(rawHeaderBytes) : null;
+    const expectedBytes =
+      parsedExpectedBytes !== null && Number.isFinite(parsedExpectedBytes) && parsedExpectedBytes > 0
+        ? parsedExpectedBytes
+        : null;
+
+    const streamed = await streamReadableToR2Multipart({
+      bucket: params.env.CONVERT_TEMP_R2,
+      r2Key: safeOutputKey,
+      stream: params.response.body,
+      customMetadata: {
+        jobId: params.job.jobId,
+        targetFormat: params.job.targetFormat,
+        expiresAt,
+      },
+      partSizeBytes: DIRECT_STREAM_PART_BYTES,
+      expectedBytes,
+    });
+    return {
+      r2OutputKey: streamed.r2Key,
+      outputBytes: streamed.totalBytes,
+      r2Confirmed: true,
+    };
+  }
+
+  const containerBody = (await params.response.json().catch(() => ({}))) as {
+    uploadedToR2?: boolean;
+    outputBase64?: string;
+    outputBytes?: number;
+  };
+  return persistContainerOutputToR2({
+    env: params.env,
+    job: params.job,
+    containerBody,
+    retentionSeconds: params.retentionSeconds,
+  });
 }
 
 async function hydrateWorkerFfmpegStateFromKv(env: CfConvertEnv): Promise<void> {
@@ -3274,23 +3342,23 @@ export default {
                     ...job,
                     ...(base64Input ? { base64Input } : {}),
                     ...(inputStreamUrl ? { inputStreamUrl, presignedInputUrl: inputStreamUrl } : {}),
-                    ...(outputStreamUrl ? { outputStreamUrl, presignedOutputUrl: outputStreamUrl } : {}),
+                    directStreamResponse: true,
                     syncResponse: true,
                   }),
                   signal: AbortSignal.timeout(Math.max(timeoutMs, 180_000)),
                 });
                 if (!cfRes.ok) {
-                  throw new Error(`CF MediaFfmpegContainer (${mediaPoolName}) HTTP ${cfRes.status}`);
+                  const errBody = (await cfRes.json().catch(() => ({}))) as { error?: string };
+                  throw new Error(
+                    errBody.error
+                      ? `CF MediaFfmpegContainer (${mediaPoolName}): ${errBody.error}`
+                      : `CF MediaFfmpegContainer (${mediaPoolName}) HTTP ${cfRes.status}`
+                  );
                 }
-                const cfJson = (await cfRes.json().catch(() => ({}))) as {
-                  uploadedToR2?: boolean;
-                  outputBase64?: string;
-                  outputBytes?: number;
-                };
-                const persisted = await persistContainerOutputToR2({
+                const persisted = await persistContainerResponseToR2({
                   env,
                   job,
-                  containerBody: cfJson,
+                  response: cfRes,
                   retentionSeconds,
                 });
                 return {
@@ -3367,7 +3435,7 @@ export default {
                   ...job,
                   ...(base64Input ? { base64Input } : {}),
                   ...(inputStreamUrl ? { inputStreamUrl, presignedInputUrl: inputStreamUrl } : {}),
-                  ...(outputStreamUrl ? { outputStreamUrl, presignedOutputUrl: outputStreamUrl } : {}),
+                  directStreamResponse: true,
                 }),
               });
               if (!containerRes.ok) {
@@ -3380,10 +3448,15 @@ export default {
               }
               engineLabel = `Tier 2 Cloudflare Container (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''})`;
               usedProvider = 'cf_container';
-              return (await containerRes.json().catch(() => ({}))) as {
-                uploadedToR2?: boolean;
-                outputBase64?: string;
-                outputBytes?: number;
+              const streamed = await persistContainerResponseToR2({
+                env,
+                job,
+                response: containerRes,
+                retentionSeconds,
+              });
+              return {
+                uploadedToR2: streamed.r2Confirmed,
+                outputBytes: streamed.outputBytes ?? undefined,
               };
             };
 
@@ -3491,18 +3564,28 @@ export default {
                   ...job,
                   ...(base64Input ? { base64Input } : {}),
                   ...(inputStreamUrl ? { inputStreamUrl, presignedInputUrl: inputStreamUrl } : {}),
-                  ...(outputStreamUrl ? { outputStreamUrl, presignedOutputUrl: outputStreamUrl } : {}),
+                  directStreamResponse: true,
                 }),
               });
               if (!nicheRes.ok) {
-                throw new Error(`CF Niche Container (${poolName}) HTTP ${nicheRes.status}`);
+                const errBody = (await nicheRes.json().catch(() => ({}))) as { error?: string };
+                throw new Error(
+                  errBody.error
+                    ? `CF Niche Container (${poolName}): ${errBody.error}`
+                    : `CF Niche Container (${poolName}) HTTP ${nicheRes.status}`
+                );
               }
               usedProvider = 'cf_container';
               engineLabel = `Tier 4 SpecializedNicheContainer (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''} · sleep 45s)`;
-              return (await nicheRes.json().catch(() => ({}))) as {
-                uploadedToR2?: boolean;
-                outputBase64?: string;
-                outputBytes?: number;
+              const streamed = await persistContainerResponseToR2({
+                env,
+                job,
+                response: nicheRes,
+                retentionSeconds,
+              });
+              return {
+                uploadedToR2: streamed.r2Confirmed,
+                outputBytes: streamed.outputBytes ?? undefined,
               };
             };
 
