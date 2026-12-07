@@ -170,6 +170,7 @@ test('repo-only /docs and Azure Bicep/GHCR automation enforce minReplicas=0 and 
   const bicep = fs.readFileSync(bicepPath, 'utf8');
   const minReplicaMatches = bicep.match(/^\s+minReplicas:\s*0\s*$/gm) || [];
   assert.equal(minReplicaMatches.length, 4, 'All 4 Azure Container Apps must enforce minReplicas: 0');
+  assert.equal(bicep.includes('cooldownPeriod'), false, 'cooldownPeriod triggers BCP037/ContainerAppInvalidSchema on 2024-03-01');
   assert.equal(bicep.includes('Microsoft.ContainerRegistry'), false, 'Must not provision paid Azure Container Registry (ACR)');
   assert.equal(bicep.includes('ghcr.io/'), true, 'Must pull container images from free ghcr.io');
   assert.equal(bicep.includes("name: 'ALLOW_CF_INTERNAL_CONTAINER', value: '0'"), true);

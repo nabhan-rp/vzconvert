@@ -71,38 +71,6 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
-// Shared secret array helper
-var commonSecrets = concat(
-  [
-    {
-      name: 'media-worker-secret'
-      value: mediaWorkerSecret
-    }
-    {
-      name: 'callback-hmac-secret'
-      value: callbackHmacSecret
-    }
-  ],
-  usePrivateGhcr
-    ? [
-        {
-          name: 'ghcr-token'
-          value: ghcrToken
-        }
-      ]
-    : []
-)
-
-var commonRegistries = usePrivateGhcr
-  ? [
-      {
-        server: 'ghcr.io'
-        username: toLower(githubOwner)
-        passwordSecretRef: 'ghcr-token'
-      }
-    ]
-  : []
-
 // ── 1. Media & FFmpeg Pool (Smart Hybrid Rotation · 2.0 vCPU / 4 GiB · minReplicas: 0) ──
 resource mediaApp 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${namePrefix}-media'
@@ -112,8 +80,25 @@ resource mediaApp 'Microsoft.App/containerApps@2024-03-01' = {
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
-      secrets: commonSecrets
-      registries: commonRegistries
+      secrets: usePrivateGhcr
+        ? [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+            { name: 'ghcr-token', value: ghcrToken }
+          ]
+        : [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+          ]
+      registries: usePrivateGhcr
+        ? [
+            {
+              server: 'ghcr.io'
+              username: toLower(githubOwner)
+              passwordSecretRef: 'ghcr-token'
+            }
+          ]
+        : null
       ingress: {
         external: true
         targetPort: 8081
@@ -149,7 +134,6 @@ resource mediaApp 'Microsoft.App/containerApps@2024-03-01' = {
       scale: {
         minReplicas: 0
         maxReplicas: 2
-        cooldownPeriod: 60
         rules: [
           {
             name: 'http-concurrency'
@@ -174,8 +158,25 @@ resource nicheApp 'Microsoft.App/containerApps@2024-03-01' = {
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
-      secrets: commonSecrets
-      registries: commonRegistries
+      secrets: usePrivateGhcr
+        ? [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+            { name: 'ghcr-token', value: ghcrToken }
+          ]
+        : [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+          ]
+      registries: usePrivateGhcr
+        ? [
+            {
+              server: 'ghcr.io'
+              username: toLower(githubOwner)
+              passwordSecretRef: 'ghcr-token'
+            }
+          ]
+        : null
       ingress: {
         external: true
         targetPort: 8083
@@ -211,7 +212,6 @@ resource nicheApp 'Microsoft.App/containerApps@2024-03-01' = {
       scale: {
         minReplicas: 0
         maxReplicas: 2
-        cooldownPeriod: 45
         rules: [
           {
             name: 'http-concurrency'
@@ -236,8 +236,25 @@ resource officeApp 'Microsoft.App/containerApps@2024-03-01' = {
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
-      secrets: commonSecrets
-      registries: commonRegistries
+      secrets: usePrivateGhcr
+        ? [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+            { name: 'ghcr-token', value: ghcrToken }
+          ]
+        : [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+          ]
+      registries: usePrivateGhcr
+        ? [
+            {
+              server: 'ghcr.io'
+              username: toLower(githubOwner)
+              passwordSecretRef: 'ghcr-token'
+            }
+          ]
+        : null
       ingress: {
         external: true
         targetPort: 8080
@@ -273,7 +290,6 @@ resource officeApp 'Microsoft.App/containerApps@2024-03-01' = {
       scale: {
         minReplicas: 0
         maxReplicas: 4
-        cooldownPeriod: 45
         rules: [
           {
             name: 'http-concurrency'
@@ -298,8 +314,25 @@ resource assetApp 'Microsoft.App/containerApps@2024-03-01' = {
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
-      secrets: commonSecrets
-      registries: commonRegistries
+      secrets: usePrivateGhcr
+        ? [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+            { name: 'ghcr-token', value: ghcrToken }
+          ]
+        : [
+            { name: 'media-worker-secret', value: mediaWorkerSecret }
+            { name: 'callback-hmac-secret', value: callbackHmacSecret }
+          ]
+      registries: usePrivateGhcr
+        ? [
+            {
+              server: 'ghcr.io'
+              username: toLower(githubOwner)
+              passwordSecretRef: 'ghcr-token'
+            }
+          ]
+        : null
       ingress: {
         external: true
         targetPort: 8082
@@ -335,7 +368,6 @@ resource assetApp 'Microsoft.App/containerApps@2024-03-01' = {
       scale: {
         minReplicas: 0
         maxReplicas: 4
-        cooldownPeriod: 45
         rules: [
           {
             name: 'http-concurrency'
