@@ -318,7 +318,7 @@ function sanitizePdfWinAnsi(input: string): string {
  */
 export async function buildPdfFromMarkdown(
   markdown: string,
-  options?: { title?: string; pageSize?: 'A4' | 'Letter'; watermark?: string }
+  options?: { title?: string; pageSize?: PdfPaperSize; watermark?: string }
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(sanitizePdfWinAnsi(options?.title || 'VZ Convert Document'));
@@ -328,8 +328,8 @@ export async function buildPdfFromMarkdown(
   const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-  const pageWidth = options?.pageSize === 'Letter' ? 612 : 595.28;
-  const pageHeight = options?.pageSize === 'Letter' ? 792 : 841.89;
+  const [pageWidth, pageHeight] =
+    (options?.pageSize && PDF_PAPER_DIMENSIONS_PT[options.pageSize]) || PDF_PAPER_DIMENSIONS_PT.A4;
   const marginX = 52;
   const marginTop = 56;
   const marginBottom = 52;
@@ -838,5 +838,215 @@ ${renderedBody}
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
+
+export interface ClassicPdfMetadata {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+  producer: string;
+  pageCount: number;
+}
+
+export type PdfPaperSize = 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | 'F4';
+
+export const PDF_PAPER_DIMENSIONS_PT: Record<PdfPaperSize, [number, number]> = {
+  A4: [595.28, 841.89],
+  Letter: [612, 792],
+  Legal: [612, 1008],
+  A3: [841.89, 1190.55],
+  A5: [419.53, 595.28],
+  F4: [612, 936],
+};
+
+/**
+ * Reads classic PDF Info Dictionary metadata (Title, Author, Subject, Keywords, Creator, Producer)
+ * just like classic Windows/SourceForge PDF metadata editors (BeCyPDFMetaEdit / PDFInfoGUI).
+ */
+export async function readPdfMetadata(pdfBytes: Uint8Array): Promise<ClassicPdfMetadata> {
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
+  return {
+    title: doc.getTitle() || '',
+    author: doc.getAuthor() || '',
+    subject: doc.getSubject() || '',
+    keywords: doc.getKeywords() || '',
+    creator: doc.getCreator() || '',
+    producer: doc.getProducer() || '',
+    pageCount: doc.getPageCount(),
+  };
+}
+
+/**
+ * Updates classic PDF Info Dictionary metadata in-place locally without re-encoding page content.
+ */
+export async function editPdfMetadata(
+  pdfBytes: Uint8Array,
+  meta: Partial<Omit<ClassicPdfMetadata, 'pageCount'>>
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
+  if (meta.title !== undefined) doc.setTitle(meta.title);
+  if (meta.author !== undefined) doc.setAuthor(meta.author);
+  if (meta.subject !== undefined) doc.setSubject(meta.subject);
+  if (meta.keywords !== undefined) {
+    const kwList = meta.keywords
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    doc.setKeywords(kwList);
+  }
+  if (meta.creator !== undefined) doc.setCreator(meta.creator);
+  if (meta.producer !== undefined) doc.setProducer(meta.producer);
+  doc.setModificationDate(new Date());
+  const outBytes = await doc.save({ useObjectStreams: true });
+  return { bytes: new Uint8Array(outBytes), pageCount: doc.getPageCount() };
+}
+
+/**
+ * Resizes and centers every page of a PDF onto a standard paper size (A4, Letter, Legal, A3, A5, F4).
+ */
+export async function resizePdfPages(
+  pdfBytes: Uint8Array,
+  pageSize: PdfPaperSize = 'A4',
+  orientation: 'auto' | 'portrait' | 'landscape' = 'auto'
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const dstDoc = await PDFDocument.create();
+  const [baseW, baseH] = PDF_PAPER_DIMENSIONS_PT[pageSize] || PDF_PAPER_DIMENSIONS_PT.A4;
+  const pageIndices = srcDoc.getPageIndices();
+  const embeddedPages = await dstDoc.embedPages(srcDoc.getPages());
+
+  for (let i = 0; i < pageIndices.length; i++) {
+    const emb = embeddedPages[i];
+    const srcIsLandscape = emb.width > emb.height;
+    const useLandscape =
+      orientation === 'landscape' || (orientation === 'auto' && srcIsLandscape);
+    const targetW = useLandscape ? baseH : baseW;
+    const targetH = useLandscape ? baseW : baseH;
+    const page = dstDoc.addPage([targetW, targetH]);
+    const scale = Math.min(targetW / Math.max(1, emb.width), targetH / Math.max(1, emb.height));
+    const drawW = emb.width * scale;
+    const drawH = emb.height * scale;
+    page.drawPage(emb, {
+      x: (targetW - drawW) / 2,
+      y: (targetH - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    });
+  }
+
+  const outBytes = await dstDoc.save({ useObjectStreams: true });
+  return { bytes: new Uint8Array(outBytes), pageCount: dstDoc.getPageCount() };
+}
+
+/**
+ * Reorders or deletes pages according to a 1-indexed sequence string (e.g. "2, 1, 4-5").
+ */
+export async function reorderOrDeletePdfPages(
+  pdfBytes: Uint8Array,
+  orderSpec: string
+): Promise<{ bytes: Uint8Array; pageCount: number; selectedPages: number[] }> {
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const total = srcDoc.getPageCount();
+  const selected: number[] = [];
+
+  for (const rawPart of orderSpec.split(',')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const a = Math.max(1, Math.min(total, Number(rangeMatch[1])));
+      const b = Math.max(1, Math.min(total, Number(rangeMatch[2])));
+      const step = a <= b ? 1 : -1;
+      for (let p = a; step > 0 ? p <= b : p >= b; p += step) {
+        selected.push(p);
+      }
+    } else if (/^\d+$/.test(part)) {
+      const n = Number(part);
+      if (n >= 1 && n <= total) selected.push(n);
+    }
+  }
+
+  if (selected.length === 0) {
+    throw new Error(`Urutan halaman tidak valid. Dokumen memiliki ${total} halaman (contoh: 1, 2 atau 2, 1).`);
+  }
+
+  const dstDoc = await PDFDocument.create();
+  const copied = await dstDoc.copyPages(
+    srcDoc,
+    selected.map((p) => p - 1)
+  );
+  for (const page of copied) {
+    dstDoc.addPage(page);
+  }
+  const outBytes = await dstDoc.save({ useObjectStreams: true });
+  return { bytes: new Uint8Array(outBytes), pageCount: dstDoc.getPageCount(), selectedPages: selected };
+}
+
+/**
+ * Stamps page numbers (and optional footer/header note) onto every page of a PDF.
+ */
+export async function stampPdfPageNumbers(
+  pdfBytes: Uint8Array,
+  opts: {
+    position?: 'bottom-center' | 'bottom-right' | 'top-right';
+    prefix?: string;
+    startNumber?: number;
+  } = {}
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const pages = doc.getPages();
+  const total = pages.length;
+  const startNum = Number.isFinite(opts.startNumber) ? Math.max(1, Math.round(opts.startNumber!)) : 1;
+  const prefix = (opts.prefix || '').trim();
+  const position = opts.position || 'bottom-center';
+
+  pages.forEach((page, idx) => {
+    const { width, height } = page.getSize();
+    const label = prefix
+      ? `${prefix} ${startNum + idx} / ${startNum + total - 1}`
+      : `${startNum + idx} / ${startNum + total - 1}`;
+    const fontSize = 10;
+    const textWidth = font.widthOfTextAtSize(label, fontSize);
+    const x =
+      position === 'bottom-center'
+        ? Math.max(24, (width - textWidth) / 2)
+        : Math.max(24, width - textWidth - 32);
+    const y = position === 'top-right' ? Math.max(24, height - 28) : 22;
+
+    page.drawText(label, {
+      x,
+      y,
+      size: fontSize,
+      font,
+      color: rgb(0.35, 0.4, 0.48),
+    });
+  });
+
+  const outBytes = await doc.save({ useObjectStreams: true });
+  return { bytes: new Uint8Array(outBytes), pageCount: total };
+}
+
+/**
+ * Rebuilds a PDF using compressed object streams (and optionally strips Info metadata)
+ * for instant local size optimization without uploading to any server.
+ */
+export async function optimizePdfLocally(
+  pdfBytes: Uint8Array,
+  stripMetadata = false
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const dstDoc = await PDFDocument.create();
+  const copied = await dstDoc.copyPages(srcDoc, srcDoc.getPageIndices());
+  for (const page of copied) dstDoc.addPage(page);
+  if (!stripMetadata) {
+    if (srcDoc.getTitle()) dstDoc.setTitle(srcDoc.getTitle()!);
+    if (srcDoc.getAuthor()) dstDoc.setAuthor(srcDoc.getAuthor()!);
+  }
+  const outBytes = await dstDoc.save({ useObjectStreams: true });
+  return { bytes: new Uint8Array(outBytes), pageCount: dstDoc.getPageCount() };
+}
+
 
 

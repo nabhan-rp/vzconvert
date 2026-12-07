@@ -290,25 +290,61 @@ const server = http.createServer(async (req, res) => {
           await downloadInputStreamToFile(resolvedInputUrl, inputPath);
         }
 
+        const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
+        const buildConvertArgs = (srcFile, dstFile) => {
+          const cArgs = [srcFile];
+          const rot = Number(opts.rotate);
+          if (rot === 90 || rot === 180 || rot === 270) cArgs.push('-rotate', String(rot));
+          const ALLOWED_AR = new Set(['16:9','9:16','4:3','3:4','1:1','21:9','3:2','4:5']);
+          if (typeof opts.aspectRatio === 'string' && ALLOWED_AR.has(opts.aspectRatio)) {
+            cArgs.push('-gravity', 'center', '-crop', `${opts.aspectRatio}`, '+repage');
+          }
+          const maxW = Number(opts.maxWidth);
+          const maxH = Number(opts.maxHeight);
+          if ((Number.isFinite(maxW) && maxW >= 16 && maxW <= 12000) || (Number.isFinite(maxH) && maxH >= 16 && maxH <= 12000)) {
+            const wStr = Number.isFinite(maxW) && maxW >= 16 ? String(Math.round(maxW)) : '';
+            const hStr = Number.isFinite(maxH) && maxH >= 16 ? String(Math.round(maxH)) : '';
+            cArgs.push('-resize', `${wStr}x${hStr}>`);
+          }
+          if (typeof opts.backgroundHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(opts.backgroundHex) && ['jpg','jpeg','bmp'].includes(dstExt)) {
+            cArgs.push('-background', opts.backgroundHex, '-flatten');
+          }
+          const q = Number(opts.quality);
+          if (Number.isFinite(q) && q >= 1 && q <= 100) cArgs.push('-quality', String(Math.round(q)));
+          if (opts.stripMetadata === true) {
+            cArgs.push('-strip');
+          } else {
+            const cleanTxt = (v, m = 180) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, m) : '';
+            const desc = cleanTxt(opts.exifDescription, 240);
+            const artist = cleanTxt(opts.exifArtist, 120);
+            const copy = cleanTxt(opts.exifCopyright, 160);
+            if (desc) cArgs.push('-set', 'comment', desc);
+            if (artist) cArgs.push('-set', 'exif:Artist', artist);
+            if (copy) cArgs.push('-set', 'exif:Copyright', copy);
+          }
+          cArgs.push(dstFile);
+          return cArgs;
+        };
+
         if (RAW_EXTS.has(srcExt)) {
           const ppmPath = assertConfinedPath(workDir, `${inputPath}.tiff`);
           await runCmd('dcraw_emu', ['-T', '-w', '-o', '1', inputPath]);
-          await runCmd('convert', [ppmPath, outputPath]);
+          await runCmd('convert', buildConvertArgs(ppmPath, outputPath));
         } else if (srcExt === 'heic' || srcExt === 'heif') {
           const tmpPng = assertConfinedPath(workDir, path.join(workDir, 'decoded.png'));
           await runCmd('heif-convert', [inputPath, tmpPng]);
-          await runCmd('convert', [tmpPng, outputPath]);
+          await runCmd('convert', buildConvertArgs(tmpPng, outputPath));
         } else if (srcExt === 'jxl') {
           const tmpPng = assertConfinedPath(workDir, path.join(workDir, 'decoded.png'));
           await runCmd('djxl', [inputPath, tmpPng]);
-          await runCmd('convert', [tmpPng, outputPath]);
+          await runCmd('convert', buildConvertArgs(tmpPng, outputPath));
         } else if (srcExt === 'xps') {
           await runCmd('mutool', ['convert', '-o', outputPath, inputPath]);
         } else if (VECTOR_EXTS.has(srcExt)) {
           if ((srcExt === 'svg' || srcExt === 'svgz') && ['png', 'pdf', 'ps', 'eps'].includes(dstExt)) {
             await runCmd('rsvg-convert', ['-f', dstExt, '-o', outputPath, inputPath]);
           } else {
-            await runCmd('convert', [inputPath, outputPath]);
+            await runCmd('convert', buildConvertArgs(inputPath, outputPath));
           }
         } else if (FONT_EXTS.has(srcExt) && FONT_EXTS.has(dstExt)) {
           if (srcExt === 'ttf' && dstExt === 'woff2') {
@@ -336,10 +372,12 @@ const server = http.createServer(async (req, res) => {
               await runCmd('unar', ['-no-directory', '-o', extractDir, inputPath]);
             }
           }
+          const compLevelRaw = Number(opts.archiveCompressionLevel);
+          const compLevel = Number.isFinite(compLevelRaw) ? Math.max(0, Math.min(9, Math.round(compLevelRaw))) : 5;
           if (dstExt === 'zip' || dstExt === 'jar') {
-            await runCmd('7z', ['a', '-tzip', outputPath, `${extractDir}/.`]);
+            await runCmd('7z', ['a', '-tzip', `-mx=${compLevel}`, outputPath, `${extractDir}/.`]);
           } else if (dstExt === '7z') {
-            await runCmd('7z', ['a', '-t7z', outputPath, `${extractDir}/.`]);
+            await runCmd('7z', ['a', '-t7z', `-mx=${compLevel}`, outputPath, `${extractDir}/.`]);
           } else if (dstExt === 'tar.gz' || dstExt === 'tgz' || dstExt === 'gz') {
             await runCmd('tar', ['-czf', outputPath, '-C', extractDir, '.']);
           } else if (dstExt === 'tar.xz' || dstExt === 'xz') {
@@ -352,7 +390,7 @@ const server = http.createServer(async (req, res) => {
             await runCmd('tar', ['-cf', outputPath, '-C', extractDir, '.']);
           }
         } else {
-          await runCmd('convert', [inputPath, outputPath]);
+          await runCmd('convert', buildConvertArgs(inputPath, outputPath));
         }
 
         const stat = await fs.stat(outputPath);

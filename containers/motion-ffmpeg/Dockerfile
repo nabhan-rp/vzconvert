@@ -280,7 +280,152 @@ const server = http.createServer(async (req, res) => {
       let outputBytes = 0;
 
       if (hasInput) {
-        await runCmd('ffmpeg', ['-y', '-i', inputPath, outputPath]);
+        const opts = job.options && typeof job.options === 'object' ? job.options : {};
+        const AUDIO_ONLY = new Set(['mp3','wav','aac','m4a','flac','ogg','oga','opus','wma','aiff','aif','ac3','amr','mka','alac','caf','mp2','wv']);
+        const LOSSLESS_AUDIO = new Set(['wav','flac','aiff','aif','alac','caf','wv']);
+        const VCODEC_MAP = { h264: 'libx264', h265: 'libx265', mpeg4: 'mpeg4', mpeg2: 'mpeg2video', vp9: 'libvpx-vp9', vp8: 'libvpx', av1: 'libaom-av1', copy: 'copy' };
+        const ACODEC_MAP = { aac: 'aac', mp3: 'libmp3lame', opus: 'libopus', flac: 'flac', pcm: 'pcm_s16le', ac3: 'ac3', vorbis: 'libvorbis', copy: 'copy' };
+        const RES_H = { '2160p': 2160, '1440p': 1440, '1080p': 1080, '720p': 720, '480p': 480, '360p': 360 };
+        const AR_MAP = { '16:9': '16/9', '9:16': '9/16', '4:3': '4/3', '3:4': '3/4', '1:1': '1', '21:9': '21/9', '3:2': '3/2', '4:5': '4/5' };
+        const ALLOWED_VBR = new Set(['500k','1000k','1500k','2500k','4000k','6000k','8000k','12000k','20000k']);
+        const ALLOWED_ABR = new Set(['64k','96k','128k','160k','192k','256k','320k']);
+        const ALLOWED_FPS = new Set([12,15,24,25,30,48,50,60]);
+        const ALLOWED_SR = new Set([16000,22050,44100,48000,96000]);
+        const cleanMeta = (v, max = 160) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max) : '';
+
+        const ffArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-i', inputPath];
+
+        if (AUDIO_ONLY.has(dstExt)) {
+          ffArgs.push('-vn');
+          const reqAc = typeof opts.audioCodec === 'string' && ACODEC_MAP[opts.audioCodec] ? ACODEC_MAP[opts.audioCodec] : null;
+          if (reqAc) ffArgs.push('-c:a', reqAc);
+          else if (dstExt === 'mp3') ffArgs.push('-c:a', 'libmp3lame');
+          else if (dstExt === 'aac' || dstExt === 'm4a') ffArgs.push('-c:a', 'aac');
+          else if (dstExt === 'flac') ffArgs.push('-c:a', 'flac');
+          else if (dstExt === 'opus') ffArgs.push('-c:a', 'libopus');
+          else if (dstExt === 'ogg' || dstExt === 'oga') ffArgs.push('-c:a', 'libvorbis');
+          else if (dstExt === 'wav') ffArgs.push('-c:a', 'pcm_s16le');
+          else if (dstExt === 'ac3') ffArgs.push('-c:a', 'ac3');
+          else if (dstExt === 'amr') ffArgs.push('-c:a', 'libopencore_amrnb', '-ar', '8000', '-ac', '1');
+
+          if (typeof opts.audioBitrate === 'string' && ALLOWED_ABR.has(opts.audioBitrate) && !LOSSLESS_AUDIO.has(dstExt) && dstExt !== 'amr') {
+            ffArgs.push('-b:a', opts.audioBitrate);
+          }
+          const compLvl = Number(opts.audioCompressionLevel);
+          if (Number.isFinite(compLvl) && compLvl >= 0 && compLvl <= 12) {
+            if (dstExt === 'flac') ffArgs.push('-compression_level', String(Math.round(compLvl)));
+            else if (dstExt === 'mp3' || dstExt === 'ogg' || dstExt === 'oga') ffArgs.push('-q:a', String(Math.min(9, Math.round(compLvl))));
+          }
+          const sr = Number(opts.sampleRate);
+          if (ALLOWED_SR.has(sr) && dstExt !== 'amr') ffArgs.push('-ar', String(sr));
+          if (dstExt !== 'amr') {
+            if (opts.audioChannels === 'mono' || opts.mono === true) ffArgs.push('-ac', '1');
+            else if (opts.audioChannels === 'stereo') ffArgs.push('-ac', '2');
+          }
+        } else {
+          const filters = [];
+          const rot = Number(opts.rotate);
+          if (rot === 90) filters.push('transpose=1');
+          else if (rot === 180) filters.push('transpose=1,transpose=1');
+          else if (rot === 270) filters.push('transpose=2');
+
+          if (typeof opts.aspectRatio === 'string' && AR_MAP[opts.aspectRatio]) {
+            const ar = AR_MAP[opts.aspectRatio];
+            filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
+          }
+          if (typeof opts.resolution === 'string' && RES_H[opts.resolution]) {
+            filters.push(`scale=-2:'min(${RES_H[opts.resolution]},ih)'`);
+          } else if (dstExt !== 'gif' && ['3gp','3g2','mp4','mov','mkv','m4v'].includes(dstExt)) {
+            filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+          }
+
+          if (dstExt === 'gif') {
+            const fpsNum = Number(opts.videoFps);
+            filters.push(`fps=${ALLOWED_FPS.has(fpsNum) ? fpsNum : 12}`);
+            if (!opts.resolution || opts.resolution === 'original') {
+              filters.push('scale=min(640\\,iw):-2:flags=lanczos');
+            }
+            ffArgs.push('-vf', filters.join(','), '-loop', '0');
+          } else {
+            const reqVc = typeof opts.videoCodec === 'string' && VCODEC_MAP[opts.videoCodec] ? opts.videoCodec : 'auto';
+            const crfNum = Number(opts.videoCrf);
+            const hasCrf = Number.isFinite(crfNum) && crfNum >= 14 && crfNum <= 42;
+            const hasVbr = typeof opts.videoBitrate === 'string' && ALLOWED_VBR.has(opts.videoBitrate);
+            const fpsNum = Number(opts.videoFps);
+            const hasFps = ALLOWED_FPS.has(fpsNum);
+
+            if (reqVc === 'copy' && filters.length === 0 && !hasFps && !hasVbr && !hasCrf) {
+              ffArgs.push('-c:v', 'copy');
+            } else {
+              let vEnc = reqVc !== 'auto' && reqVc !== 'copy' ? VCODEC_MAP[reqVc] : null;
+              if (!vEnc) {
+                if (dstExt === 'webm') vEnc = 'libvpx-vp9';
+                else if (dstExt === 'ogv') vEnc = 'libvpx';
+                else if (dstExt === 'avi' || dstExt === 'wmv' || dstExt === 'asf') vEnc = 'mpeg4';
+                else if (dstExt === 'mpg' || dstExt === 'mpeg' || dstExt === 'vob') vEnc = 'mpeg2video';
+                else vEnc = 'libx264';
+              }
+              ffArgs.push('-c:v', vEnc);
+              if (vEnc === 'libx264' || vEnc === 'libx265') {
+                ffArgs.push('-preset', 'veryfast', '-pix_fmt', 'yuv420p');
+                if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : (vEnc === 'libx265' ? 26 : 23)));
+              } else if (vEnc === 'mpeg4') {
+                ffArgs.push('-pix_fmt', 'yuv420p');
+                if (!hasVbr) ffArgs.push('-q:v', '5');
+              } else if (vEnc === 'libvpx-vp9') {
+                ffArgs.push('-b:v', hasVbr ? opts.videoBitrate : '0');
+                if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : 32));
+                ffArgs.push('-deadline', 'realtime', '-cpu-used', '4');
+              }
+              if (hasVbr && vEnc !== 'libvpx-vp9') ffArgs.push('-b:v', opts.videoBitrate);
+              if (filters.length > 0) ffArgs.push('-vf', filters.join(','));
+              if (hasFps) ffArgs.push('-r', String(fpsNum));
+            }
+
+            const reqAc = typeof opts.audioCodec === 'string' && ACODEC_MAP[opts.audioCodec] ? ACODEC_MAP[opts.audioCodec] : null;
+            let aEnc = reqAc;
+            if (!aEnc) {
+              if (dstExt === 'webm') aEnc = 'libopus';
+              else if (dstExt === 'ogv') aEnc = 'libvorbis';
+              else if (dstExt === 'avi') aEnc = 'libmp3lame';
+              else if (dstExt === 'vob') aEnc = 'ac3';
+              else aEnc = 'aac';
+            }
+            ffArgs.push('-c:a', aEnc);
+            if (aEnc !== 'copy') {
+              if (typeof opts.audioBitrate === 'string' && ALLOWED_ABR.has(opts.audioBitrate)) ffArgs.push('-b:a', opts.audioBitrate);
+              else if (dstExt === '3gp' || dstExt === '3g2') ffArgs.push('-b:a', '128k');
+              const sr = Number(opts.sampleRate);
+              if (ALLOWED_SR.has(sr)) ffArgs.push('-ar', String(sr));
+              else if (dstExt === '3gp' || dstExt === '3g2') ffArgs.push('-ar', '44100');
+              if (opts.audioChannels === 'mono' || opts.mono === true) ffArgs.push('-ac', '1');
+              else if (opts.audioChannels === 'stereo') ffArgs.push('-ac', '2');
+            }
+            if (['mp4','mov','m4v','3gp','3g2'].includes(dstExt)) {
+              ffArgs.push('-movflags', '+faststart');
+            }
+          }
+        }
+
+        if (opts.stripMetadata === true) {
+          ffArgs.push('-map_metadata', '-1');
+        } else {
+          const mTitle = cleanMeta(opts.metaTitle);
+          const mArtist = cleanMeta(opts.metaArtist);
+          const mAlbum = cleanMeta(opts.metaAlbum);
+          const mYear = cleanMeta(opts.metaYear, 10);
+          const mGenre = cleanMeta(opts.metaGenre, 80);
+          const mComment = cleanMeta(opts.metaComment, 240);
+          if (mTitle) ffArgs.push('-metadata', `title=${mTitle}`);
+          if (mArtist) ffArgs.push('-metadata', `artist=${mArtist}`);
+          if (mAlbum) ffArgs.push('-metadata', `album=${mAlbum}`);
+          if (mYear && /^\d{4}$/.test(mYear)) ffArgs.push('-metadata', `date=${mYear}`);
+          if (mGenre) ffArgs.push('-metadata', `genre=${mGenre}`);
+          if (mComment) ffArgs.push('-metadata', `comment=${mComment}`);
+        }
+
+        ffArgs.push(outputPath);
+        await runCmd('ffmpeg', ffArgs);
         const stat = await fs.stat(outputPath);
         outputBytes = stat.size;
 

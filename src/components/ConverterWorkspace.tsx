@@ -46,6 +46,8 @@ import type {
   QueueStatusResponse,
 } from '../types/converter';
 import { LiveQueueStatusCard } from './LiveQueueStatusCard';
+import { FileAdvancedOptionsPanel } from './FileAdvancedOptionsPanel';
+import { getAdvancedOptionsCapabilities } from '../utils/advancedOptionsMatrix';
 import { resolvePoolKeyForJob } from '../utils/containerPoolScheduler';
 import { resolveQueueItemPublicLifecycle } from '../utils/r2MultipartAndStream';
 import {
@@ -769,10 +771,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 liveTier === 'azure_media_worker' ||
                 liveTier === 'cf_container' ||
                 liveTier === 'cf_niche_container';
-              const showOptions = openOptionsId === item.id;
-              const isImage = ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'ico', 'svg'].includes(item.sourceExt);
-              const isTabular = ['csv', 'tsv', 'xlsx', 'ods', 'json', 'yaml', 'xml'].includes(item.sourceExt);
-              const isPdfTarget = item.targetExt === 'pdf';
+              const advCaps = getAdvancedOptionsCapabilities(item.sourceExt, item.targetExt);
+              const showOptions = openOptionsId === item.id && advCaps.hasAdvancedConfigs;
               const itemMaxMb = getMaxFileMbForExtension(
                 item.sourceExt,
                 authUser.isAuthenticated,
@@ -901,11 +901,12 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                         </select>
                       </div>
 
-                      {(ocrEligible || isImage || isTabular || isPdfTarget) ? (
+                      {advCaps.hasAdvancedConfigs ? (
                         <button
                           type="button"
                           onClick={() => setOpenOptionsId(showOptions ? null : item.id)}
-                          aria-label="Pengaturan konversi"
+                          aria-expanded={showOptions}
+                          aria-label={lang === 'id' ? `Opsi lanjutan untuk ${item.file.name}` : `Advanced options for ${item.file.name}`}
                           className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                             showOptions
                               ? 'border-[#2563EB] text-[#2563EB] bg-blue-50 dark:bg-blue-500/15 dark:text-blue-300'
@@ -913,7 +914,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                           }`}
                         >
                           <SlidersHorizontal className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">{lang === 'id' ? 'Opsi' : 'Options'}</span>
+                          <span className="hidden sm:inline">{lang === 'id' ? 'Opsi Lanjutan' : 'Advanced'}</span>
                         </button>
                       ) : null}
 
@@ -1093,181 +1094,14 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                     </div>
                   ) : null}
 
-                  {/* Collapsible Per-File Options (including OCR Language & Mode) */}
+                  {/* Output-Driven Per-File Advanced Options Box (only shown when advCaps.hasAdvancedConfigs === true) */}
                   {showOptions ? (
-                    <div className="rounded-lg border border-slate-200 dark:border-[#262C39] bg-slate-50 dark:bg-[#0F1218] p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                      {ocrEligible ? (
-                        <>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Ekstraksi Teks OCR' : 'OCR Text Extraction'}
-                            </span>
-                            <select
-                              value={ocrOn ? 'on' : 'off'}
-                              onChange={(e) =>
-                                onUpdateOptions(item.id, {
-                                  ocrEnabled: e.target.value === 'on',
-                                  ocrLanguage: item.options.ocrLanguage || 'ind+eng',
-                                })
-                              }
-                              className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100"
-                            >
-                              <option value="off">{lang === 'id' ? 'Nonaktif (Teks Native Saja)' : 'Off (Native Text Only)'}</option>
-                              <option value="on">{lang === 'id' ? 'Aktif (Pindai Teks / Tesseract OCR)' : 'On (Tesseract OCR Scan)'}</option>
-                            </select>
-                          </label>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Bahasa OCR' : 'OCR Language'}
-                            </span>
-                            <select
-                              disabled={!ocrOn}
-                              value={item.options.ocrLanguage || 'ind+eng'}
-                              onChange={(e) =>
-                                onUpdateOptions(item.id, {
-                                  ocrLanguage: e.target.value as OcrLanguageCode,
-                                })
-                              }
-                              className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100 disabled:opacity-50"
-                            >
-                              <option value="ind+eng">Indonesia + English (ind+eng)</option>
-                              <option value="ind">Bahasa Indonesia (ind)</option>
-                              <option value="eng">English (eng)</option>
-                              <option value="jpn">Japanese (jpn)</option>
-                              <option value="ara">Arabic (ara)</option>
-                              <option value="chi_sim">Chinese Simplified (chi_sim)</option>
-                            </select>
-                          </label>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Mode Output OCR' : 'OCR Output Mode'}
-                            </span>
-                            <select
-                              disabled={!ocrOn}
-                              value={item.options.ocrMode || 'extract_text'}
-                              onChange={(e) =>
-                                onUpdateOptions(item.id, { ocrMode: e.target.value as OcrMode })
-                              }
-                              className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100 disabled:opacity-50"
-                            >
-                              <option value="extract_text">Ekstrak Teks (TXT / MD / DOCX)</option>
-                              <option value="searchable_pdf">Searchable PDF (OCRmyPDF Layer)</option>
-                            </select>
-                          </label>
-                        </>
-                      ) : null}
-
-                      {isImage ? (
-                        <>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Kualitas Kompresi' : 'Quality'} ({item.options.quality ?? 88}%)
-                            </span>
-                            <input
-                              type="range"
-                              min={20}
-                              max={100}
-                              value={item.options.quality ?? 88}
-                              onChange={(e) => onUpdateOptions(item.id, { quality: Number(e.target.value) })}
-                              className="w-full accent-[#2563EB]"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Lebar Maksimum (px)' : 'Max Width (px)'}
-                            </span>
-                            <input
-                              type="number"
-                              min={64}
-                              max={4096}
-                              placeholder="Asli"
-                              value={item.options.maxWidth ?? ''}
-                              onChange={(e) =>
-                                onUpdateOptions(item.id, {
-                                  maxWidth: e.target.value ? Number(e.target.value) : undefined,
-                                })
-                              }
-                              className="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-slate-900 dark:text-slate-100"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Latar Belakang (JPG/BMP)' : 'Flatten Background'}
-                            </span>
-                            <input
-                              type="color"
-                              value={item.options.backgroundHex || '#FFFFFF'}
-                              onChange={(e) => onUpdateOptions(item.id, { backgroundHex: e.target.value })}
-                              className="h-8 w-16 rounded border border-slate-200 dark:border-[#2A303E] bg-transparent cursor-pointer"
-                            />
-                          </label>
-                        </>
-                      ) : null}
-
-                      {isTabular ? (
-                        <>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Pemisah CSV' : 'CSV Delimiter'}
-                            </span>
-                            <select
-                              value={item.options.delimiter || ','}
-                              onChange={(e) =>
-                                onUpdateOptions(item.id, { delimiter: e.target.value as ',' | ';' | '\t' })
-                              }
-                              className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100"
-                            >
-                              <option value=",">Koma (,)</option>
-                              <option value=";">Titik Koma (;)</option>
-                              <option value={'\t'}>Tab (TSV)</option>
-                            </select>
-                          </label>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Nama Lembar (Sheet)' : 'Sheet Name'}
-                            </span>
-                            <input
-                              type="text"
-                              value={item.options.sheetName || 'VZ Convert'}
-                              onChange={(e) => onUpdateOptions(item.id, { sheetName: e.target.value })}
-                              className="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100"
-                            />
-                          </label>
-                        </>
-                      ) : null}
-
-                      {isPdfTarget ? (
-                        <>
-                          <label className="space-y-1">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Ukuran Kertas PDF' : 'PDF Page Size'}
-                            </span>
-                            <select
-                              value={item.options.pageSize || 'A4'}
-                              onChange={(e) =>
-                                onUpdateOptions(item.id, { pageSize: e.target.value as 'A4' | 'Letter' })
-                              }
-                              className="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100"
-                            >
-                              <option value="A4">A4 (210 × 297 mm)</option>
-                              <option value="Letter">US Letter</option>
-                            </select>
-                          </label>
-                          <label className="space-y-1 sm:col-span-2">
-                            <span className="block font-medium text-slate-700 dark:text-slate-300">
-                              {lang === 'id' ? 'Watermark Opsional' : 'Optional Watermark'}
-                            </span>
-                            <input
-                              type="text"
-                              placeholder="Contoh: DRAF INTERNAL · VZ.GAY"
-                              value={item.options.pdfWatermark || ''}
-                              onChange={(e) => onUpdateOptions(item.id, { pdfWatermark: e.target.value })}
-                              className="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-900 dark:text-slate-100"
-                            />
-                          </label>
-                        </>
-                      ) : null}
-                    </div>
+                    <FileAdvancedOptionsPanel
+                      item={item}
+                      lang={lang}
+                      capabilities={advCaps}
+                      onUpdateOptions={onUpdateOptions}
+                    />
                   ) : null}
                 </div>
               );

@@ -21,6 +21,7 @@ import {
 import { APP_VERSION } from '../src/data/i18n';
 import type {
   ContainerPoolKey,
+  ConversionOptions,
   EcosystemSourceApp,
   FfmpegEngineTarget,
   FfmpegRoutingMode,
@@ -31,6 +32,10 @@ import type {
   ServerConversionJob,
   ShareLinkRecord,
 } from '../src/types/converter';
+import {
+  isScannerProbePath,
+  sanitizeConversionOptions,
+} from '../src/utils/advancedOptionsMatrix';
 import {
   ContainerPoolCoordinator,
   resolvePoolKeyForJob,
@@ -226,6 +231,7 @@ interface QueueJobMessage {
   poolKey?: ContainerPoolKey | null;
   inputBytes?: number;
   ffmpegModeOverride?: FfmpegRoutingMode;
+  options?: ConversionOptions;
 }
 
 const KV_FFMPEG_MODE_KEY = 'config:ffmpeg_routing_mode';
@@ -857,6 +863,7 @@ async function enqueueConversionJobRecord(
     ocrLanguage?: OcrLanguageCode | null;
     r2InputKey?: string | null;
     ffmpegModeOverride?: FfmpegRoutingMode;
+    options?: ConversionOptions;
     notesPrefix?: string;
   }
 ): Promise<ServerConversionJob> {
@@ -942,6 +949,7 @@ async function enqueueConversionJobRecord(
       poolKey,
       inputBytes,
       ffmpegModeOverride: params.ffmpegModeOverride,
+      options: params.options ? sanitizeConversionOptions(params.options) : undefined,
     });
   }
 
@@ -1136,7 +1144,8 @@ export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
  */
 abstract class BaseVzContainer extends DurableObject<CfConvertEnv> {
   abstract readonly defaultPort: number;
-  readonly sleepAfter: string = '1m';
+  /** Numeric inactivity timeout in milliseconds required by Cloudflare `ctx.container.setInactivityTimeout(ms)` */
+  readonly sleepAfterMs: number = 60_000;
 
   protected getContainerEnv(): Record<string, string> {
     const containerEnv: Record<string, string> = {
@@ -1153,62 +1162,93 @@ abstract class BaseVzContainer extends DurableObject<CfConvertEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const container = this.ctx.container;
-    if (!container) {
+    try {
+      const container = this.ctx.container;
+      if (!container) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'Cloudflare Container runtime tidak tersedia pada binding ini.' }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (!container.running) {
+        container.start({
+          env: this.getContainerEnv(),
+          enableInternet: true,
+        });
+      }
+      try {
+        container.setInactivityTimeout?.(this.sleepAfterMs);
+      } catch (timeoutErr) {
+        console.warn('[VZContainerTimeoutWarn]', {
+          port: this.defaultPort,
+          sleepAfterMs: this.sleepAfterMs,
+          error: timeoutErr instanceof Error ? timeoutErr.message : String(timeoutErr),
+        });
+      }
+
+      const bodyBuffer =
+        request.method !== 'GET' && request.method !== 'HEAD' ? await request.arrayBuffer() : undefined;
+      const tcpPort = container.getTcpPort(this.defaultPort);
+
+      let lastErr: unknown = null;
+      const maxAttempts = 20;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          const forwarded = new Request(request.url, {
+            method: request.method,
+            headers: request.headers,
+            body: bodyBuffer ? bodyBuffer.slice(0) : undefined,
+          });
+          return await tcpPort.fetch(forwarded);
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+          const isBooting =
+            msg.includes('econnrefused') ||
+            msg.includes('connect') ||
+            msg.includes('listening') ||
+            msg.includes('starting') ||
+            msg.includes('reset') ||
+            msg.includes('not running');
+          if (!isBooting || attempt === maxAttempts - 1) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+      }
+
+      console.error('[VZContainerFetchError]', {
+        port: this.defaultPort,
+        error: lastErr instanceof Error ? lastErr.message : String(lastErr),
+      });
       return new Response(
-        JSON.stringify({ ok: false, error: 'Cloudflare Container runtime tidak tersedia pada binding ini.' }),
-        { status: 503, headers: { 'Content-Type': 'application/json' } }
+        JSON.stringify({
+          ok: false,
+          error: lastErr instanceof Error ? lastErr.message : 'Container gagal merespons pada port internal.',
+        }),
+        { status: 502, headers: { 'Content-Type': 'application/json' } }
+      );
+    } catch (fatalErr) {
+      console.error('[VZContainerFatalError]', {
+        port: this.defaultPort,
+        error: fatalErr instanceof Error ? fatalErr.message : String(fatalErr),
+      });
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: fatalErr instanceof Error ? fatalErr.message : 'Kesalahan internal saat memulai container.',
+        }),
+        { status: 500, headers: { 'Content-Type': 'application/json' } }
       );
     }
-
-    if (!container.running) {
-      container.start({ env: this.getContainerEnv() });
-      container.setInactivityTimeout?.(this.sleepAfter);
-    }
-
-    const bodyBuffer =
-      request.method !== 'GET' && request.method !== 'HEAD' ? await request.arrayBuffer() : undefined;
-    const tcpPort = container.getTcpPort(this.defaultPort);
-
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 12; attempt++) {
-      try {
-        const forwarded = new Request(request.url, {
-          method: request.method,
-          headers: request.headers,
-          body: bodyBuffer ? bodyBuffer.slice(0) : undefined,
-        });
-        return await tcpPort.fetch(forwarded);
-      } catch (err) {
-        lastErr = err;
-        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        const isBooting =
-          msg.includes('econnrefused') ||
-          msg.includes('connect') ||
-          msg.includes('listening') ||
-          msg.includes('starting') ||
-          msg.includes('reset');
-        if (!isBooting || attempt === 11) {
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 350));
-      }
-    }
-
-    return new Response(
-      JSON.stringify({
-        ok: false,
-        error: lastErr instanceof Error ? lastErr.message : 'Container gagal merespons pada port internal.',
-      }),
-      { status: 502, headers: { 'Content-Type': 'application/json' } }
-    );
   }
 }
 
 /**
  * Cloudflare Container 1 (`instance_type = "basic"`, 1/4 vCPU, 1 GiB RAM, 4 GB Disk):
- * Handles LibreOffice headless, Pandoc, DjVu, Poppler, Ghostscript, Tesseract OCR (5 langs), OCRmyPDF, and Calibre E-book.
- * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER conversion & R2 upload complete.
+ * Handles LibreOffice headless, Pandoc, DjVu, Poppler, Ghostscript, qpdf, Tesseract OCR (5 langs), OCRmyPDF.
+ * Scales to zero after 60s of idle (`sleepAfterMs = 60_000`) ONLY AFTER conversion & R2 upload complete.
  */
 export class OfficeContainer extends BaseVzContainer {
   readonly defaultPort = 8080;
@@ -1216,8 +1256,8 @@ export class OfficeContainer extends BaseVzContainer {
 
 /**
  * Cloudflare Container 2 (`instance_type = "lite"`, 1/16 vCPU, 256 MiB RAM, 2 GB Disk):
- * Handles ImageMagick (capped at 180MiB), LibRaw/dcraw, LibHEIF, LibJXL, MuPDF, Inkscape, librsvg2, FontForge/woff2, ezdxf, and 39 archive formats (7z/unar/tar/zstd).
- * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER output is persisted to R2.
+ * Handles ImageMagick (capped at 180MiB), LibRaw/dcraw, LibHEIF, LibJXL, MuPDF, librsvg2, FontForge/woff2, and 39 archive formats (7z/unar/tar/zstd).
+ * Scales to zero after 60s of idle (`sleepAfterMs = 60_000`) ONLY AFTER output is persisted to R2.
  */
 export class AssetRawArchiveContainer extends BaseVzContainer {
   readonly defaultPort = 8082;
@@ -1226,22 +1266,22 @@ export class AssetRawArchiveContainer extends BaseVzContainer {
 /**
  * Cloudflare Container 3 (`instance_type = "standard-2"`, 1 vCPU, 6 GiB RAM, 12 GB Disk):
  * Handles FFmpeg, SoX, and FluidSynth natively for fast 1080p/4K encoding up to 768 MB without OOM.
- * Scales to zero after 1 minute of idle (`sleepAfter = '1m'`) ONLY AFTER transcode & R2 upload complete.
+ * Scales to zero after 45s of idle (`sleepAfterMs = 45_000`) ONLY AFTER transcode & R2 upload complete.
  */
 export class MediaFfmpegContainer extends BaseVzContainer {
   readonly defaultPort = 8081;
-  readonly sleepAfter = '45s';
+  readonly sleepAfterMs = 45_000;
 }
 
 /**
  * Cloudflare Container 4 / Tier 4 (`instance_type = "standard-1"`, 1/2 vCPU, 4 GiB RAM, 8 GB Disk):
  * Isolated scale-to-zero container for heavy niche formats ONLY:
  * Calibre (Kindle/Legacy E-book), Inkscape (CDR/VSD/AI/EMF/WMF), GNU LibreDWG (DWG), and Python ezdxf+matplotlib (DXF).
- * Scales to zero after 45 seconds of idle (`sleepAfter = '45s'`) ONLY AFTER output is persisted to R2.
+ * Scales to zero after 45s of idle (`sleepAfterMs = 45_000`) ONLY AFTER output is persisted to R2.
  */
 export class SpecializedNicheContainer extends BaseVzContainer {
   readonly defaultPort = 8083;
-  readonly sleepAfter = '45s';
+  readonly sleepAfterMs = 45_000;
 }
 
 async function handleWorkerFetch(
@@ -1250,6 +1290,17 @@ async function handleWorkerFetch(
   url: URL,
   origin: string | null
 ): Promise<Response> {
+    if (isScannerProbePath(url.pathname)) {
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+        },
+      });
+    }
+
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: buildSecurityHeaders(origin, true) });
     }
@@ -2165,6 +2216,7 @@ async function handleWorkerFetch(
         : null;
       const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
       const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const sanitizedOptions = sanitizeConversionOptions(body.options);
 
       const job = await enqueueConversionJobRecord(env, {
         jobIdOverride: jobId,
@@ -2177,6 +2229,7 @@ async function handleWorkerFetch(
         ocrEnabled,
         ocrLanguage,
         r2InputKey: safeKey,
+        options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
         notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`,
       });
 
@@ -2362,6 +2415,17 @@ async function handleWorkerFetch(
           inputBytes: uploadedFileBytes ? uploadedFileBytes.byteLength : Number(form.get('inputBytes') || 0),
           ocrEnabled: String(form.get('ocrEnabled') || '') === 'true',
           ocrLanguage: form.get('ocrLanguage') || 'ind+eng',
+          options: (() => {
+            const rawOpts = form.get('options');
+            if (typeof rawOpts === 'string' && rawOpts.trim()) {
+              try {
+                return JSON.parse(rawOpts);
+              } catch {
+                return undefined;
+              }
+            }
+            return undefined;
+          })(),
         };
       } else {
         const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
@@ -2461,6 +2525,7 @@ async function handleWorkerFetch(
         r2InputKey = confinedInputKey;
       }
 
+      const sanitizedOptions = sanitizeConversionOptions(body.options);
       const job = await enqueueConversionJobRecord(env, {
         jobIdOverride: jobId,
         sourceApp,
@@ -2473,6 +2538,7 @@ async function handleWorkerFetch(
         ocrLanguage,
         r2InputKey,
         ffmpegModeOverride,
+        options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
         notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`,
       });
       const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;

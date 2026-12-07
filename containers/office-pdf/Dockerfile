@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pandoc \
     poppler-utils \
     ghostscript \
+    qpdf \
     djvulibre-bin \
     tesseract-ocr \
     tesseract-ocr-ind \
@@ -205,6 +206,7 @@ const server = http.createServer(async (req, res) => {
           'pandoc',
           'pdftotext',
           'gs',
+          'qpdf',
           'ddjvu',
           'djvutxt',
           'tesseract',
@@ -291,10 +293,100 @@ const server = http.createServer(async (req, res) => {
           expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.txt`);
           await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, ocrPdf]);
           await runCmd('pdftotext', [ocrPdf, expectedOutputPath]);
+        } else if (srcExt === 'pdf' && dstExt === 'pdf') {
+          expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
+          await fs.copyFile(inputPath, expectedOutputPath);
         } else {
           await runCmd('soffice', ['--headless', '--convert-to', dstExt, '--outdir', workDir, inputPath]);
           const baseStem = safeName.replace(/\.[^.]+$/, '') || 'output';
           expectedOutputPath = assertConfinedPath(workDir, path.join(workDir, `${baseStem}.${dstExt}`));
+        }
+
+        // Apply allowlisted PDF post-processing (Unlock, Ghostscript Compression/Resize/Metadata, qpdf Lock/Permissions)
+        const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
+        if (dstExt === 'pdf') {
+          const cleanPdfStr = (v, max = 180) =>
+            typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f()\\]/g, ' ').trim().slice(0, max) : '';
+
+          // 1. Unlock PDF if unlock password provided
+          const unlockPw = typeof opts.pdfUnlockPassword === 'string' ? opts.pdfUnlockPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
+          if (unlockPw) {
+            const decryptedPath = assertConfinedPath(workDir, path.join(workDir, 'unlocked.pdf'));
+            await runCmd('qpdf', [`--password=${unlockPw}`, '--decrypt', expectedOutputPath, decryptedPath]);
+            expectedOutputPath = decryptedPath;
+          }
+
+          // 2. Ghostscript compression / page size / classic PDF metadata pdfmark
+          const ALLOWED_COMP = new Set(['screen', 'ebook', 'printer', 'prepress']);
+          const PAGE_PT = {
+            A4: [595, 842],
+            Letter: [612, 792],
+            Legal: [612, 1008],
+            A3: [842, 1191],
+            A5: [420, 595],
+            F4: [612, 936],
+          };
+          const compPreset = typeof opts.pdfCompression === 'string' && ALLOWED_COMP.has(opts.pdfCompression) ? opts.pdfCompression : null;
+          const pageDim = typeof opts.pageSize === 'string' && PAGE_PT[opts.pageSize] ? PAGE_PT[opts.pageSize] : null;
+          const pdfMetaPairs = [
+            ['Title', cleanPdfStr(opts.pdfTitle || opts.docTitle)],
+            ['Author', cleanPdfStr(opts.pdfAuthor)],
+            ['Subject', cleanPdfStr(opts.pdfSubject, 200)],
+            ['Keywords', cleanPdfStr(opts.pdfKeywords, 240)],
+            ['Creator', cleanPdfStr(opts.pdfCreator, 120)],
+            ['Producer', cleanPdfStr(opts.pdfProducer, 120)],
+          ].filter(([, val]) => Boolean(val));
+
+          if (compPreset || pageDim || pdfMetaPairs.length > 0) {
+            const gsOut = assertConfinedPath(workDir, path.join(workDir, 'gs-processed.pdf'));
+            const gsArgs = [
+              '-sDEVICE=pdfwrite',
+              '-dCompatibilityLevel=1.5',
+              '-dNOPAUSE',
+              '-dQUIET',
+              '-dBATCH',
+              `-sOutputFile=${gsOut}`,
+            ];
+            if (compPreset) gsArgs.push(`-dPDFSETTINGS=/${compPreset}`);
+            if (pageDim) {
+              const isLandscape = opts.pageOrientation === 'landscape';
+              const w = isLandscape ? pageDim[1] : pageDim[0];
+              const h = isLandscape ? pageDim[0] : pageDim[1];
+              gsArgs.push('-dFIXEDMEDIA', '-dPDFFitPage', `-dDEVICEWIDTHPOINTS=${w}`, `-dDEVICEHEIGHTPOINTS=${h}`);
+            }
+            gsArgs.push(expectedOutputPath);
+            if (pdfMetaPairs.length > 0) {
+              const markPath = assertConfinedPath(workDir, path.join(workDir, 'pdfmeta.ps'));
+              const lines = pdfMetaPairs.map(([k, v]) => `/${k} (${v})`).join('\n');
+              await fs.writeFile(markPath, `[\n${lines}\n/DOCINFO pdfmark\n`, 'utf8');
+              gsArgs.push(markPath);
+            }
+            await runCmd('gs', gsArgs);
+            expectedOutputPath = gsOut;
+          }
+
+          // 3. qpdf AES-256 Encryption & Permission Locks (Open/Owner Password, Print/Modify/Copy/Lock All)
+          const userPw = typeof opts.pdfUserPassword === 'string' ? opts.pdfUserPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
+          const ownerPw = typeof opts.pdfOwnerPassword === 'string' ? opts.pdfOwnerPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
+          const hasLockFlags = opts.pdfLockAll === true || opts.pdfAllowPrint === false || opts.pdfAllowModify === false || opts.pdfAllowCopy === false;
+          if (userPw || ownerPw || hasLockFlags) {
+            const encOut = assertConfinedPath(workDir, path.join(workDir, 'protected.pdf'));
+            const effectiveOwner = ownerPw || userPw || crypto.randomBytes(12).toString('hex');
+            const lockAll = opts.pdfLockAll === true;
+            const allowPrint = lockAll ? 'none' : (opts.pdfAllowPrint === false ? 'none' : 'full');
+            const allowModify = lockAll ? 'none' : (opts.pdfAllowModify === false ? 'none' : 'all');
+            const allowExtract = lockAll ? 'n' : (opts.pdfAllowCopy === false ? 'n' : 'y');
+            await runCmd('qpdf', [
+              '--encrypt', userPw, effectiveOwner, '256',
+              `--print=${allowPrint}`,
+              `--modify=${allowModify}`,
+              `--extract=${allowExtract}`,
+              '--',
+              expectedOutputPath,
+              encOut,
+            ]);
+            expectedOutputPath = encOut;
+          }
         }
 
         const stat = await fs.stat(expectedOutputPath);

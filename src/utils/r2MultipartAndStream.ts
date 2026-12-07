@@ -12,6 +12,7 @@
  *    back to R2 without hitting Base64 / 128 MB Worker isolate memory limits.
  */
 import type {
+  ConversionOptions,
   ConversionQueueItem,
   JobQueueTelemetry,
   Language,
@@ -20,6 +21,7 @@ import type {
   ServerConversionJob,
 } from '../types/converter';
 import { computeHmacSha256Hex, timingSafeStringEqual } from './auth0Verify';
+import { sanitizeConversionOptions } from './advancedOptionsMatrix';
 
 export const DEFAULT_MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB per part (>= 5 MiB R2 minimum, <= 100 MB CF cap)
 export const MIN_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024; // 5 MiB R2 minimum part size (except last part)
@@ -263,6 +265,8 @@ export function resolveQueueItemPublicLifecycle(
     | 'progress'
     | 'uploadedBytes'
     | 'totalUploadBytes'
+    | 'uploadSpeedBps'
+    | 'uploadEtaSeconds'
     | 'file'
     | 'error'
     | 'queueTelemetry'
@@ -295,14 +299,23 @@ export function resolveQueueItemPublicLifecycle(
         totalBytes > 0
           ? Math.min(100, Math.max(0, Math.round((uploadedBytes / totalBytes) * 100)))
           : Math.min(100, Math.max(0, Math.round(item.progress)));
-      const mbDetail =
-        totalBytes > 0
-          ? `${pct}% · ${formatMegabytesTabular(uploadedBytes)} / ${formatMegabytesTabular(totalBytes)}`
-          : `${pct}%`;
+      const parts: string[] = [];
+      if (totalBytes > 0) {
+        parts.push(`${pct}%`);
+        parts.push(`${formatMegabytesTabular(uploadedBytes)} / ${formatMegabytesTabular(totalBytes)}`);
+      } else {
+        parts.push(`${pct}%`);
+      }
+      if (typeof item.uploadSpeedBps === 'number' && item.uploadSpeedBps > 0) {
+        parts.push(formatTransferSpeed(item.uploadSpeedBps));
+      }
+      if (typeof item.uploadEtaSeconds === 'number' && Number.isFinite(item.uploadEtaSeconds) && item.uploadEtaSeconds > 0) {
+        parts.push(`~${formatEtaDuration(item.uploadEtaSeconds, lang)}`);
+      }
       return {
         phase,
         label: isId ? 'Sedang diunggah' : 'Uploading',
-        detail: mbDetail,
+        detail: parts.join(' · '),
         tone: 'blue',
         canCancel: true,
         canRetry: false,
@@ -403,15 +416,80 @@ export function resolveQueueItemPublicLifecycle(
   }
 }
 
+/**
+ * Smoothed EWMA upload speed (bytes/sec) and ETA (seconds) calculator.
+ */
+export function computeUploadSpeedAndEta(params: {
+  deltaBytes: number;
+  deltaMs: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  prevEwmaBps?: number;
+  totalElapsedMs?: number;
+}): { speedBps: number; etaSeconds: number | null } {
+  const remaining = Math.max(0, params.totalBytes - params.uploadedBytes);
+  let instantBps = 0;
+  if (params.deltaBytes > 0 && params.deltaMs >= 50) {
+    instantBps = (params.deltaBytes * 1000) / params.deltaMs;
+  } else if (params.uploadedBytes > 0 && params.totalElapsedMs && params.totalElapsedMs >= 100) {
+    instantBps = (params.uploadedBytes * 1000) / params.totalElapsedMs;
+  }
+
+  let speedBps = params.prevEwmaBps ?? 0;
+  if (instantBps > 0) {
+    speedBps = speedBps > 0 ? speedBps * 0.65 + instantBps * 0.35 : instantBps;
+  }
+
+  if (speedBps <= 0) {
+    return { speedBps: 0, etaSeconds: null };
+  }
+  const etaSeconds = remaining > 0 ? Math.max(1, Math.round(remaining / speedBps)) : 0;
+  return { speedBps, etaSeconds };
+}
+
+export function formatTransferSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 KB/s';
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+  if (bytesPerSec >= 1024) {
+    return `${(bytesPerSec / 1024).toFixed(0)} KB/s`;
+  }
+  return `${Math.round(bytesPerSec)} B/s`;
+}
+
+export function formatEtaDuration(seconds: number, lang: Language): string {
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 60) {
+    return lang === 'id' ? `${s} dtk` : `${s}s`;
+  }
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  if (mins < 60) {
+    return lang === 'id' ? `${mins}m ${rem}d` : `${mins}m ${rem}s`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return lang === 'id' ? `${hrs}j ${remMins}m` : `${hrs}h ${remMins}m`;
+}
+
 export interface BrowserCloudUploadParams {
   file: File;
   sourceExt: string;
   targetExt: string;
   ocrEnabled: boolean;
   ocrLanguage: OcrLanguageCode;
+  options?: ConversionOptions;
   authBearerToken?: string | null;
   signal: AbortSignal;
-  onProgress: (progress: { uploadedBytes: number; totalBytes: number; percent: number; uploadId?: string }) => void;
+  onProgress: (progress: {
+    uploadedBytes: number;
+    totalBytes: number;
+    percent: number;
+    speedBps?: number;
+    etaSeconds?: number | null;
+    uploadId?: string;
+  }) => void;
 }
 
 export interface BrowserCloudUploadResult {
@@ -499,7 +577,42 @@ export async function uploadCloudJobWithProgressAndMultipart(
     ...(params.authBearerToken ? { Authorization: `Bearer ${params.authBearerToken}` } : {}),
   };
 
-  params.onProgress({ uploadedBytes: 0, totalBytes, percent: 0 });
+  const sanitizedOpts = params.options ? sanitizeConversionOptions(params.options) : {};
+  const hasSanitizedOpts = Object.keys(sanitizedOpts).length > 0;
+
+  const uploadStartMs = performance.now();
+  let lastTickMs = uploadStartMs;
+  let lastTickBytes = 0;
+  let ewmaSpeedBps = 0;
+
+  const emitProgressWithSpeed = (uploadedBytes: number, percent: number, uploadId?: string) => {
+    const now = performance.now();
+    const deltaMs = now - lastTickMs;
+    const deltaBytes = Math.max(0, uploadedBytes - lastTickBytes);
+    const computed = computeUploadSpeedAndEta({
+      deltaBytes,
+      deltaMs,
+      uploadedBytes,
+      totalBytes,
+      prevEwmaBps: ewmaSpeedBps,
+      totalElapsedMs: now - uploadStartMs,
+    });
+    if (deltaMs >= 180 || deltaBytes >= 256 * 1024) {
+      ewmaSpeedBps = computed.speedBps;
+      lastTickMs = now;
+      lastTickBytes = uploadedBytes;
+    }
+    params.onProgress({
+      uploadedBytes,
+      totalBytes,
+      percent,
+      speedBps: computed.speedBps,
+      etaSeconds: computed.etaSeconds,
+      uploadId,
+    });
+  };
+
+  params.onProgress({ uploadedBytes: 0, totalBytes, percent: 0, speedBps: 0, etaSeconds: null });
 
   // Path A: Small/Medium files (<= 20 MiB) -> Single XHR with real byte progress
   if (totalBytes <= MAX_SINGLE_PART_UPLOAD_BYTES) {
@@ -512,6 +625,9 @@ export async function uploadCloudJobWithProgressAndMultipart(
     form.append('inputBytes', String(totalBytes));
     form.append('ocrEnabled', String(Boolean(params.ocrEnabled)));
     form.append('ocrLanguage', params.ocrLanguage || 'ind+eng');
+    if (hasSanitizedOpts) {
+      form.append('options', JSON.stringify(sanitizedOpts));
+    }
 
     const res = await sendXhrWithUploadProgress({
       method: 'POST',
@@ -522,7 +638,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
       onBytesUploaded: (loaded) => {
         const clamped = Math.min(totalBytes, Math.max(0, loaded));
         const pct = totalBytes > 0 ? Math.min(100, Math.round((clamped / totalBytes) * 100)) : 100;
-        params.onProgress({ uploadedBytes: clamped, totalBytes, percent: pct });
+        emitProgressWithSpeed(clamped, pct);
       },
     });
 
@@ -535,7 +651,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
     if (res.status < 200 || res.status >= 300 || !parsed.job) {
       throw new Error(parsed.error || `Gagal mengunggah berkas (HTTP ${res.status}).`);
     }
-    params.onProgress({ uploadedBytes: totalBytes, totalBytes, percent: 100 });
+    params.onProgress({ uploadedBytes: totalBytes, totalBytes, percent: 100, speedBps: ewmaSpeedBps, etaSeconds: 0 });
     return { job: parsed.job, queueTelemetry: parsed.queueTelemetry };
   }
 
@@ -629,12 +745,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
             chunk.startByte + Math.min(chunk.sizeBytes, Math.max(0, loadedInChunk))
           );
           const pct = Math.min(99, Math.max(1, Math.round((aggregateLoaded / totalBytes) * 100)));
-          params.onProgress({
-            uploadedBytes: aggregateLoaded,
-            totalBytes,
-            percent: pct,
-            uploadId,
-          });
+          emitProgressWithSpeed(aggregateLoaded, pct, uploadId);
         },
       });
 
@@ -658,12 +769,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
 
       const finishedBytes = chunk.endByte;
       const pct = Math.min(99, Math.max(1, Math.round((finishedBytes / totalBytes) * 100)));
-      params.onProgress({
-        uploadedBytes: finishedBytes,
-        totalBytes,
-        percent: pct,
-        uploadId,
-      });
+      emitProgressWithSpeed(finishedBytes, pct, uploadId);
     }
 
     const completeRes = await fetch('/api/v1/upload/multipart/complete', {
@@ -676,7 +782,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
         jobId,
         uploadId,
         r2InputKey,
-         uploadToken,
+        uploadToken,
         sourceApp: 'portal',
         inputFileName: params.file.name,
         sourceFormat: params.sourceExt,
@@ -684,6 +790,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
         inputBytes: totalBytes,
         ocrEnabled: Boolean(params.ocrEnabled),
         ocrLanguage: params.ocrLanguage || 'ind+eng',
+        ...(hasSanitizedOpts ? { options: sanitizedOpts } : {}),
         parts: completedParts,
       }),
       signal: params.signal,
@@ -705,6 +812,8 @@ export async function uploadCloudJobWithProgressAndMultipart(
       uploadedBytes: totalBytes,
       totalBytes,
       percent: 100,
+      speedBps: ewmaSpeedBps,
+      etaSeconds: 0,
       uploadId,
     });
 

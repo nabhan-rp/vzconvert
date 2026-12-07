@@ -147,8 +147,40 @@ async function convertImageInBrowser(
   options: ConversionOptions
 ): Promise<{ blob: Blob; mimeType: string; notes?: string; previewDataUrl?: string }> {
   const img = await loadImageElement(file);
-  let targetW = img.naturalWidth || 800;
-  let targetH = img.naturalHeight || 600;
+  const srcW = img.naturalWidth || 800;
+  const srcH = img.naturalHeight || 600;
+
+  // Optional center-crop by requested aspectRatio
+  let cropX = 0;
+  let cropY = 0;
+  let cropW = srcW;
+  let cropH = srcH;
+  const AR_TABLE: Record<string, number> = {
+    '16:9': 16 / 9,
+    '9:16': 9 / 16,
+    '4:3': 4 / 3,
+    '3:4': 3 / 4,
+    '1:1': 1,
+    '21:9': 21 / 9,
+    '3:2': 3 / 2,
+    '4:5': 4 / 5,
+  };
+  if (options.aspectRatio && options.aspectRatio !== 'original' && AR_TABLE[options.aspectRatio]) {
+    const desired = AR_TABLE[options.aspectRatio];
+    const current = srcW / srcH;
+    if (current > desired) {
+      cropW = Math.max(1, Math.round(srcH * desired));
+      cropX = Math.floor((srcW - cropW) / 2);
+    } else if (current < desired) {
+      cropH = Math.max(1, Math.round(srcW / desired));
+      cropY = Math.floor((srcH - cropH) / 2);
+    }
+  }
+
+  const rot = options.rotate === 90 || options.rotate === 180 || options.rotate === 270 ? options.rotate : 0;
+  const swapped = rot === 90 || rot === 270;
+  let targetW = swapped ? cropH : cropW;
+  let targetH = swapped ? cropW : cropH;
 
   if (targetExt === 'ico') {
     targetW = Math.min(options.maxWidth || 64, 256);
@@ -176,7 +208,18 @@ async function convertImageInBrowser(
     ctx.fillStyle = options.backgroundHex || '#FFFFFF';
     ctx.fillRect(0, 0, targetW, targetH);
   }
-  ctx.drawImage(img, 0, 0, targetW, targetH);
+
+  ctx.save();
+  if (rot !== 0) {
+    ctx.translate(targetW / 2, targetH / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    const drawW = swapped ? targetH : targetW;
+    const drawH = swapped ? targetW : targetH;
+    ctx.drawImage(img, cropX, cropY, cropW, cropH, -drawW / 2, -drawH / 2, drawW, drawH);
+  } else {
+    ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, targetW, targetH);
+  }
+  ctx.restore();
 
   const quality = Math.min(Math.max((options.quality ?? 86) / 100, 0.1), 1);
 
@@ -957,4 +1000,132 @@ export async function packCompletedBatchIntoZip(
   const zipBytes = await packFilesIntoZip(entries);
   return uint8ToBlob(zipBytes, 'application/zip');
 }
+
+export interface LightweightThumbnailResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  durationSec?: number;
+}
+
+const IMAGE_THUMB_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'ico', 'svg']);
+
+/**
+ * Captures a single small (<= 240px) JPEG thumbnail frame from an image or video File.
+ * Uses offscreen `<video preload="metadata">` without playback and immediately releases
+ * the object URL + video buffer to avoid browser lag, high RAM, or SIGILL crashes on large files.
+ */
+export async function captureLightweightMediaThumbnail(
+  file: File,
+  sourceExt: string,
+  maxThumbWidth = 240
+): Promise<LightweightThumbnailResult | null> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return null;
+  const ext = normalizeExtension(sourceExt);
+
+  try {
+    if (IMAGE_THUMB_EXTS.has(ext) || file.type.startsWith('image/')) {
+      const img = await loadImageElement(file);
+      const natW = img.naturalWidth || 1;
+      const natH = img.naturalHeight || 1;
+      const scale = Math.min(1, maxThumbWidth / Math.max(natW, natH));
+      const w = Math.max(1, Math.round(natW * scale));
+      const h = Math.max(1, Math.round(natH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, w, h);
+      return {
+        dataUrl: canvas.toDataURL('image/jpeg', 0.72),
+        width: natW,
+        height: natH,
+      };
+    }
+
+    // Video lightweight single-frame capture (never starts playback; immediate teardown)
+    const objectUrl = URL.createObjectURL(file);
+    return await new Promise<LightweightThumbnailResult | null>((resolve) => {
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+
+      let settled = false;
+      const finish = (result: LightweightThumbnailResult | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        } catch {
+          // ignore
+        }
+        URL.revokeObjectURL(objectUrl);
+        resolve(result);
+      };
+
+      const timer = window.setTimeout(() => finish(null), 4000);
+
+      const grabFrame = () => {
+        try {
+          const vw = video.videoWidth || 0;
+          const vh = video.videoHeight || 0;
+          if (!vw || !vh) {
+            finish(null);
+            return;
+          }
+          const scale = Math.min(1, maxThumbWidth / Math.max(vw, vh));
+          const w = Math.max(1, Math.round(vw * scale));
+          const h = Math.max(1, Math.round(vh * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            finish(null);
+            return;
+          }
+          ctx.drawImage(video, 0, 0, w, h);
+          const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
+          finish({
+            dataUrl: canvas.toDataURL('image/jpeg', 0.72),
+            width: vw,
+            height: vh,
+            durationSec,
+          });
+        } catch {
+          finish(null);
+        }
+      };
+
+      video.onloadedmetadata = () => {
+        try {
+          const dur = Number.isFinite(video.duration) ? video.duration : 0;
+          if (dur > 0.2) {
+            video.currentTime = Math.min(1.0, dur * 0.1);
+          } else {
+            grabFrame();
+          }
+        } catch {
+          grabFrame();
+        }
+      };
+      video.onseeked = grabFrame;
+      video.onloadeddata = () => {
+        if (video.currentTime === 0 && (!Number.isFinite(video.duration) || video.duration <= 0.2)) {
+          grabFrame();
+        }
+      };
+      video.onerror = () => finish(null);
+      video.src = objectUrl;
+    });
+  } catch {
+    return null;
+  }
+}
+
 

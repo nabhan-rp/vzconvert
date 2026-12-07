@@ -69,26 +69,70 @@ export interface CommonConversionPair {
 export interface ConversionOptions {
   // OCR options (PDF, PPT/PPTX, DjVu, Images)
   ocrEnabled?: boolean;
+  enableOcr?: boolean;
   ocrLanguage?: OcrLanguageCode;
   ocrMode?: OcrMode;
-  // Image options
-  quality?: number; // 10 - 100
+  // Shared visual & Image options
+  quality?: number; // 1 - 100
   maxWidth?: number; // optional resize max width px
   maxHeight?: number; // optional resize max height px
+  aspectRatio?: 'original' | '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '21:9' | '3:2' | '4:5';
+  rotate?: 0 | 90 | 180 | 270;
   stripMetadata?: boolean;
   backgroundHex?: string; // for JPG/BMP flattening from PNG/SVG
+  exifArtist?: string;
+  exifCopyright?: string;
+  exifDescription?: string;
+  // Video options (H.264, H.265, MPEG4, VP9, AV1, bitrate, CRF, FPS, resolution)
+  videoCodec?: 'auto' | 'h264' | 'h265' | 'mpeg4' | 'mpeg2' | 'vp9' | 'vp8' | 'av1' | 'copy';
+  videoBitrate?: string;
+  videoCrf?: number; // 14 - 42
+  videoFps?: number; // 12, 15, 24, 25, 30, 48, 50, 60
+  resolution?: 'original' | '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p';
+  // Audio options
+  audioCodec?: 'auto' | 'aac' | 'mp3' | 'opus' | 'flac' | 'pcm' | 'ac3' | 'vorbis' | 'copy';
+  audioBitrate?: string;
+  audioCompressionLevel?: number; // 0 - 12 (FLAC / MP3 / OGG)
+  sampleRate?: number; // 16000 | 22050 | 44100 | 48000 | 96000
+  mono?: boolean;
+  audioChannels?: 'original' | 'stereo' | 'mono';
+  // Media metadata (Video / Audio ID3 / Vorbis / MP4 tags)
+  metaTitle?: string;
+  metaArtist?: string;
+  metaAlbum?: string;
+  metaYear?: string;
+  metaGenre?: string;
+  metaComment?: string;
   // Data / Spreadsheet options
   delimiter?: ',' | ';' | '\t';
   prettyJson?: boolean;
   sheetName?: string;
-  // Document / PDF options
-  pageSize?: 'A4' | 'Letter';
+  // Document / PDF options (iLovePDF + Smallpdf + Classic Metadata + Lock/Unlock)
+  docTitle?: string;
+  pageSize?: 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | 'F4';
+  pageOrientation?: 'auto' | 'portrait' | 'landscape';
+  pdfCompression?: 'none' | 'screen' | 'ebook' | 'printer' | 'prepress';
+  pdfUserPassword?: string;
+  pdfOwnerPassword?: string;
+  pdfUnlockPassword?: string;
+  pdfLockAll?: boolean;
+  pdfAllowPrint?: boolean;
+  pdfAllowModify?: boolean;
+  pdfAllowCopy?: boolean;
   pdfTitle?: string;
+  pdfAuthor?: string;
+  pdfSubject?: string;
+  pdfKeywords?: string;
+  pdfCreator?: string;
+  pdfProducer?: string;
   pdfWatermark?: string;
   pdfRotation?: 0 | 90 | 180 | 270;
-  // Audio options
-  sampleRate?: 22050 | 44100 | 48000;
-  mono?: boolean;
+  // Archive options
+  archiveCompressionLevel?: number; // 0 - 9
+  // E-book options
+  ebookTitle?: string;
+  ebookAuthor?: string;
+  ebookLanguage?: string;
   // Packaging options
   vzDocTitle?: string;
   vzAuthor?: string;
@@ -204,6 +248,8 @@ export interface ConversionQueueItem {
   progress: number;
   uploadedBytes?: number;
   totalUploadBytes?: number;
+  uploadSpeedBps?: number;
+  uploadEtaSeconds?: number | null;
   uploadId?: string;
   tier: ExecutionTier;
   options: ConversionOptions;

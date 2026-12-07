@@ -344,7 +344,16 @@ const server = http.createServer(async (req, res) => {
         } else if (NICHE_VECTOR_EXTS.has(srcExt)) {
           await runCmd('inkscape', [inputPath, `--export-filename=${outputPath}`]);
         } else if (NICHE_EBOOK_EXTS.has(srcExt) || NICHE_EBOOK_EXTS.has(dstExt)) {
-          await runCmd('ebook-convert', [inputPath, outputPath]);
+          const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
+          const cleanStr = (v, m = 160) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, m) : '';
+          const ebArgs = [inputPath, outputPath];
+          const ebTitle = cleanStr(opts.ebookTitle);
+          const ebAuthor = cleanStr(opts.ebookAuthor);
+          const ebLang = cleanStr(opts.ebookLanguage, 16);
+          if (ebTitle) ebArgs.push('--title', ebTitle);
+          if (ebAuthor) ebArgs.push('--authors', ebAuthor);
+          if (ebLang && /^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$/.test(ebLang)) ebArgs.push('--language', ebLang);
+          await runCmd('ebook-convert', ebArgs);
         } else {
           await runCmd('ebook-convert', [inputPath, outputPath]);
         }

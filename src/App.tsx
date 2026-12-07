@@ -806,9 +806,10 @@ export default function App() {
             targetExt: targetItem.targetExt,
             ocrEnabled: Boolean(targetItem.options.ocrEnabled),
             ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
+            options: targetItem.options,
             authBearerToken,
             signal: abortController.signal,
-            onProgress: ({ uploadedBytes, totalBytes, percent, uploadId }) => {
+            onProgress: ({ uploadedBytes, totalBytes, percent, speedBps, etaSeconds, uploadId }) => {
               setQueue((prev) =>
                 prev.map((item) =>
                   item.id === id
@@ -818,6 +819,8 @@ export default function App() {
                         lifecyclePhase: 'uploading',
                         uploadedBytes,
                         totalUploadBytes: totalBytes,
+                        uploadSpeedBps: speedBps ?? item.uploadSpeedBps,
+                        uploadEtaSeconds: etaSeconds !== undefined ? etaSeconds : item.uploadEtaSeconds,
                         progress: Math.max(1, percent),
                         uploadId: uploadId ?? item.uploadId,
                       }

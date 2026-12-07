@@ -2,17 +2,22 @@ import React, { useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  FileKey2,
   FilePlus2,
   FileStack,
+  FileText,
   Image as ImageIcon,
   Layers,
   Loader2,
+  Lock,
+  Maximize2,
   RotateCw,
   ScanText,
   Scissors,
   Trash2,
+  Unlock,
 } from 'lucide-react';
-import type { Language, OcrLanguageCode } from '../types/converter';
+import type { ConversionOptions, Language, OcrLanguageCode } from '../types/converter';
 import {
   createSampleFile,
   formatBytes,
@@ -20,15 +25,30 @@ import {
 } from '../utils/browserMediaEngine';
 import {
   buildPdfFromMarkdown,
+  editPdfMetadata,
   extractPdfSummary,
   imagesToPdfDocument,
   mergePdfDocuments,
+  optimizePdfLocally,
   parsePptxToMarkdown,
-  splitPdfDocument,
+  readPdfMetadata,
+  reorderOrDeletePdfPages,
+  resizePdfPages,
+  stampPdfPageNumbers,
   transformPdfDocument,
+  type PdfPaperSize,
 } from '../utils/documentEngine';
+import { uploadCloudJobWithProgressAndMultipart } from '../utils/r2MultipartAndStream';
 
-type StudioTab = 'merge' | 'split' | 'transform' | 'images-to-pdf' | 'ocr';
+type StudioTab =
+  | 'merge'
+  | 'split'
+  | 'transform'
+  | 'compress-resize'
+  | 'security'
+  | 'metadata'
+  | 'images-to-pdf'
+  | 'ocr';
 
 interface PdfStudioViewProps {
   lang: Language;
@@ -69,24 +89,74 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
   isPwaInstalled = false,
   onRequirePwaInstall,
 }) => {
+  const isId = lang === 'id';
   const [tab, setTab] = useState<StudioTab>('merge');
   const [files, setFiles] = useState<File[]>([]);
+  // Split / Reorder / Delete
   const [splitRange, setSplitRange] = useState('1');
-  const [rotateDeg, setRotateDeg] = useState<0 | 90 | 180 | 270>(90);
-  const [watermarkText, setWatermarkText] = useState('VZ CONVERT · RAHASIA');
+  // Rotate, Watermark & Page Numbers
+  const [rotateDeg, setRotateDeg] = useState<0 | 90 | 180 | 270>(0);
+  const [watermarkText, setWatermarkText] = useState('');
+  const [addPageNumbers, setAddPageNumbers] = useState(true);
+  const [pageNumPosition, setPageNumPosition] = useState<'bottom-center' | 'bottom-right' | 'top-right'>('bottom-center');
+  const [pageNumPrefix, setPageNumPrefix] = useState('Hal.');
+  // Compress & Resize
+  const [compressMode, setCompressMode] = useState<'local' | 'screen' | 'ebook' | 'printer' | 'prepress'>('local');
+  const [resizeEnabled, setResizeEnabled] = useState(true);
+  const [paperSize, setPaperSize] = useState<PdfPaperSize>('A4');
+  const [paperOrientation, setPaperOrientation] = useState<'auto' | 'portrait' | 'landscape'>('auto');
+  const [stripMetaOnCompress, setStripMetaOnCompress] = useState(false);
+  // Security Lock / Unlock (Open, Write/Modify, Print, Copy, Lock All)
+  const [securityAction, setSecurityAction] = useState<'lock' | 'unlock'>('lock');
+  const [pdfUserPassword, setPdfUserPassword] = useState('');
+  const [pdfOwnerPassword, setPdfOwnerPassword] = useState('');
+  const [pdfUnlockPassword, setPdfUnlockPassword] = useState('');
+  const [pdfLockAll, setPdfLockAll] = useState(false);
+  const [pdfAllowPrint, setPdfAllowPrint] = useState(true);
+  const [pdfAllowModify, setPdfAllowModify] = useState(false);
+  const [pdfAllowCopy, setPdfAllowCopy] = useState(false);
+  // Classic PDF Metadata Editor (like SourceForge BeCyPDFMetaEdit / PDFInfoGUI)
+  const [metaTitle, setMetaTitle] = useState('');
+  const [metaAuthor, setMetaAuthor] = useState('');
+  const [metaSubject, setMetaSubject] = useState('');
+  const [metaKeywords, setMetaKeywords] = useState('');
+  const [metaCreator, setMetaCreator] = useState('');
+  const [metaProducer, setMetaProducer] = useState('');
+  const [metaPageCount, setMetaPageCount] = useState<number | null>(null);
+  // OCR
   const [ocrEnabled, setOcrEnabled] = useState(true);
   const [ocrLanguage, setOcrLanguage] = useState<OcrLanguageCode>('ind+eng');
   const [ocrOutputFormat, setOcrOutputFormat] = useState<'txt' | 'md'>('txt');
+
   const [busy, setBusy] = useState(false);
+  const [busyStatus, setBusyStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [output, setOutput] = useState<StudioOutput | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadMetadataFromFile = async (pdfFile: File) => {
+    try {
+      const bytes = new Uint8Array(await pdfFile.arrayBuffer());
+      const info = await readPdfMetadata(bytes);
+      setMetaTitle(info.title);
+      setMetaAuthor(info.author);
+      setMetaSubject(info.subject);
+      setMetaKeywords(info.keywords);
+      setMetaCreator(info.creator);
+      setMetaProducer(info.producer);
+      setMetaPageCount(info.pageCount);
+    } catch {
+      setMetaPageCount(null);
+    }
+  };
 
   const resetForTab = (next: StudioTab) => {
     setTab(next);
     setFiles([]);
     setError(null);
     setOutput(null);
+    setBusyStatus(null);
+    setMetaPageCount(null);
   };
 
   const handleLoadSamplePdfs = async (sampleOverride?: 'pptx') => {
@@ -122,7 +192,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
       setFiles([f1, f2]);
     } else if (tab === 'split') {
       const pdf2Bytes = await buildPdfFromMarkdown(
-        `# Halaman 2 — Data Tambahan\n\nGunakan rentang halaman seperti 1 atau 1-2 untuk memisahkan halaman.`,
+        `# Halaman 2 — Data Tambahan\n\nGunakan urutan seperti 2, 1 atau 1-2 untuk menyusun ulang, menghapus, atau memisahkan halaman.`,
         { title: 'Halaman 2' }
       );
       const merged = await mergePdfDocuments([pdf1Bytes, pdf2Bytes]);
@@ -130,16 +200,93 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
         type: 'application/pdf',
       });
       setFiles([multiFile]);
-      setSplitRange('1');
+      setSplitRange('2, 1');
     } else {
       setFiles([f1]);
+      if (tab === 'metadata') {
+        await loadMetadataFromFile(f1);
+      }
     }
+  };
+
+  const runCloudPdfJob = async (
+    srcFile: File,
+    options: ConversionOptions,
+    outSuffix: string,
+    summaryLabel: string
+  ) => {
+    if (effectiveIsOffline) {
+      throw new Error(
+        isId
+          ? 'Fitur enkripsi AES-256 / kompresi DPI penuh memerlukan koneksi internet (online).'
+          : 'AES-256 encryption / full DPI compression requires an online connection.'
+      );
+    }
+    const ctrl = new AbortController();
+    setBusyStatus(isId ? 'Mengunggah PDF untuk diproses...' : 'Uploading PDF...');
+    const uploadRes = await uploadCloudJobWithProgressAndMultipart({
+      file: srcFile,
+      sourceExt: 'pdf',
+      targetExt: 'pdf',
+      ocrEnabled: false,
+      ocrLanguage: 'ind+eng',
+      options,
+      signal: ctrl.signal,
+      onProgress: ({ percent }) => {
+        setBusyStatus(
+          isId ? `Mengunggah PDF (${percent}%)...` : `Uploading PDF (${percent}%)...`
+        );
+      },
+    });
+
+    const jobId = uploadRes.job.id;
+    setBusyStatus(isId ? 'Memproses PDF...' : 'Processing PDF...');
+
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const poll = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(jobId)}`);
+      if (!poll.ok) continue;
+      const pollJson = (await poll.json().catch(() => ({}))) as {
+        job?: { status?: string; notes?: string };
+      };
+      const st = pollJson.job?.status;
+      if (st === 'completed') {
+        const dl = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(jobId)}/download`);
+        if (dl.ok) {
+          const blob = await dl.blob();
+          return {
+            blob,
+            fileName: `${srcFile.name.replace(/\.pdf$/i, '')}-${outSuffix}.pdf`,
+            summary: summaryLabel,
+          };
+        }
+      }
+      if (st === 'offloaded') {
+        throw new Error(
+          isId
+            ? 'Job PDF telah masuk antrean server (mode preview lokal). Di produksi convert.vz.gay hasil akan langsung tersedia untuk diunduh.'
+            : 'PDF job queued on server (local preview mode). In production on convert.vz.gay the processed file downloads automatically.'
+        );
+      }
+      if (st === 'failed') {
+        throw new Error(
+          isId
+            ? 'Pemrosesan PDF gagal. Pastikan kata sandi atau berkas PDF valid.'
+            : 'PDF processing failed. Please verify the PDF file or password.'
+        );
+      }
+    }
+    throw new Error(
+      isId
+        ? 'Pemrosesan masih berjalan di antrean. Pantau hasilnya di halaman Riwayat & Antrean Job.'
+        : 'Processing is still in queue. Check Job History for the completed file.'
+    );
   };
 
   const handleRunStudio = async () => {
     if (effectiveIsOffline && !isPwaInstalled) {
       setError(
-        lang === 'id'
+        isId
           ? 'Syarat Mode Offline: PDF Studio tanpa internet hanya aktif setelah Aplikasi VZ Convert (PWA) terinstal di perangkat Anda.'
           : 'Offline Mode Requirement: Offline PDF Studio is exclusively unlocked after installing the VZ Convert (PWA) app.'
       );
@@ -147,10 +294,11 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
       return;
     }
     if (files.length === 0) {
-      setError(lang === 'id' ? 'Tambahkan berkas terlebih dahulu.' : 'Please add files first.');
+      setError(isId ? 'Tambahkan berkas terlebih dahulu.' : 'Please add files first.');
       return;
     }
     setBusy(true);
+    setBusyStatus(null);
     setError(null);
     const started = performance.now();
 
@@ -180,16 +328,16 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
         });
       } else if (tab === 'split') {
         const buf = new Uint8Array(await files[0].arrayBuffer());
-        const res = await splitPdfDocument(buf, splitRange);
+        const res = await reorderOrDeletePdfPages(buf, splitRange);
         const durationMs = Math.max(1, Math.round(performance.now() - started));
         const blob = uint8ToPdfBlob(res.bytes);
         setOutput({
           blob,
-          fileName: `${files[0].name.replace(/\.pdf$/i, '')}-split.pdf`,
+          fileName: `${files[0].name.replace(/\.pdf$/i, '')}-organized.pdf`,
           pageCount: res.pageCount,
           bytes: res.bytes.byteLength,
           durationMs,
-          summary: `Halaman dipilih: ${res.selectedPages.join(', ')} (${res.pageCount} halaman).`,
+          summary: `Urutan halaman baru: [${res.selectedPages.join(', ')}] (${res.pageCount} halaman).`,
         });
         await onRecordJob({
           inputFileName: files[0].name,
@@ -200,26 +348,178 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           durationMs,
         });
       } else if (tab === 'transform') {
-        const buf = new Uint8Array(await files[0].arrayBuffer());
-        const res = await transformPdfDocument(buf, {
-          rotateDeg,
-          watermarkText,
-        });
+        let working: Uint8Array = new Uint8Array(await files[0].arrayBuffer());
+        let pageCount = 1;
+        if (rotateDeg !== 0 || watermarkText.trim()) {
+          const transformed = await transformPdfDocument(working, {
+            rotateDeg,
+            watermarkText,
+          });
+          working = transformed.bytes;
+          pageCount = transformed.pageCount;
+        }
+        if (addPageNumbers) {
+          const stamped = await stampPdfPageNumbers(working, {
+            position: pageNumPosition,
+            prefix: pageNumPrefix,
+          });
+          working = stamped.bytes;
+          pageCount = stamped.pageCount;
+        }
         const durationMs = Math.max(1, Math.round(performance.now() - started));
-        const blob = uint8ToPdfBlob(res.bytes);
+        const blob = uint8ToPdfBlob(working);
+        const actions: string[] = [];
+        if (rotateDeg !== 0) actions.push(`Rotasi ${rotateDeg}°`);
+        if (watermarkText.trim()) actions.push(`Watermark "${watermarkText.trim()}"`);
+        if (addPageNumbers) actions.push(`Nomor Halaman (${pageNumPosition})`);
         setOutput({
           blob,
-          fileName: `${files[0].name.replace(/\.pdf$/i, '')}-processed.pdf`,
-          pageCount: res.pageCount,
-          bytes: res.bytes.byteLength,
+          fileName: `${files[0].name.replace(/\.pdf$/i, '')}-styled.pdf`,
+          pageCount,
+          bytes: working.byteLength,
           durationMs,
-          summary: `Rotasi ${rotateDeg}°${watermarkText.trim() ? ` · Watermark "${watermarkText.trim()}"` : ''} diterapkan pada ${res.pageCount} halaman.`,
+          summary: `${actions.length > 0 ? actions.join(' · ') : 'Diproses'} pada ${pageCount} halaman.`,
         });
         await onRecordJob({
           inputFileName: files[0].name,
           sourceFormat: 'pdf',
           targetFormat: 'pdf',
           inputBytes: files[0].size,
+          outputBytes: working.byteLength,
+          durationMs,
+        });
+      } else if (tab === 'compress-resize') {
+        const srcFile = files[0];
+        if (compressMode === 'local') {
+          let working: Uint8Array = new Uint8Array(await srcFile.arrayBuffer());
+          let pageCount = 1;
+          if (resizeEnabled) {
+            const resized = await resizePdfPages(working, paperSize, paperOrientation);
+            working = resized.bytes;
+            pageCount = resized.pageCount;
+          }
+          const opt = await optimizePdfLocally(working, stripMetaOnCompress);
+          working = opt.bytes;
+          pageCount = opt.pageCount;
+          const durationMs = Math.max(1, Math.round(performance.now() - started));
+          const blob = uint8ToPdfBlob(working);
+          const ratio = srcFile.size > 0 ? Math.round((working.byteLength / srcFile.size) * 100) : 100;
+          setOutput({
+            blob,
+            fileName: `${srcFile.name.replace(/\.pdf$/i, '')}-${resizeEnabled ? paperSize.toLowerCase() : 'opt'}.pdf`,
+            pageCount,
+            bytes: working.byteLength,
+            durationMs,
+            summary: `${resizeEnabled ? `Ukuran diubah ke ${paperSize} (${paperOrientation}) · ` : ''}Optimasi aliran objek lokal (${ratio}% dari ukuran awal).`,
+          });
+          await onRecordJob({
+            inputFileName: srcFile.name,
+            sourceFormat: 'pdf',
+            targetFormat: 'pdf',
+            inputBytes: srcFile.size,
+            outputBytes: working.byteLength,
+            durationMs,
+          });
+        } else {
+          const cloud = await runCloudPdfJob(
+            srcFile,
+            {
+              pdfCompression: compressMode,
+              ...(resizeEnabled ? { pageSize: paperSize, pageOrientation: paperOrientation } : {}),
+            },
+            `compressed-${compressMode}`,
+            `Kompresi PDF preset ${compressMode.toUpperCase()}${resizeEnabled ? ` + ukuran ${paperSize}` : ''} selesai.`
+          );
+          const durationMs = Math.max(1, Math.round(performance.now() - started));
+          setOutput({
+            blob: cloud.blob,
+            fileName: cloud.fileName,
+            pageCount: 1,
+            bytes: cloud.blob.size,
+            durationMs,
+            summary: cloud.summary,
+          });
+        }
+      } else if (tab === 'security') {
+        const srcFile = files[0];
+        if (securityAction === 'unlock') {
+          if (!pdfUnlockPassword.trim()) {
+            throw new Error(isId ? 'Masukkan kata sandi PDF untuk membuka proteksi.' : 'Enter the PDF password to unlock.');
+          }
+          const cloud = await runCloudPdfJob(
+            srcFile,
+            { pdfUnlockPassword },
+            'unlocked',
+            isId ? 'Proteksi kata sandi PDF berhasil dibuka.' : 'PDF password protection removed.'
+          );
+          const durationMs = Math.max(1, Math.round(performance.now() - started));
+          setOutput({
+            blob: cloud.blob,
+            fileName: cloud.fileName,
+            pageCount: 1,
+            bytes: cloud.blob.size,
+            durationMs,
+            summary: cloud.summary,
+          });
+        } else {
+          if (!pdfUserPassword && !pdfOwnerPassword && !pdfLockAll && pdfAllowPrint && pdfAllowModify && pdfAllowCopy) {
+            throw new Error(
+              isId
+                ? 'Isi kata sandi buka/pemilik atau aktifkan minimal satu kunci izin (Print/Write/Copy/All).'
+                : 'Enter an open/owner password or enable at least one permission lock.'
+            );
+          }
+          const cloud = await runCloudPdfJob(
+            srcFile,
+            {
+              pdfUserPassword: pdfUserPassword || undefined,
+              pdfOwnerPassword: pdfOwnerPassword || undefined,
+              pdfLockAll,
+              pdfAllowPrint: pdfLockAll ? false : pdfAllowPrint,
+              pdfAllowModify: pdfLockAll ? false : pdfAllowModify,
+              pdfAllowCopy: pdfLockAll ? false : pdfAllowCopy,
+            },
+            'protected',
+            isId ? 'Enkripsi AES-256 & kunci izin PDF berhasil diterapkan.' : 'AES-256 encryption & PDF permission locks applied.'
+          );
+          const durationMs = Math.max(1, Math.round(performance.now() - started));
+          setOutput({
+            blob: cloud.blob,
+            fileName: cloud.fileName,
+            pageCount: 1,
+            bytes: cloud.blob.size,
+            durationMs,
+            summary: cloud.summary,
+          });
+        }
+      } else if (tab === 'metadata') {
+        const srcFile = files[0];
+        const buf = new Uint8Array(await srcFile.arrayBuffer());
+        const res = await editPdfMetadata(buf, {
+          title: metaTitle,
+          author: metaAuthor,
+          subject: metaSubject,
+          keywords: metaKeywords,
+          creator: metaCreator,
+          producer: metaProducer,
+        });
+        const durationMs = Math.max(1, Math.round(performance.now() - started));
+        const blob = uint8ToPdfBlob(res.bytes);
+        setOutput({
+          blob,
+          fileName: `${srcFile.name.replace(/\.pdf$/i, '')}-metadata.pdf`,
+          pageCount: res.pageCount,
+          bytes: res.bytes.byteLength,
+          durationMs,
+          summary: isId
+            ? `Metadata PDF klasik diperbarui (Title: "${metaTitle || '—'}", Author: "${metaAuthor || '—'}") tanpa mengubah tata letak halaman.`
+            : `Classic PDF metadata updated (Title: "${metaTitle || '—'}", Author: "${metaAuthor || '—'}") without altering page layout.`,
+        });
+        await onRecordJob({
+          inputFileName: srcFile.name,
+          sourceFormat: 'pdf',
+          targetFormat: 'pdf',
+          inputBytes: srcFile.size,
           outputBytes: res.bytes.byteLength,
           durationMs,
         });
@@ -244,8 +544,8 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           const pdfRes = await extractPdfSummary(bytes);
           pageCount = pdfRes.pageCount;
           const ocrHeader = ocrEnabled
-            ? `[OCR Aktif · Bahasa: ${ocrLanguage} · Engine: Tesseract/OCRmyPDF Tier 2 + ekstraksi teks lokal]\n`
-            : `[OCR Nonaktif · Ekstraksi lapisan teks tertanam langsung tanpa OCR]\n`;
+            ? `[OCR Aktif · Bahasa: ${ocrLanguage}]\n`
+            : `[OCR Nonaktif · Ekstraksi lapisan teks tertanam langsung]\n`;
           extracted =
             ocrOutputFormat === 'md'
               ? `# ${pdfRes.title}\n\n> ${ocrHeader.trim()}\n\n${pdfRes.extractedText}`
@@ -253,8 +553,8 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
         } else {
           sourceFormat = lowerName.split('.').pop() || 'png';
           extracted = ocrEnabled
-            ? `[OCR Gambar Aktif · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nPada deployment produksi Cloudflare Containers (Tesseract OCR + OCRmyPDF), gambar raster/hasil scan ini akan di-OCR penuh, disimpan di R2, dan dihapus otomatis maksimal 3 jam (180 menit) setelah selesai.`
-            : `[OCR Nonaktif]\nBerkas gambar ${srcFile.name} tidak memiliki lapisan teks tertanam. Aktifkan sakelar OCR untuk mengekstrak teks dari gambar atau hasil pindaian.`;
+            ? `[OCR Gambar Aktif · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nGambar raster/hasil pindaian siap diekstrak melalui layanan OCR.`
+            : `[OCR Nonaktif]\nBerkas gambar ${srcFile.name} tidak memiliki lapisan teks tertanam. Aktifkan sakelar OCR untuk mengekstrak teks.`;
         }
 
         const durationMs = Math.max(1, Math.round(performance.now() - started));
@@ -269,7 +569,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           pageCount,
           bytes: blob.size,
           durationMs,
-          downloadLabel: lang === 'id' ? `Unduh .${ocrOutputFormat.toUpperCase()}` : `Download .${ocrOutputFormat.toUpperCase()}`,
+          downloadLabel: isId ? `Unduh .${ocrOutputFormat.toUpperCase()}` : `Download .${ocrOutputFormat.toUpperCase()}`,
           textPreview: extracted,
           summary: ocrEnabled
             ? `Ekstraksi teks + OCR (${ocrLanguage}) selesai dari ${pageCount} halaman/slide (${srcFile.name}).`
@@ -315,35 +615,44 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
       setError(err instanceof Error ? err.message : 'Pemrosesan PDF gagal.');
     } finally {
       setBusy(false);
+      setBusyStatus(null);
     }
   };
 
   const tabs: Array<{ id: StudioTab; label: { id: string; en: string }; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'merge', label: { id: 'Gabung PDF (Merge)', en: 'Merge PDFs' }, icon: Layers },
-    { id: 'split', label: { id: 'Pisah Halaman (Split)', en: 'Split Pages' }, icon: Scissors },
-    { id: 'transform', label: { id: 'Rotasi & Watermark', en: 'Rotate & Watermark' }, icon: RotateCw },
+    { id: 'merge', label: { id: 'Gabung PDF', en: 'Merge PDF' }, icon: Layers },
+    { id: 'split', label: { id: 'Pisah & Atur Halaman', en: 'Split & Organize' }, icon: Scissors },
+    { id: 'transform', label: { id: 'Rotasi, Watermark & Nomor', en: 'Rotate, Watermark & Numbers' }, icon: RotateCw },
+    { id: 'compress-resize', label: { id: 'Kompres & Ubah Ukuran', en: 'Compress & Resize' }, icon: Maximize2 },
+    { id: 'security', label: { id: 'Kunci & Buka PDF', en: 'Protect & Unlock PDF' }, icon: Lock },
+    { id: 'metadata', label: { id: 'Metadata PDF Klasik', en: 'Classic PDF Metadata' }, icon: FileText },
     { id: 'images-to-pdf', label: { id: 'Gambar ke PDF', en: 'Images to PDF' }, icon: ImageIcon },
     { id: 'ocr', label: { id: 'OCR Ekstrak Teks', en: 'OCR Extract Text' }, icon: ScanText },
   ];
+
+  const inputCls =
+    'w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40';
 
   return (
     <div className="space-y-6">
       <section className="space-y-1.5">
         <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
-          Pemrosesan Lokal Browser &amp; Cloud OCR · Retensi Server Maksimal 3 Jam
+          {isId
+            ? 'Studio PDF Lengkap (Merge · Split · Kompres · Kunci AES-256 · Metadata Klasik · OCR)'
+            : 'Complete PDF Studio (Merge · Split · Compress · AES-256 Lock · Classic Metadata · OCR)'}
         </p>
         <h1 className="font-display font-bold text-2xl text-slate-900 dark:text-slate-100">
-          PDF Studio & OCR
+          PDF Studio &amp; OCR
         </h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400 max-w-2xl">
-          {lang === 'id'
-            ? 'Gabung, pisah rentang halaman, putar, beri watermark diagonal, kemas gambar ke PDF A4, atau aktifkan OCR opsional untuk mengekstrak teks dari PDF, PPTX, dan hasil pindaian.'
-            : 'Merge, split page ranges, rotate, stamp diagonal watermarks, compile images into A4 PDF, or toggle optional OCR text extraction for PDFs, PPTX slides, and scans.'}
+        <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
+          {isId
+            ? 'Gabung, pisah/hapus/urutkan halaman, rotasi, watermark, nomor halaman, ubah ukuran kertas (A4/Letter/Legal/F4/A3/A5), kompresi, kunci/buka kata sandi & izin (Open/Write/Print/Copy/All), hingga editor Metadata PDF klasik.'
+            : 'Merge, split/delete/reorder pages, rotate, watermark, page numbering, resize paper (A4/Letter/Legal/F4/A3/A5), compress, lock/unlock passwords & permissions (Open/Write/Print/Copy/All), and classic PDF Info Dictionary metadata editor.'}
         </p>
       </section>
 
       {/* Studio Mode Tabs */}
-      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-[#232732] pb-3">
+      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-[#232732] pb-3" role="tablist">
         {tabs.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -351,14 +660,16 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             <button
               key={item.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => resetForTab(item.id)}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                 active
                   ? 'bg-[#2563EB] text-white'
                   : 'bg-white dark:bg-[#13161C] border border-slate-200 dark:border-[#232732] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
+              <Icon className="w-3.5 h-3.5 shrink-0" />
               <span>{item.label[lang]}</span>
             </button>
           );
@@ -382,11 +693,14 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               const incoming = Array.from(e.target.files);
-              setFiles((prev) =>
-                tab === 'merge' || tab === 'images-to-pdf' ? [...prev, ...incoming] : [incoming[0]]
-              );
+              const nextFiles =
+                tab === 'merge' || tab === 'images-to-pdf' ? [...files, ...incoming] : [incoming[0]];
+              setFiles(nextFiles);
               setOutput(null);
               setError(null);
+              if (tab === 'metadata' && incoming[0]) {
+                void loadMetadataFromFile(incoming[0]);
+              }
               e.target.value = '';
             }
           }}
@@ -402,34 +716,34 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
               <FilePlus2 className="w-4 h-4" />
               <span>
                 {tab === 'images-to-pdf'
-                  ? lang === 'id'
+                  ? isId
                     ? 'Pilih Gambar PNG/JPG'
                     : 'Choose PNG/JPG Images'
                   : tab === 'ocr'
-                    ? lang === 'id'
+                    ? isId
                       ? 'Pilih PDF / PPTX / Gambar'
                       : 'Choose PDF / PPTX / Image'
-                    : lang === 'id'
+                    : isId
                       ? 'Pilih Berkas PDF'
                       : 'Choose PDF Files'}
               </span>
             </button>
             <button
               type="button"
-              onClick={() => handleLoadSamplePdfs()}
+              onClick={() => void handleLoadSamplePdfs()}
               className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-[#2A303E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] cursor-pointer"
             >
               <FileStack className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
               <span>
                 {tab === 'merge'
-                  ? lang === 'id'
+                  ? isId
                     ? 'Muat 2 PDF Contoh'
                     : 'Load 2 Sample PDFs'
                   : tab === 'images-to-pdf'
-                    ? lang === 'id'
+                    ? isId
                       ? 'Muat Gambar Contoh'
                       : 'Load Sample Image'
-                    : lang === 'id'
+                    : isId
                       ? 'Muat PDF Contoh'
                       : 'Load Sample PDF'}
               </span>
@@ -437,11 +751,11 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             {tab === 'ocr' ? (
               <button
                 type="button"
-                onClick={() => handleLoadSamplePdfs('pptx')}
+                onClick={() => void handleLoadSamplePdfs('pptx')}
                 className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-[#2A303E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] cursor-pointer"
               >
                 <ScanText className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
-                <span>{lang === 'id' ? 'Muat PPTX Contoh' : 'Load Sample PPTX'}</span>
+                <span>{isId ? 'Muat PPTX Contoh' : 'Load Sample PPTX'}</span>
               </button>
             ) : null}
           </div>
@@ -451,10 +765,11 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
               onClick={() => {
                 setFiles([]);
                 setOutput(null);
+                setMetaPageCount(null);
               }}
               className="text-xs text-slate-500 hover:text-red-600 cursor-pointer"
             >
-              {lang === 'id' ? 'Bersihkan Daftar' : 'Clear List'}
+              {isId ? 'Bersihkan Daftar' : 'Clear List'}
             </button>
           ) : null}
         </div>
@@ -468,6 +783,11 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
                   <span className="font-mono text-slate-400 tabular-nums w-5">{idx + 1}.</span>
                   <span className="font-medium text-slate-800 dark:text-slate-100 truncate">{file.name}</span>
                   <span className="font-mono text-slate-500 tabular-nums shrink-0">{formatBytes(file.size)}</span>
+                  {tab === 'metadata' && metaPageCount ? (
+                    <span className="font-mono text-blue-600 dark:text-blue-400 tabular-nums shrink-0">
+                      · {metaPageCount} {isId ? 'hal.' : 'pages'}
+                    </span>
+                  ) : null}
                 </div>
                 <button
                   type="button"
@@ -482,68 +802,410 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           </ul>
         ) : (
           <div className="rounded-lg border border-dashed border-slate-300 dark:border-[#2A303E] p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            {lang === 'id'
+            {isId
               ? 'Belum ada berkas dipilih. Klik "Pilih Berkas" atau muat sampel untuk menguji langsung.'
               : 'No files selected yet. Click "Choose Files" or load a sample to test immediately.'}
           </div>
         )}
 
-        {/* Operation-specific controls */}
+        {/* TAB: SPLIT / REORDER / DELETE */}
         {tab === 'split' ? (
-          <label className="block max-w-sm space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              {lang === 'id' ? 'Rentang Halaman (contoh: 1, 1-2, 4)' : 'Page Range (e.g. 1, 1-2, 4)'}
-            </span>
+          <div className="max-w-md space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300" htmlFor="studio-split-range">
+              {isId
+                ? 'Urutan / Rentang Halaman yang Dipertahankan (contoh: 1, 2-4, atau 3, 1)'
+                : 'Pages to Keep / Reorder (e.g. 1, 2-4, or 3, 1)'}
+            </label>
             <input
+              id="studio-split-range"
               type="text"
               value={splitRange}
               onChange={(e) => setSplitRange(e.target.value)}
-              className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-xs text-slate-900 dark:text-slate-100"
+              className={`${inputCls} font-mono`}
             />
-          </label>
-        ) : null}
-
-        {tab === 'transform' ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label className="space-y-1.5">
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'id' ? 'Rotasi Halaman' : 'Page Rotation'}
-              </span>
-              <select
-                value={rotateDeg}
-                onChange={(e) => setRotateDeg(Number(e.target.value) as 0 | 90 | 180 | 270)}
-                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-xs text-slate-900 dark:text-slate-100"
-              >
-                <option value={0}>0° (Tanpa rotasi)</option>
-                <option value={90}>90° Searah jarum jam</option>
-                <option value={180}>180° Terbalik</option>
-                <option value={270}>270° Berlawanan jarum jam</option>
-              </select>
-            </label>
-            <label className="space-y-1.5">
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'id' ? 'Teks Watermark Diagonal' : 'Diagonal Watermark Text'}
-              </span>
-              <input
-                type="text"
-                value={watermarkText}
-                onChange={(e) => setWatermarkText(e.target.value)}
-                placeholder="Kosongkan jika tanpa watermark"
-                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-xs text-slate-900 dark:text-slate-100"
-              />
-            </label>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {isId
+                ? 'Halaman yang tidak disebutkan akan otomatis dihapus; urutan angka menentukan susunan halaman baru.'
+                : 'Unlisted pages are removed; the order you type becomes the new page sequence.'}
+            </p>
           </div>
         ) : null}
 
+        {/* TAB: ROTATE, WATERMARK & PAGE NUMBERS */}
+        {tab === 'transform' ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isId ? 'Rotasi Halaman' : 'Page Rotation'}
+                </span>
+                <select
+                  value={rotateDeg}
+                  onChange={(e) => setRotateDeg(Number(e.target.value) as 0 | 90 | 180 | 270)}
+                  className={`${inputCls} font-mono`}
+                >
+                  <option value={0}>0° ({isId ? 'Tanpa rotasi' : 'No rotation'})</option>
+                  <option value={90}>90° ({isId ? 'Searah jarum jam' : 'Clockwise'})</option>
+                  <option value={180}>180° ({isId ? 'Terbalik' : 'Upside down'})</option>
+                  <option value={270}>270° ({isId ? 'Berlawanan jarum jam' : 'Counter-clockwise'})</option>
+                </select>
+              </label>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isId ? 'Teks Watermark Diagonal (Opsional)' : 'Diagonal Watermark Text (Optional)'}
+                </span>
+                <input
+                  type="text"
+                  value={watermarkText}
+                  onChange={(e) => setWatermarkText(e.target.value)}
+                  placeholder={isId ? 'Contoh: DRAF · RAHASIA (kosongkan jika tanpa watermark)' : 'Leave blank for no watermark'}
+                  className={inputCls}
+                />
+              </label>
+            </div>
+            <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1218] p-3.5 space-y-3">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={addPageNumbers}
+                  onChange={(e) => setAddPageNumbers(e.target.checked)}
+                  className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                />
+                <span>{isId ? 'Tambahkan Nomor Halaman (Page Numbers)' : 'Stamp Page Numbers'}</span>
+              </label>
+              {addPageNumbers ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">{isId ? 'Posisi' : 'Position'}</span>
+                    <select
+                      value={pageNumPosition}
+                      onChange={(e) =>
+                        setPageNumPosition(e.target.value as 'bottom-center' | 'bottom-right' | 'top-right')
+                      }
+                      className={inputCls}
+                    >
+                      <option value="bottom-center">{isId ? 'Bawah Tengah' : 'Bottom Center'}</option>
+                      <option value="bottom-right">{isId ? 'Bawah Kanan' : 'Bottom Right'}</option>
+                      <option value="top-right">{isId ? 'Atas Kanan' : 'Top Right'}</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">{isId ? 'Awalan Label' : 'Label Prefix'}</span>
+                    <input
+                      type="text"
+                      value={pageNumPrefix}
+                      onChange={(e) => setPageNumPrefix(e.target.value)}
+                      placeholder="Hal."
+                      className={inputCls}
+                    />
+                  </label>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* TAB: COMPRESS & RESIZE */}
+        {tab === 'compress-resize' ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isId ? 'Mode Kompresi PDF' : 'PDF Compression Mode'}
+                </span>
+                <select
+                  value={compressMode}
+                  onChange={(e) =>
+                    setCompressMode(e.target.value as 'local' | 'screen' | 'ebook' | 'printer' | 'prepress')
+                  }
+                  className={inputCls}
+                >
+                  <option value="local">{isId ? 'Optimasi Cepat Lokal (Instan & Offline)' : 'Fast Local Optimization (Instant & Offline)'}</option>
+                  <option value="screen">{isId ? 'Kompresi Ekstrem / Layar (72 DPI · Cloud)' : 'Extreme / Screen (72 DPI · Cloud)'}</option>
+                  <option value="ebook">{isId ? 'Kompresi Rekomendasi / E-book (150 DPI · Cloud)' : 'Recommended / Ebook (150 DPI · Cloud)'}</option>
+                  <option value="printer">{isId ? 'Kualitas Cetak (300 DPI · Cloud)' : 'Printer Quality (300 DPI · Cloud)'}</option>
+                  <option value="prepress">{isId ? 'Prepress / Arsip Warna (Cloud)' : 'Prepress / Color Preserved (Cloud)'}</option>
+                </select>
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isId ? 'Ukuran Kertas Target' : 'Target Paper Size'}
+                </span>
+                <select
+                  disabled={!resizeEnabled}
+                  value={paperSize}
+                  onChange={(e) => setPaperSize(e.target.value as PdfPaperSize)}
+                  className={`${inputCls} disabled:opacity-50`}
+                >
+                  <option value="A4">A4 (210 × 297 mm)</option>
+                  <option value="Letter">Letter (8.5 × 11 in)</option>
+                  <option value="Legal">Legal (8.5 × 14 in)</option>
+                  <option value="F4">F4 / Folio (215 × 330 mm)</option>
+                  <option value="A3">A3 (297 × 420 mm)</option>
+                  <option value="A5">A5 (148 × 210 mm)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {isId ? 'Orientasi Halaman' : 'Page Orientation'}
+                </span>
+                <select
+                  disabled={!resizeEnabled}
+                  value={paperOrientation}
+                  onChange={(e) => setPaperOrientation(e.target.value as 'auto' | 'portrait' | 'landscape')}
+                  className={`${inputCls} disabled:opacity-50`}
+                >
+                  <option value="auto">{isId ? 'Otomatis (Ikuti Asli)' : 'Auto (Match Source)'}</option>
+                  <option value="portrait">{isId ? 'Potret (Vertikal)' : 'Portrait'}</option>
+                  <option value="landscape">{isId ? 'Lanskap (Horizontal)' : 'Landscape'}</option>
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700 dark:text-slate-300">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resizeEnabled}
+                  onChange={(e) => setResizeEnabled(e.target.checked)}
+                  className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                />
+                <span>{isId ? 'Ubah ukuran semua halaman ke standar kertas di atas' : 'Resize all pages to selected paper standard'}</span>
+              </label>
+              {compressMode === 'local' ? (
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stripMetaOnCompress}
+                    onChange={(e) => setStripMetaOnCompress(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                  />
+                  <span>{isId ? 'Bersihkan metadata Info Dictionary' : 'Strip Info Dictionary metadata'}</span>
+                </label>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* TAB: SECURITY LOCK & UNLOCK */}
+        {tab === 'security' ? (
+          <div className="space-y-4">
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-[#2A303E] p-0.5 bg-slate-50 dark:bg-[#0F1218]">
+              <button
+                type="button"
+                onClick={() => setSecurityAction('lock')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                  securityAction === 'lock'
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>{isId ? 'Kunci PDF (Protect / Encrypt)' : 'Lock PDF (Protect)'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSecurityAction('unlock')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                  securityAction === 'unlock'
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span>{isId ? 'Buka Kunci PDF (Unlock)' : 'Unlock PDF'}</span>
+              </button>
+            </div>
+
+            {securityAction === 'lock' ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {isId ? 'Kata Sandi Buka Dokumen (Lock Open)' : 'Document Open Password (User)'}
+                    </span>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={pdfUserPassword}
+                      onChange={(e) => setPdfUserPassword(e.target.value)}
+                      placeholder={isId ? 'Opsional · wajib dimasukkan saat membuka PDF' : 'Optional · required to open PDF'}
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {isId ? 'Kata Sandi Pemilik / Izin (Owner Password)' : 'Permissions / Owner Password'}
+                    </span>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={pdfOwnerPassword}
+                      onChange={(e) => setPdfOwnerPassword(e.target.value)}
+                      placeholder={isId ? 'Untuk mengunci izin cetak/edit/salin' : 'Required to change permissions'}
+                      className={inputCls}
+                    />
+                  </label>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1218] p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <FileKey2 className="w-3.5 h-3.5 text-amber-500" />
+                    <span>{isId ? 'Pembatasan Izin Dokumen (AES-256)' : 'Document Permission Restrictions (AES-256)'}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="inline-flex items-center gap-2 cursor-pointer font-semibold">
+                      <input
+                        type="checkbox"
+                        checked={pdfLockAll}
+                        onChange={(e) => {
+                          setPdfLockAll(e.target.checked);
+                          if (e.target.checked) {
+                            setPdfAllowPrint(false);
+                            setPdfAllowModify(false);
+                            setPdfAllowCopy(false);
+                          }
+                        }}
+                        className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                      />
+                      <span>{isId ? 'Kunci Semua (Lock All)' : 'Lock All'}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={pdfLockAll}
+                        checked={pdfLockAll ? true : !pdfAllowPrint}
+                        onChange={(e) => setPdfAllowPrint(!e.target.checked)}
+                        className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                      />
+                      <span>{isId ? 'Kunci Cetak (Lock Print)' : 'Lock Print'}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={pdfLockAll}
+                        checked={pdfLockAll ? true : !pdfAllowModify}
+                        onChange={(e) => setPdfAllowModify(!e.target.checked)}
+                        className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                      />
+                      <span>{isId ? 'Kunci Tulis / Edit (Lock Write)' : 'Lock Write / Modify'}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={pdfLockAll}
+                        checked={pdfLockAll ? true : !pdfAllowCopy}
+                        onChange={(e) => setPdfAllowCopy(!e.target.checked)}
+                        className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                      />
+                      <span>{isId ? 'Kunci Salin Teks & Gambar (Lock Copy)' : 'Lock Copy Content'}</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="max-w-md space-y-1.5">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300" htmlFor="studio-unlock-pw">
+                  {isId ? 'Kata Sandi PDF Saat Ini' : 'Current PDF Password'}
+                </label>
+                <input
+                  id="studio-unlock-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  value={pdfUnlockPassword}
+                  onChange={(e) => setPdfUnlockPassword(e.target.value)}
+                  placeholder={isId ? 'Masukkan kata sandi pemilik atau buka berkas' : 'Enter user or owner password'}
+                  className={inputCls}
+                />
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {/* TAB: CLASSIC PDF METADATA EDITOR (BeCyPDFMetaEdit / PDFInfoGUI style) */}
+        {tab === 'metadata' ? (
+          <div className="space-y-3">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {isId
+                ? 'Sunting langsung kolom Info Dictionary PDF (Title, Author, Subject, Keywords, Creator, Producer) secara lokal di browser — mirip utilitas metadata PDF klasik desktop.'
+                : 'Edit PDF Info Dictionary fields (Title, Author, Subject, Keywords, Creator, Producer) directly in your browser — just like classic desktop PDF metadata utilities.'}
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Title ({isId ? 'Judul' : 'Title'})</span>
+                <input
+                  type="text"
+                  value={metaTitle}
+                  onChange={(e) => setMetaTitle(e.target.value)}
+                  placeholder={isId ? 'Judul dokumen' : 'Document title'}
+                  className={inputCls}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Author ({isId ? 'Penulis' : 'Author'})</span>
+                <input
+                  type="text"
+                  value={metaAuthor}
+                  onChange={(e) => setMetaAuthor(e.target.value)}
+                  placeholder={isId ? 'Nama penulis / instansi' : 'Author name'}
+                  className={inputCls}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Subject ({isId ? 'Subjek' : 'Subject'})</span>
+                <input
+                  type="text"
+                  value={metaSubject}
+                  onChange={(e) => setMetaSubject(e.target.value)}
+                  placeholder={isId ? 'Ringkasan topik' : 'Document subject'}
+                  className={inputCls}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Keywords ({isId ? 'Kata Kunci, pisah koma' : 'Keywords, comma-separated'})</span>
+                <input
+                  type="text"
+                  value={metaKeywords}
+                  onChange={(e) => setMetaKeywords(e.target.value)}
+                  placeholder="laporan, arsip, 2026"
+                  className={inputCls}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Creator ({isId ? 'Aplikasi Sumber' : 'Creator App'})</span>
+                <input
+                  type="text"
+                  value={metaCreator}
+                  onChange={(e) => setMetaCreator(e.target.value)}
+                  placeholder="VZ Desk / LibreOffice"
+                  className={inputCls}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Producer ({isId ? 'Mesin PDF' : 'PDF Producer'})</span>
+                <input
+                  type="text"
+                  value={metaProducer}
+                  onChange={(e) => setMetaProducer(e.target.value)}
+                  placeholder="VZ Convert PDF Studio"
+                  className={inputCls}
+                />
+              </label>
+            </div>
+          </div>
+        ) : null}
+
+        {/* TAB: OCR */}
         {tab === 'ocr' ? (
           <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1218] p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5">
                 <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {lang === 'id' ? 'Aktifkan Pengenalan Teks (OCR)' : 'Enable Optical Character Recognition (OCR)'}
+                  {isId ? 'Aktifkan Pengenalan Teks (OCR)' : 'Enable Optical Character Recognition (OCR)'}
                 </p>
                 <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  {lang === 'id'
+                  {isId
                     ? 'Opsional (On/Off): aktifkan untuk PDF hasil scan, slide PPTX bergambar, DjVu, atau foto dokumen.'
                     : 'Optional (On/Off): enable for scanned PDFs, image-heavy PPTX slides, DjVu, or document photos.'}
                 </p>
@@ -567,13 +1229,13 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {lang === 'id' ? 'Bahasa Pengenalan OCR' : 'OCR Recognition Language'}
+                  {isId ? 'Bahasa Pengenalan OCR' : 'OCR Recognition Language'}
                 </span>
                 <select
                   disabled={!ocrEnabled}
                   value={ocrLanguage}
                   onChange={(e) => setOcrLanguage(e.target.value as OcrLanguageCode)}
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  className={`${inputCls} font-mono disabled:opacity-50`}
                 >
                   <option value="ind+eng">ind+eng (Indonesia + English)</option>
                   <option value="ind">ind (Bahasa Indonesia)</option>
@@ -586,12 +1248,12 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
 
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {lang === 'id' ? 'Format Keluaran Teks' : 'Extracted Output Format'}
+                  {isId ? 'Format Keluaran Teks' : 'Extracted Output Format'}
                 </span>
                 <select
                   value={ocrOutputFormat}
                   onChange={(e) => setOcrOutputFormat(e.target.value as 'txt' | 'md')}
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-xs text-slate-900 dark:text-slate-100"
+                  className={`${inputCls} font-mono`}
                 >
                   <option value="txt">.TXT (Plain Text)</option>
                   <option value="md">.MD (Markdown Terstruktur)</option>
@@ -609,22 +1271,32 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           <button
             type="button"
             disabled={busy || files.length === 0}
-            onClick={handleRunStudio}
+            onClick={() => void handleRunStudio()}
             className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-medium disabled:opacity-50 cursor-pointer"
           >
-            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : tab === 'ocr' ? <ScanText className="w-4 h-4" /> : <FileStack className="w-4 h-4" />}
+            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : tab === 'ocr' ? <ScanText className="w-4 h-4" /> : tab === 'security' ? <Lock className="w-4 h-4" /> : <FileStack className="w-4 h-4" />}
             <span>
               {busy
-                ? lang === 'id'
-                  ? 'Memproses Berkas...'
-                  : 'Processing File...'
+                ? busyStatus || (isId ? 'Memproses Berkas...' : 'Processing File...')
                 : tab === 'ocr'
-                  ? lang === 'id'
+                  ? isId
                     ? 'Jalankan Ekstraksi Teks & OCR'
                     : 'Run Text & OCR Extraction'
-                  : lang === 'id'
-                    ? 'Jalankan Proses PDF'
-                    : 'Run PDF Operation'}
+                  : tab === 'metadata'
+                    ? isId
+                      ? 'Simpan Metadata PDF'
+                      : 'Save PDF Metadata'
+                    : tab === 'security'
+                      ? securityAction === 'lock'
+                        ? isId
+                          ? 'Kunci & Enkripsi PDF'
+                          : 'Lock & Encrypt PDF'
+                        : isId
+                          ? 'Buka Proteksi PDF'
+                          : 'Unlock PDF'
+                      : isId
+                        ? 'Jalankan Proses PDF'
+                        : 'Run PDF Operation'}
             </span>
           </button>
         </div>
@@ -648,7 +1320,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
                 className="inline-flex items-center justify-center gap-2 h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium shrink-0 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
-                <span>{output.downloadLabel || (lang === 'id' ? 'Unduh PDF' : 'Download PDF')}</span>
+                <span>{output.downloadLabel || (isId ? 'Unduh PDF' : 'Download PDF')}</span>
               </button>
             </div>
             {output.textPreview ? (
