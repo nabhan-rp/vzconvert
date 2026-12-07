@@ -88,6 +88,11 @@ import {
   resetFfmpegCircuitBreaker,
   type HybridFfmpegRouterState,
 } from '../src/utils/ffmpegRouter';
+import {
+  CONVERSION_JOBS_D1_MIGRATIONS,
+  computeMissingD1Migrations,
+  needsSpaShellFallback,
+} from '../src/utils/workerSpaRouting';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -395,26 +400,34 @@ const D1_SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE TABLE IF NOT EXISTS shared_files (token TEXT PRIMARY KEY, job_id TEXT, actor_email TEXT, file_name TEXT NOT NULL, source_format TEXT, target_format TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT, r2_key TEXT NOT NULL, revoke_hash TEXT NOT NULL, downloads_count INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER NOT NULL DEFAULT 10800, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)',
 ];
 
-const D1_MIGRATION_STATEMENTS: readonly string[] = [
-  'ALTER TABLE conversion_jobs ADD COLUMN ocr_enabled INTEGER NOT NULL DEFAULT 0',
-  'ALTER TABLE conversion_jobs ADD COLUMN ocr_language TEXT',
-  'ALTER TABLE conversion_jobs ADD COLUMN expires_at TEXT',
-  "ALTER TABLE conversion_jobs ADD COLUMN priority_tier TEXT NOT NULL DEFAULT 'standard'",
-  'ALTER TABLE conversion_jobs ADD COLUMN pool_key TEXT',
-  'ALTER TABLE conversion_jobs ADD COLUMN assigned_slot INTEGER',
-];
-
 async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
   if (ddlInitialized) return;
   for (const sql of D1_SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
   }
-  // Non-fatal schema migration for databases provisioned before ocr/expires columns existed
-  for (const alterSql of D1_MIGRATION_STATEMENTS) {
+  // Check existing columns once via PRAGMA table_info so already-migrated D1 databases
+  // execute ZERO failing ALTER TABLE statements (eliminating d1_run ERROR noise & latency).
+  let existingColNames: string[] | null = null;
+  try {
+    const info = await db.prepare('PRAGMA table_info(conversion_jobs)').all<{ name?: string }>();
+    if (Array.isArray(info.results) && info.results.length > 0) {
+      existingColNames = info.results
+        .map((row) => String(row.name || '').trim())
+        .filter(Boolean);
+    }
+  } catch {
+    existingColNames = null;
+  }
+
+  const missingMigrations = computeMissingD1Migrations(
+    existingColNames,
+    CONVERSION_JOBS_D1_MIGRATIONS
+  );
+  for (const mig of missingMigrations) {
     try {
-      await db.prepare(alterSql).run();
+      await db.prepare(mig.alterSql).run();
     } catch {
-      // Column already exists
+      // Column already exists (or added concurrently by another isolate)
     }
   }
   ddlInitialized = true;
@@ -2200,12 +2213,37 @@ async function handleWorkerFetch(
       }
     }
 
-    const assetResponse = await env.ASSETS.fetch(request);
-    const contentType = assetResponse.headers.get('Content-Type') || '';
-    let finalResponse = assetResponse;
+    const seo = resolveDynamicSeoMeta(url.pathname);
+    let assetResponse = await env.ASSETS.fetch(request);
+    let contentType = assetResponse.headers.get('Content-Type') || '';
 
-    if (contentType.includes('text/html')) {
-      const seo = resolveDynamicSeoMeta(url.pathname);
+    // Defense-in-depth SPA fallback: if ASSETS returns 404 (or empty/non-HTML on a /s/<token> or SPA route),
+    // fetch the root SPA HTML shell (`/`) so direct navigation, new tabs, and QR scans never render a blank page.
+    if (
+      needsSpaShellFallback({
+        method: request.method,
+        pathname: url.pathname,
+        assetStatus: assetResponse.status,
+        assetContentType: contentType,
+      })
+    ) {
+      const spaShellReq = new Request(new URL('/', url.origin).toString(), {
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+        },
+      });
+      const spaShellRes = await env.ASSETS.fetch(spaShellReq);
+      if (spaShellRes.ok) {
+        assetResponse = spaShellRes;
+        contentType = assetResponse.headers.get('Content-Type') || '';
+      }
+    }
+
+    let finalResponse = assetResponse;
+    let rewroteHtml = false;
+
+    if (contentType.toLowerCase().includes('text/html')) {
       const effectiveTitle = sharePageTitle || seo.title;
       const effectiveDesc = sharePathToken
         ? sharePathStatus === 404
@@ -2283,10 +2321,14 @@ async function handleWorkerFetch(
           },
         });
         finalResponse = rewriter.transform(assetResponse);
+        rewroteHtml = true;
       }
     }
 
     const securedHeaders = new Headers(finalResponse.headers);
+    if (rewroteHtml) {
+      securedHeaders.delete('Content-Length');
+    }
     securedHeaders.set('X-Content-Type-Options', 'nosniff');
     securedHeaders.set('Referrer-Policy', 'strict-origin-when-cross-origin');
     securedHeaders.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
@@ -2296,7 +2338,7 @@ async function handleWorkerFetch(
       securedHeaders.set('X-Robots-Tag', 'noindex, nofollow');
       securedHeaders.set('Cache-Control', 'no-store');
     }
-    return new Response(finalResponse.body, {
+    return new Response(request.method === 'HEAD' ? null : finalResponse.body, {
       status: sharePathStatus ?? finalResponse.status,
       statusText: sharePathStatus === 404 ? 'Not Found' : finalResponse.statusText,
       headers: securedHeaders,
