@@ -1,6 +1,6 @@
 /* TEAM & OPERATOR */
 Service: VZ Convert (convert.vz.gay)
-Version: v0.5.0-dev
+Version: v0.6.0-dev
 Operator: PT Galeri Langkah Bahagia Yuwana ("galbay")
 Jurisdiction: Republic of Indonesia (Republik Indonesia)
 Ecosystem Portal: https://vz.gay

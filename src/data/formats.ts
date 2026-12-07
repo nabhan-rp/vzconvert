@@ -899,9 +899,9 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
 
   if (cleanPath === '/changelog') {
     return {
-      title: 'Changelog & Catatan Rilis (v0.1.0-dev s.d. v0.5.0-dev) · VZ Convert (convert.vz.gay)',
+      title: 'Changelog & Catatan Rilis (v0.1.0-dev s.d. v0.6.0-dev) · VZ Convert (convert.vz.gay)',
       description:
-        'Riwayat pengembangan SemVer VZ Convert (v0.1.0-dev hingga v0.5.0-dev): PWA Multi-Browser/Multi-OS & Mode Offline Eksklusif PWA, Arsitektur 4-Tier Cloudflare Containers (Calibre, Inkscape, LibreDWG), 245 format, OCR 6 bahasa, indeks AI crawler llms.txt, dan keamanan Galbay SSO.',
+        'Riwayat pengembangan SemVer VZ Convert (v0.1.0-dev hingga v0.6.0-dev): Arsitektur Hybrid Multi-Pool Scale-to-Zero, Penjadwal Multi-Slot & Smart Quota Guard, PWA Multi-OS & Mode Offline, 4-Tier Containers (Calibre, Inkscape, LibreDWG), 245 format, OCR 6 bahasa, llms.txt, dan keamanan Galbay SSO.',
       canonicalPath: '/changelog',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=changelog',
     };

@@ -1,10 +1,10 @@
-# VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi, OCR & REST API v1 (v0.5.0-dev)
+# VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi, OCR & REST API v1 (v0.6.0-dev)
 
 > **ID**: Layanan SaaS konversi berkas multi-ekstensi (245 format lintas 12 kategori), ekstraksi teks OCR 6 bahasa, studio PDF, inspektor paket `.vz*` (VZ Open Package v2.0.0), dan REST API v1 / Service Binding RPC dalam ekosistem layanan digital **vz.gay** yang dioperasikan oleh **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republik Indonesia.
 > **EN**: Multi-extension file conversion SaaS (245 formats across 12 categories), 6-language OCR text extraction, PDF Studio, `.vz*` package inspector (VZ Open Package v2.0.0), and REST API v1 / Service Binding RPC within the **vz.gay** digital ecosystem operated by **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republic of Indonesia.
 
 - **Canonical URL**: https://convert.vz.gay/
-- **Version**: v0.5.0-dev
+- **Version**: v0.6.0-dev
 - **Operator**: PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia
 - **SSO Provider**: Galbay SSO (https://accounts.vz.gay · Auth0 RS256 JWKS)
 - **Temporary File Retention**: Maksimal 3 jam / 180 menit (10.800 detik) di Cloudflare R2 (`vz-convert-temp`) dengan cron penghapusan otomatis setiap 15 menit (`*/15 * * * *`). Zero permanent file storage.
@@ -48,7 +48,7 @@
 - `/vz-package` — Inspektor & Konverter Paket Native `.vz*` (VZ Open Package v2.0.0) & `.vzbk`
 - `/jobs` — Riwayat & Antrean Job Konversi (Per-User Scoping)
 - `/api-docs` (`/ecosystem`) — Dokumentasi REST API v1, Sandbox & Integrasi Ekosistem (`ConverterRPC`)
-- `/changelog` — Riwayat Rilis Versi Pengembangan SemVer (`v0.1.0-dev` s.d. `v0.5.0-dev`)
+- `/changelog` — Riwayat Rilis Versi Pengembangan SemVer (`v0.1.0-dev` s.d. `v0.6.0-dev`)
 - `/legal` — Kebijakan Privasi (UU PDP), Syarat Layanan, Sub-Prosesor & Pelaporan Abuse/DMCA
 - `/<asal>-ke-<tujuan>` (mis. `/docx-ke-pdf`, `/dwg-ke-svg`, `/mobi-ke-epub`, `/cr3-ke-jpg`, `/vzdoc-ke-pdf`) — Rute SEO Dinamis Pasangan Format
 - `/api/og` & `/api/icon` — Generator Kartu Sosial OpenGraph Dinamis (1200×630) & Ikon Monogram VZ Convert

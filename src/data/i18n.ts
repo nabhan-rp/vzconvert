@@ -1,6 +1,6 @@
 import type { Language } from '../types/converter';
 
-export const APP_VERSION = 'v0.5.0-dev';
+export const APP_VERSION = 'v0.6.0-dev';
 
 export const ECOSYSTEM_LINKS = [
   { label: 'vz.gay', desc: { id: 'Portal Utama', en: 'Main Portal' }, url: 'https://vz.gay' },
@@ -232,6 +232,34 @@ export interface ChangelogReleaseEntry {
 }
 
 export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
+  {
+    version: 'v0.6.0-dev',
+    date: '2026-12-07',
+    channel: 'dev',
+    tags: ['architecture', 'formats', 'security'],
+    summaryMetrics: {
+      id: 'Hybrid Multi-Pool Scale-to-0 · Multi-Slot 4/4 & 2/2 · Smart Quota Guard 45%/50%',
+      en: 'Scale-to-0 Hybrid Multi-Pool · 4/4 & 2/2 Multi-Slot Queue · 45%/50% Smart Quota Guard',
+    },
+    title: {
+      id: 'Arsitektur Hybrid Multi-Pool Scale-to-Zero, Penjadwal Antrean Multi-Slot & Proteksi Kuota Akun Bersama',
+      en: 'Scale-to-Zero Hybrid Multi-Pool Architecture, Multi-Slot Queue Scheduler & Shared-Account Quota Guard',
+    },
+    highlights: {
+      id: [
+        'Memperluas arsitektur eksekusi ke Smart Hybrid Multi-Pool lintas 4 engine container (Office, Asset/RAW/Archive, Media FFmpeg, dan Specialized Niche) dengan konfigurasi scale-to-zero (minReplicas: 0) serta mode perutean adaptif per-pool (Cloudflare Primary, Hybrid Failover, dan Auto-Rotate).',
+        'Menambahkan Smart Quota & Egress Guard otomatis untuk menjaga pemakaian bulanan tetap di bawah batas aman akun bersama (maksimal 45% kuota Cloudflare dan 50% kuota Hybrid Cloud) agar layanan saudara dalam ekosistem vz.gay tetap terlindungi, dilengkapi pergeseran beban otomatis saat mendekati ambang 85%.',
+        'Meningkatkan kapasitas eksekusi paralel melalui Penjadwal Antrean Multi-Slot (4/4 slot untuk Office & Asset, 2/2 slot untuk Media & Niche) dengan Warm Instance Reuse, jalur prioritas pengguna Galbay SSO (accounts.vz.gay), anti-starvation aging 90 detik bagi pengguna publik, serta panel telemetri kapasitas langsung.',
+        'Memperbaiki perutean Zero-Deadlock untuk konversi arsip lintas format (.zip ke .7z/.tar.gz) dan dokumen e-book (.docx ke .epub), memastikan navigasi langsung SPA pada tautan berbagi sementara /s/:token, serta menerapkan pemeriksaan skema idempoten PRAGMA table_info pada Cloudflare D1 tanpa log error saat cold start.',
+      ],
+      en: [
+        'Expanded execution into a Scale-to-Zero Smart Hybrid Multi-Pool architecture across all 4 container engines (Office, Asset/RAW/Archive, Media FFmpeg, and Specialized Niche) with minReplicas: 0 and adaptive per-pool routing modes (Cloudflare Primary, Hybrid Failover, and Auto-Rotate).',
+        'Implemented an automated Smart Quota & Egress Guard that caps monthly usage within safe shared-account budgets (45% Cloudflare cap and 50% Hybrid Cloud cap) to protect sibling services across the vz.gay ecosystem, with automatic traffic shifting at the 85% soft threshold.',
+        'Upgraded parallel execution throughput with a Multi-Slot Queue Scheduler (4/4 slots for Office & Asset, 2/2 slots for Media & Niche) featuring Warm Instance Reuse, a priority lane for Galbay SSO (accounts.vz.gay) users, 90-second anti-starvation aging for public jobs, and live queue telemetry panels.',
+        'Resolved Zero-Deadlock cloud routing for cross-archive conversions (.zip to .7z/.tar.gz) and document-to-ebook jobs (.docx to .epub), fixed direct SPA navigation for temporary /s/:token share links, and added idempotent PRAGMA table_info schema checks on Cloudflare D1 to eliminate cold-start migration errors.',
+      ],
+    },
+  },
   {
     version: 'v0.5.0-dev',
     date: '2026-12-06',

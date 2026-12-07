@@ -71,8 +71,8 @@ export const ChangelogView: React.FC<ChangelogViewProps> = ({ lang }) => {
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
             {lang === 'id'
-              ? 'Catatan evolusi teknis VZ Convert dari v0.1.0-dev hingga v0.4.0-dev mencakup arsitektur 4-Tier Cloudflare Containers (termasuk Tier 4 Calibre, Inkscape & LibreDWG), penguatan keamanan Galbay SSO, serta indeks AI crawler.'
-              : 'Technical release history for VZ Convert from v0.1.0-dev to v0.4.0-dev covering the 4-Tier Cloudflare Containers architecture (including Tier 4 Calibre, Inkscape & LibreDWG), Galbay SSO hardening, and AI crawler manifests.'}
+              ? `Catatan evolusi teknis VZ Convert dari v0.1.0-dev hingga ${APP_VERSION} mencakup arsitektur Hybrid Multi-Pool 4-Tier Containers (scale-to-zero, penjadwal multi-slot & Smart Quota Guard), Mode Konversi Offline PWA, penguatan keamanan Galbay SSO, serta indeks AI crawler.`
+              : `Technical release history for VZ Convert from v0.1.0-dev to ${APP_VERSION} covering the Hybrid Multi-Pool 4-Tier Containers architecture (scale-to-zero, multi-slot scheduler & Smart Quota Guard), PWA Offline Conversion Mode, Galbay SSO hardening, and AI crawler manifests.`}
           </p>
         </div>
 

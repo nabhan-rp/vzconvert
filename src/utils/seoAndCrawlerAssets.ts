@@ -105,9 +105,9 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
   } else if (rawPath === '/changelog' || params.view === 'changelog') {
     kicker = `convert.vz.gay/changelog · Riwayat Versi Pengembangan`;
     headline = `Changelog & Rilis ${APP_VERSION}`;
-    subheadline = `Riwayat SemVer v0.1.0-dev s.d. ${APP_VERSION} · PWA Mode Offline, 4-Tier Container & Keamanan SSO`;
+    subheadline = `Riwayat SemVer v0.1.0-dev s.d. ${APP_VERSION} · Hybrid Multi-Pool, PWA Mode Offline & Keamanan SSO`;
     accentBadge = `SEMVER RELEASE LOG · V0.1.0-DEV → ${APP_VERSION.toUpperCase()}`;
-    accentDetail = 'PWA Multi-OS & Mode Offline · Tier 4 Calibre/Inkscape/LibreDWG · JWKS RS256';
+    accentDetail = 'Hybrid Multi-Pool Scale-to-0 · Multi-Slot 4/4 & 2/2 · PWA Mode Offline · JWKS RS256';
     accentColor = '#34D399';
   } else if (rawPath === '/pdf-studio' || params.view === 'pdf-studio') {
     kicker = `convert.vz.gay/pdf-studio · PDF Studio & OCR`;

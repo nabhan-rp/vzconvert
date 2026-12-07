@@ -78,6 +78,7 @@ test('Official Auth0 SPA configuration resolves Galbay SSO tenant accounts.vz.ga
     DEFAULT_AUTH0_CLIENT_ID,
     DEFAULT_AUTH0_DOMAIN,
     hasAuth0CallbackParams,
+    isLocalPreviewHostAllowed,
     resolveVzAuth0Config,
   } = await import('./auth0Client');
 
@@ -88,6 +89,12 @@ test('Official Auth0 SPA configuration resolves Galbay SSO tenant accounts.vz.ga
   assert.equal(cfg.clientId, 'PqjsixbM2v5m1x9BWakveyXx8GuXj0Im');
   assert.equal(cfg.canonicalOrigin, CANONICAL_CONVERT_ORIGIN);
   assert.equal(cfg.redirectUri, 'https://convert.vz.gay');
+
+  assert.equal(isLocalPreviewHostAllowed({ hostname: 'localhost', isProd: false }), true);
+  assert.equal(isLocalPreviewHostAllowed({ hostname: '127.0.0.1', isProd: false }), true);
+  assert.equal(isLocalPreviewHostAllowed({ hostname: 'localhost', isProd: true }), false);
+  assert.equal(isLocalPreviewHostAllowed({ hostname: 'convert.vz.gay', isProd: false }), false);
+  assert.equal(isLocalPreviewHostAllowed({ hostname: 'convert.vz.gay', isProd: true }), false);
 
   const cleanQuery = hasAuth0CallbackParams('');
   assert.equal(cleanQuery.hasError, false);
@@ -399,7 +406,7 @@ test('v0.4.0-dev SEO & AI Crawler generators produce valid dynamic 1200x630 OG c
 
   const ogChangelog = renderDynamicOgCardSvg({ pathname: '/changelog', view: 'changelog' });
   assert.ok(ogChangelog.includes('Changelog'));
-  assert.ok(ogChangelog.includes('v0.5.0-dev'));
+  assert.ok(ogChangelog.includes('v0.6.0-dev'));
 
   const llmsTxt = buildLlmsSummaryText();
   assert.ok(llmsTxt.includes('# VZ Convert (convert.vz.gay)'));
@@ -409,6 +416,7 @@ test('v0.4.0-dev SEO & AI Crawler generators produce valid dynamic 1200x630 OG c
 
   const llmsFull = buildLlmsFullText();
   assert.ok(llmsFull.includes('245'));
+  assert.ok(llmsFull.includes('v0.6.0-dev'));
   assert.ok(llmsFull.includes('v0.5.0-dev'));
   assert.ok(llmsFull.includes('v0.4.0-dev'));
   assert.ok(llmsFull.includes('v0.1.0-dev'));

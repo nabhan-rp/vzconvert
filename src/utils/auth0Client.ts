@@ -34,6 +34,27 @@ export function resolveVzAuth0Config(runtimeOrigin?: string): VzAuth0Config {
   };
 }
 
+export function isLocalPreviewHostAllowed(options?: {
+  hostname?: string;
+  isProd?: boolean;
+}): boolean {
+  const metaEnv = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
+  const isProd = options?.isProd !== undefined ? options.isProd : Boolean(metaEnv?.PROD);
+  if (isProd) {
+    return false;
+  }
+
+  const rawHost =
+    options?.hostname !== undefined
+      ? options.hostname
+      : typeof window !== 'undefined' && window.location?.hostname
+        ? window.location.hostname
+        : '';
+
+  const normalized = rawHost.trim().toLowerCase();
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '[::1]' || normalized === '::1';
+}
+
 export function hasAuth0CallbackParams(search: string): {
   hasError: boolean;
   errorDescription: string | null;
