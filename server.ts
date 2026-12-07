@@ -81,6 +81,10 @@ import {
   parsePositiveInt,
   resetFfmpegCircuitBreaker,
 } from './src/utils/ffmpegRouter';
+import {
+  resolveHybridQuotaConfig,
+  SmartQuotaEgressGuard,
+} from './src/utils/hybridQuotaGuard';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -91,7 +95,18 @@ const TEMP_RETENTION_SECONDS = Math.max(
 const TEMP_FILE_RETENTION_MS = TEMP_RETENTION_SECONDS * 1000;
 const ffmpegRouterState = createInitialRouterState();
 const devPoolCoordinator = new ContainerPoolCoordinator();
+const devHybridQuotaGuard = new SmartQuotaEgressGuard(resolveHybridQuotaConfig(process.env));
 const devActiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function getDevConfiguredAzurePools(): Record<ContainerPoolKey, boolean> {
+  const hasSecret = Boolean(process.env.MEDIA_WORKER_SECRET);
+  return {
+    office: Boolean(hasSecret && validateConfiguredMediaWorkerUrl(process.env.AZURE_OFFICE_WORKER_URL, !IS_PROD)),
+    asset: Boolean(hasSecret && validateConfiguredMediaWorkerUrl(process.env.AZURE_ASSET_WORKER_URL, !IS_PROD)),
+    media: Boolean(hasSecret && validateConfiguredMediaWorkerUrl(process.env.MEDIA_WORKER_URL, !IS_PROD)),
+    niche: Boolean(hasSecret && validateConfiguredMediaWorkerUrl(process.env.AZURE_NICHE_WORKER_URL, !IS_PROD)),
+  };
+}
 
 function pumpDevPool(poolKey: ContainerPoolKey) {
   const cfg = CONTAINER_POOL_CONFIGS[poolKey];
@@ -134,6 +149,13 @@ function pumpDevPool(poolKey: ContainerPoolKey) {
         job.durationMs = elapsed;
         job.notes = `Dijadwalkan & selesai di ${lease.poolName}${lease.usedWarmSlot ? ' (Warm Reuse)' : ''} · Mode preview lokal (di produksi Cloudflare Containers menyimpan hasil ke R2 3 jam).`;
         job.updatedAt = new Date().toISOString();
+        devHybridQuotaGuard.recordJobUsage({
+          poolKey,
+          provider: 'cf_container',
+          durationMs: elapsed,
+          outputBytes: job.outputBytes || job.inputBytes || 0,
+          decisionKind: poolKey === 'media' || poolKey === 'niche' ? 'smart_rotation' : 'cf_primary',
+        });
       }
       // Immediately hand off this now-warm slot to the next waiting job in priority order!
       pumpDevPool(poolKey);
@@ -685,20 +707,34 @@ async function startServer() {
     return check;
   };
 
+  const buildAdminRoutingSnapshotWithQuota = (
+    cfg: ReturnType<typeof getFfmpegRouterEnvConfig>,
+    source: 'runtime_override' | 'env_default'
+  ) => {
+    devHybridQuotaGuard.updateConfig(resolveHybridQuotaConfig(process.env));
+    return {
+      ...buildFfmpegRoutingSnapshot({
+        state: ffmpegRouterState,
+        defaultMode: cfg.defaultMode,
+        source,
+        cooldownSeconds: cfg.cooldownSeconds,
+        requestTimeoutMs: cfg.requestTimeoutMs,
+        cfConfigured: cfg.cfConfigured,
+        azureConfigured: cfg.azureConfigured,
+        azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
+      }),
+      hybridQuota: devHybridQuotaGuard.getUsageSnapshot(getDevConfiguredAzurePools()),
+    };
+  };
+
   app.get('/api/v1/admin/ffmpeg-routing', async (req, res) => {
     const admin = await requireAdminGuard(req, res);
     if (!admin) return;
     const cfg = getFfmpegRouterEnvConfig();
-    const snapshot = buildFfmpegRoutingSnapshot({
-      state: ffmpegRouterState,
-      defaultMode: cfg.defaultMode,
-      source: ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default',
-      cooldownSeconds: cfg.cooldownSeconds,
-      requestTimeoutMs: cfg.requestTimeoutMs,
-      cfConfigured: cfg.cfConfigured,
-      azureConfigured: cfg.azureConfigured,
-      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
-    });
+    const snapshot = buildAdminRoutingSnapshotWithQuota(
+      cfg,
+      ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default'
+    );
     res.json({ ok: true, actor: admin.actor, routing: snapshot });
   });
 
@@ -715,16 +751,7 @@ async function startServer() {
     }
     ffmpegRouterState.overrideMode = body.mode;
     const cfg = getFfmpegRouterEnvConfig();
-    const snapshot = buildFfmpegRoutingSnapshot({
-      state: ffmpegRouterState,
-      defaultMode: cfg.defaultMode,
-      source: 'runtime_override',
-      cooldownSeconds: cfg.cooldownSeconds,
-      requestTimeoutMs: cfg.requestTimeoutMs,
-      cfConfigured: cfg.cfConfigured,
-      azureConfigured: cfg.azureConfigured,
-      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
-    });
+    const snapshot = buildAdminRoutingSnapshotWithQuota(cfg, 'runtime_override');
     res.json({ ok: true, actor: admin.actor, routing: snapshot });
   });
 
@@ -736,16 +763,10 @@ async function startServer() {
       body.target === 'cf_container' || body.target === 'azure_worker' ? body.target : 'all';
     resetFfmpegCircuitBreaker(ffmpegRouterState, target);
     const cfg = getFfmpegRouterEnvConfig();
-    const snapshot = buildFfmpegRoutingSnapshot({
-      state: ffmpegRouterState,
-      defaultMode: cfg.defaultMode,
-      source: ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default',
-      cooldownSeconds: cfg.cooldownSeconds,
-      requestTimeoutMs: cfg.requestTimeoutMs,
-      cfConfigured: cfg.cfConfigured,
-      azureConfigured: cfg.azureConfigured,
-      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
-    });
+    const snapshot = buildAdminRoutingSnapshotWithQuota(
+      cfg,
+      ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default'
+    );
     res.json({ ok: true, actor: admin.actor, routing: snapshot });
   });
 
@@ -773,16 +794,20 @@ async function startServer() {
       },
     });
 
-    const snapshot = buildFfmpegRoutingSnapshot({
-      state: ffmpegRouterState,
-      defaultMode: cfg.defaultMode,
-      source: ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default',
-      cooldownSeconds: cfg.cooldownSeconds,
-      requestTimeoutMs: cfg.requestTimeoutMs,
-      cfConfigured: cfg.cfConfigured,
-      azureConfigured: cfg.azureConfigured,
-      azureHost: cfg.mediaUrl ? cfg.mediaUrl.hostname : null,
-    });
+    if (outcome.ok && outcome.engineUsed) {
+      devHybridQuotaGuard.recordJobUsage({
+        poolKey: 'media',
+        provider: outcome.engineUsed,
+        durationMs: 6500,
+        outputBytes: 18 * 1024 * 1024,
+        decisionKind: outcome.didFailover ? 'circuit_failover' : 'smart_rotation',
+      });
+    }
+
+    const snapshot = buildAdminRoutingSnapshotWithQuota(
+      cfg,
+      ffmpegRouterState.overrideMode ? 'runtime_override' : 'env_default'
+    );
     res.json({
       ok: outcome.ok,
       actor: admin.actor,

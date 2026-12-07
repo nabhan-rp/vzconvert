@@ -10,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  ContainerPoolKey,
   FfmpegEngineTarget,
   FfmpegRoutingMode,
   FfmpegRoutingStateSnapshot,
@@ -19,6 +20,7 @@ import {
   FFMPEG_ROUTING_MODE_META,
   VALID_FFMPEG_ROUTING_MODES,
 } from '../utils/ffmpegRouter';
+import { formatGiBFromBytes } from '../utils/hybridQuotaGuard';
 
 interface AdminFfmpegRoutingPanelProps {
   lang: Language;
@@ -385,6 +387,233 @@ export const AdminFfmpegRoutingPanel: React.FC<AdminFfmpegRoutingPanelProps> = (
                 );
               })}
             </div>
+
+            {/* Smart Quota & Egress Guard (Shared-Account Multi-App Budget Meter) */}
+            {snapshot.hybridQuota ? (
+              <div className="pt-4 border-t border-slate-200 dark:border-[#232732] space-y-3.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {lang === 'id'
+                        ? 'Smart Quota & Egress Guard (Pagu Multi-Aplikasi Bersama)'
+                        : 'Smart Quota & Egress Guard (Shared-Account Multi-App Budget)'}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {lang === 'id'
+                        ? `Alokasi khusus convert.vz.gay: ${Math.round(snapshot.hybridQuota.cfBudgetShare * 100)}% kuota CF (sisa ${Math.round((1 - snapshot.hybridQuota.cfBudgetShare) * 100)}% dicadangkan untuk vzforum & rtc.vz.gay) · ${Math.round(snapshot.hybridQuota.azureBudgetShare * 100)}% kuota Azure Always-Free (sisa ${Math.round((1 - snapshot.hybridQuota.azureBudgetShare) * 100)}% untuk unul.dev). Auto-geser di ${Math.round(snapshot.hybridQuota.softCapRatio * 100)}%.`
+                        : `Allocated to convert.vz.gay: ${Math.round(snapshot.hybridQuota.cfBudgetShare * 100)}% CF grant (${Math.round((1 - snapshot.hybridQuota.cfBudgetShare) * 100)}% reserved for vzforum & rtc.vz.gay) · ${Math.round(snapshot.hybridQuota.azureBudgetShare * 100)}% Azure Always-Free (${Math.round((1 - snapshot.hybridQuota.azureBudgetShare) * 100)}% reserved for unul.dev). Auto-shift at ${Math.round(snapshot.hybridQuota.softCapRatio * 100)}%.`}
+                    </p>
+                  </div>
+                  <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                    Periode UTC: {snapshot.hybridQuota.monthKey} · Soft-Cap {Math.round(snapshot.hybridQuota.softCapRatio * 100)}%
+                  </span>
+                </div>
+
+                {/* Two Cloud Budget Gauges */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Cloudflare Containers Gauge */}
+                  <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1218] p-3.5 space-y-2.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Cloudflare Containers ($5 Paid)
+                      </span>
+                      <span
+                        className={`font-mono tabular-nums text-[11px] font-medium ${
+                          snapshot.hybridQuota.cf.isSoftCapped
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {snapshot.hybridQuota.cf.isSoftCapped
+                          ? lang === 'id'
+                            ? `Soft-Cap Tercapai (${snapshot.hybridQuota.cf.peakPct}%)`
+                            : `Soft-Cap Reached (${snapshot.hybridQuota.cf.peakPct}%)`
+                          : `${snapshot.hybridQuota.cf.peakPct}% terpakai · $0 Egress R2`}
+                      </span>
+                    </div>
+
+                    <div className="relative h-2 w-full rounded-sm bg-slate-200 dark:bg-[#1E232E] overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          snapshot.hybridQuota.cf.isSoftCapped
+                            ? 'bg-amber-500'
+                            : 'bg-[#2563EB]'
+                        }`}
+                        style={{ width: `${Math.min(100, snapshot.hybridQuota.cf.peakPct)}%` }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-px bg-slate-900/50 dark:bg-white/60"
+                        style={{ left: `${Math.round(snapshot.hybridQuota.softCapRatio * 100)}%` }}
+                        title={`Soft-cap ${Math.round(snapshot.hybridQuota.softCapRatio * 100)}%`}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11px] font-mono tabular-nums">
+                      <div>
+                        <span className="block text-slate-500 dark:text-slate-400">vCPU-detik</span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {snapshot.hybridQuota.cf.vcpuSeconds.toLocaleString('id-ID')} /{' '}
+                          {snapshot.hybridQuota.cf.allocatedVcpuSec.toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-500 dark:text-slate-400">GiB-detik</span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {snapshot.hybridQuota.cf.gibSeconds.toLocaleString('id-ID')} /{' '}
+                          {snapshot.hybridQuota.cf.allocatedGibSec.toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-500 dark:text-slate-400">Total Job CF</span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {snapshot.hybridQuota.cf.jobsCount.toLocaleString('id-ID')} job
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Azure Container Apps Gauge */}
+                  <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1218] p-3.5 space-y-2.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Azure Container Apps (minReplicas: 0)
+                      </span>
+                      <span
+                        className={`font-mono tabular-nums text-[11px] font-medium ${
+                          snapshot.hybridQuota.azure.isSoftCapped
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {snapshot.hybridQuota.azure.isSoftCapped
+                          ? lang === 'id'
+                            ? `Soft-Cap Tercapai (${snapshot.hybridQuota.azure.peakPct}%)`
+                            : `Soft-Cap Reached (${snapshot.hybridQuota.azure.peakPct}%)`
+                          : `${snapshot.hybridQuota.azure.peakPct}% terpakai · Always-Free`}
+                      </span>
+                    </div>
+
+                    <div className="relative h-2 w-full rounded-sm bg-slate-200 dark:bg-[#1E232E] overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          snapshot.hybridQuota.azure.isSoftCapped
+                            ? 'bg-amber-500'
+                            : 'bg-emerald-600 dark:bg-emerald-500'
+                        }`}
+                        style={{ width: `${Math.min(100, snapshot.hybridQuota.azure.peakPct)}%` }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-px bg-slate-900/50 dark:bg-white/60"
+                        style={{ left: `${Math.round(snapshot.hybridQuota.softCapRatio * 100)}%` }}
+                        title={`Soft-cap ${Math.round(snapshot.hybridQuota.softCapRatio * 100)}%`}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11px] font-mono tabular-nums">
+                      <div>
+                        <span className="block text-slate-500 dark:text-slate-400">vCPU-detik</span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {snapshot.hybridQuota.azure.vcpuSeconds.toLocaleString('id-ID')} /{' '}
+                          {snapshot.hybridQuota.azure.allocatedVcpuSec.toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-500 dark:text-slate-400">GiB-detik</span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {snapshot.hybridQuota.azure.gibSeconds.toLocaleString('id-ID')} /{' '}
+                          {snapshot.hybridQuota.azure.allocatedGibSec.toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-500 dark:text-slate-400">Egress Keluar</span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {formatGiBFromBytes(snapshot.hybridQuota.azure.egressBytes)} /{' '}
+                          {Math.round(snapshot.hybridQuota.azure.allocatedEgressBytes / (1024 ** 3))} GiB
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 4-Pool Hybrid Dispatch Breakdown Table */}
+                <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#232732]">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-[#232732] bg-slate-50/80 dark:bg-[#0F1218] text-slate-500 dark:text-slate-400">
+                        <th className="py-2 px-3 font-medium">Pool Container</th>
+                        <th className="py-2 px-3 font-medium">Strategi Hybrid</th>
+                        <th className="py-2 px-3 font-medium">Endpoint Azure</th>
+                        <th className="py-2 px-3 font-medium text-right">CF Jobs</th>
+                        <th className="py-2 px-3 font-medium text-right">Azure Jobs</th>
+                        <th className="py-2 px-3 font-medium text-right">Overflow / Shift</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-[#232732] font-mono tabular-nums">
+                      {(
+                        [
+                          {
+                            key: 'media' as ContainerPoolKey,
+                            label: 'Media & FFmpeg',
+                            strategy: 'Smart Hybrid Rotasi CF ↔ Azure',
+                            secretName: 'MEDIA_WORKER_URL',
+                          },
+                          {
+                            key: 'niche' as ContainerPoolKey,
+                            label: 'Niche (Calibre/CAD)',
+                            strategy: 'Smart Hybrid Rotasi CF ↔ Azure',
+                            secretName: 'AZURE_NICHE_WORKER_URL',
+                          },
+                          {
+                            key: 'office' as ContainerPoolKey,
+                            label: 'Office & OCR',
+                            strategy: 'CF Utama (4/4) + Overflow Azure',
+                            secretName: 'AZURE_OFFICE_WORKER_URL',
+                          },
+                          {
+                            key: 'asset' as ContainerPoolKey,
+                            label: 'Asset, RAW & Arsip',
+                            strategy: 'CF Utama (4/4) + Overflow Azure',
+                            secretName: 'AZURE_ASSET_WORKER_URL',
+                          },
+                        ] as const
+                      ).map((row) => {
+                        const counts = snapshot.hybridQuota!.perPool[row.key];
+                        const azReady = snapshot.hybridQuota!.configuredAzurePools[row.key];
+                        return (
+                          <tr
+                            key={row.key}
+                            className="text-slate-700 dark:text-slate-300 hover:bg-slate-50/60 dark:hover:bg-[#171B23]"
+                          >
+                            <td className="py-2 px-3 font-sans font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                              {row.label}
+                            </td>
+                            <td className="py-2 px-3 font-sans text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                              {row.strategy}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span
+                                className={
+                                  azReady
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }
+                              >
+                                {azReady ? 'Tersambung' : `Opsional (${row.secretName})`}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-right">{counts.cfJobs}</td>
+                            <td className="py-2 px-3 text-right">{counts.azureJobs}</td>
+                            <td className="py-2 px-3 text-right text-slate-500 dark:text-slate-400">
+                              {counts.overflowToAzureJobs} ovf · {counts.quotaShiftJobs} shf
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
 
             {/* Last Failover Event & Reset All */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-200 dark:border-[#232732] text-xs">

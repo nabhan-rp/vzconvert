@@ -93,6 +93,13 @@ import {
   computeMissingD1Migrations,
   needsSpaShellFallback,
 } from '../src/utils/workerSpaRouting';
+import {
+  getUtcMonthKey,
+  resolveHybridQuotaConfig,
+  SmartQuotaEgressGuard,
+  type HybridDecisionKind,
+  type SerializedMonthlyUsageState,
+} from '../src/utils/hybridQuotaGuard';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -155,6 +162,9 @@ export interface CfConvertEnv {
   MAX_BATCH_FILES_GUEST?: string;
   MAX_BATCH_FILES_SSO?: string;
   MEDIA_WORKER_URL?: string;
+  AZURE_NICHE_WORKER_URL?: string;
+  AZURE_OFFICE_WORKER_URL?: string;
+  AZURE_ASSET_WORKER_URL?: string;
   MEDIA_WORKER_SECRET?: string;
   CALLBACK_HMAC_SECRET?: string;
   VZ_ECOSYSTEM_SHARED_SECRET?: string;
@@ -162,6 +172,9 @@ export interface CfConvertEnv {
   FFMPEG_ROUTING_MODE?: string;
   FFMPEG_CIRCUIT_COOLDOWN_SECONDS?: string;
   FFMPEG_REQUEST_TIMEOUT_MS?: string;
+  HYBRID_CF_BUDGET_SHARE?: string;
+  HYBRID_AZURE_BUDGET_SHARE?: string;
+  HYBRID_SOFT_CAP_RATIO?: string;
   CLOUDCONVERT_API_KEY?: string;
 }
 
@@ -185,6 +198,7 @@ interface QueueJobMessage {
 const KV_FFMPEG_MODE_KEY = 'config:ffmpeg_routing_mode';
 const KV_FFMPEG_CIRCUIT_PREFIX = 'circuit:ffmpeg:';
 const KV_FFMPEG_ROTATION_KEY = 'counter:ffmpeg_rotation';
+const KV_HYBRID_USAGE_PREFIX = 'vz:hybrid:usage:';
 const KV_RATELIMIT_PREFIX = 'rl:';
 const DEFAULT_TEMP_RETENTION_SECONDS = 10_800; // 3 hours (180 minutes)
 const MAX_JSON_BODY_BYTES = 1_048_576; // 1 MiB for REST API control payloads
@@ -207,6 +221,97 @@ const ALLOWED_OCR_LANGS: ReadonlySet<OcrLanguageCode> = new Set([
 ]);
 
 const workerFfmpegState: HybridFfmpegRouterState = createInitialRouterState();
+const workerHybridQuotaGuard = new SmartQuotaEgressGuard();
+
+function resolveAzurePoolUrls(env: CfConvertEnv): {
+  urls: Record<ContainerPoolKey, URL | null>;
+  configured: Record<ContainerPoolKey, boolean>;
+} {
+  const hasSecret = Boolean(env.MEDIA_WORKER_SECRET);
+  const urls: Record<ContainerPoolKey, URL | null> = {
+    office: validateConfiguredMediaWorkerUrl(env.AZURE_OFFICE_WORKER_URL, false),
+    asset: validateConfiguredMediaWorkerUrl(env.AZURE_ASSET_WORKER_URL, false),
+    media: validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false),
+    niche: validateConfiguredMediaWorkerUrl(env.AZURE_NICHE_WORKER_URL, false),
+  };
+  return {
+    urls,
+    configured: {
+      office: Boolean(hasSecret && urls.office),
+      asset: Boolean(hasSecret && urls.asset),
+      media: Boolean(hasSecret && urls.media),
+      niche: Boolean(hasSecret && urls.niche),
+    },
+  };
+}
+
+async function hydrateHybridQuotaFromKv(env: CfConvertEnv): Promise<void> {
+  workerHybridQuotaGuard.updateConfig(resolveHybridQuotaConfig(env));
+  if (!env.CONVERT_KV) return;
+  try {
+    const monthKey = getUtcMonthKey();
+    const raw = await env.CONVERT_KV.get(`${KV_HYBRID_USAGE_PREFIX}${monthKey}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SerializedMonthlyUsageState>;
+      workerHybridQuotaGuard.hydrate(parsed);
+    }
+  } catch {
+    // Non-fatal fallback to in-isolate counters
+  }
+}
+
+async function persistHybridQuotaToKv(env: CfConvertEnv): Promise<void> {
+  if (!env.CONVERT_KV) return;
+  try {
+    const serialized = workerHybridQuotaGuard.serialize();
+    await env.CONVERT_KV.put(
+      `${KV_HYBRID_USAGE_PREFIX}${serialized.monthKey}`,
+      JSON.stringify(serialized),
+      { expirationTtl: 40 * 86_400 } // Retain for 40 days across month boundary
+    );
+  } catch {
+    // Non-blocking KV sync
+  }
+}
+
+async function invokeAzurePoolEndpoint(params: {
+  endpointUrl: URL;
+  path: '/convert' | '/transcode';
+  secret: string;
+  job: QueueJobMessage;
+  base64Input?: string;
+  appUrl?: string;
+  timeoutMs: number;
+}): Promise<{ uploadedToR2?: boolean; outputBase64?: string; outputBytes?: number }> {
+  const target = new URL(params.path, params.endpointUrl);
+  const res = await fetch(target.toString(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.secret}`,
+    },
+    body: JSON.stringify({
+      ...params.job,
+      ...(params.base64Input ? { base64Input: params.base64Input } : {}),
+      syncResponse: true,
+      callbackUrl: `${params.appUrl || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
+    }),
+    signal: AbortSignal.timeout(Math.max(params.timeoutMs, 120_000)),
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(
+      errBody.error
+        ? `Azure Container (${params.endpointUrl.hostname}): ${errBody.error}`
+        : `Azure Container (${params.endpointUrl.hostname}) HTTP ${res.status}`
+    );
+  }
+  return (await res.json().catch(() => ({}))) as {
+    uploadedToR2?: boolean;
+    outputBase64?: string;
+    outputBytes?: number;
+  };
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -1237,7 +1342,7 @@ async function handleWorkerFetch(
         );
       }
 
-      await hydrateWorkerFfmpegStateFromKv(env);
+      await Promise.all([hydrateWorkerFfmpegStateFromKv(env), hydrateHybridQuotaFromKv(env)]);
       const defaultMode = parseFfmpegRoutingMode(env.FFMPEG_ROUTING_MODE);
       const cooldownSec = parsePositiveInt(
         env.FFMPEG_CIRCUIT_COOLDOWN_SECONDS,
@@ -1251,9 +1356,10 @@ async function handleWorkerFetch(
         1000,
         120_000
       );
-      const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+      const azurePools = resolveAzurePoolUrls(env);
+      const mediaUrl = azurePools.urls.media;
       const cfConfigured = Boolean(env.MEDIA_CONTAINER);
-      const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
+      const azureConfigured = azurePools.configured.media;
 
       if (url.pathname === '/api/v1/admin/ffmpeg-routing' && request.method === 'PUT') {
         const parsed = await readJsonBody<{ mode?: string }>(request, 16_384);
@@ -1316,7 +1422,24 @@ async function handleWorkerFetch(
         });
         await persistWorkerCircuitToKv(env, cooldownSec);
 
-        const snapshot = buildFfmpegRoutingSnapshot({
+        const snapshot = {
+          ...buildFfmpegRoutingSnapshot({
+            state: workerFfmpegState,
+            defaultMode,
+            source: workerFfmpegState.overrideMode ? 'kv_override' : 'env_default',
+            cooldownSeconds: cooldownSec,
+            requestTimeoutMs: timeoutMs,
+            cfConfigured,
+            azureConfigured,
+            azureHost: mediaUrl ? mediaUrl.hostname : null,
+          }),
+          hybridQuota: workerHybridQuotaGuard.getUsageSnapshot(azurePools.configured),
+        };
+        return jsonResponse({ ok: outcome.ok, actor: adminCheck.actor, outcome, routing: snapshot }, 200, origin);
+      }
+
+      const snapshot = {
+        ...buildFfmpegRoutingSnapshot({
           state: workerFfmpegState,
           defaultMode,
           source: workerFfmpegState.overrideMode ? 'kv_override' : 'env_default',
@@ -1325,20 +1448,9 @@ async function handleWorkerFetch(
           cfConfigured,
           azureConfigured,
           azureHost: mediaUrl ? mediaUrl.hostname : null,
-        });
-        return jsonResponse({ ok: outcome.ok, actor: adminCheck.actor, outcome, routing: snapshot }, 200, origin);
-      }
-
-      const snapshot = buildFfmpegRoutingSnapshot({
-        state: workerFfmpegState,
-        defaultMode,
-        source: workerFfmpegState.overrideMode ? 'kv_override' : 'env_default',
-        cooldownSeconds: cooldownSec,
-        requestTimeoutMs: timeoutMs,
-        cfConfigured,
-        azureConfigured,
-        azureHost: mediaUrl ? mediaUrl.hostname : null,
-      });
+        }),
+        hybridQuota: workerHybridQuotaGuard.getUsageSnapshot(azurePools.configured),
+      };
       return jsonResponse({ ok: true, actor: adminCheck.actor, routing: snapshot }, 200, origin);
     }
 
@@ -2381,8 +2493,9 @@ export default {
     env: CfConvertEnv
   ) {
     await ensureD1Schema(env.CONVERT_DB);
-    await hydrateWorkerFfmpegStateFromKv(env);
-    const mediaUrl = validateConfiguredMediaWorkerUrl(env.MEDIA_WORKER_URL, false);
+    await Promise.all([hydrateWorkerFfmpegStateFromKv(env), hydrateHybridQuotaFromKv(env)]);
+    const azurePools = resolveAzurePoolUrls(env);
+    const mediaUrl = azurePools.urls.media;
     const defaultMode = parseFfmpegRoutingMode(env.FFMPEG_ROUTING_MODE);
     const cooldownSec = parsePositiveInt(
       env.FFMPEG_CIRCUIT_COOLDOWN_SECONDS,
@@ -2397,8 +2510,9 @@ export default {
       120_000
     );
     const cfConfigured = Boolean(env.MEDIA_CONTAINER);
-    const azureConfigured = Boolean(mediaUrl && env.MEDIA_WORKER_SECRET);
+    const azureConfigured = azurePools.configured.media;
     const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+    let quotaDirty = false;
 
     // Process messages in parallel so all 4/4 (Office/Asset) and 2/2 (Media/Niche) slots scale concurrently!
     await Promise.allSettled(
@@ -2411,9 +2525,48 @@ export default {
         let leasedPoolName: string | null = null;
         let leasedSlotIndex: number | null = null;
         let usedWarmSlot = false;
+        let cfPoolFullOverflow = false;
 
         try {
-          if (poolKey) {
+          const poolAzureUrl = poolKey ? azurePools.urls[poolKey] : null;
+          const poolAzureConfigured = Boolean(poolKey && azurePools.configured[poolKey] && poolAzureUrl && env.MEDIA_WORKER_SECRET);
+          const nowMs = Date.now();
+          const cfHealthy = workerFfmpegState.engines.cf_container.openUntilMs <= nowMs;
+          const azHealthy = workerFfmpegState.engines.azure_worker.openUntilMs <= nowMs;
+
+          // Pre-check Smart Hybrid Quota Guard before acquiring a Cloudflare Container slot:
+          // - If CF is soft-capped (>=85% of VZ Convert's shared-account allowance) and Azure is configured & under cap,
+          //   offload straight to Azure without consuming a CF slot!
+          const preDecision = poolKey
+            ? workerHybridQuotaGuard.selectHybridProvider({
+                poolKey,
+                cfConfigured: true,
+                azureConfigured: poolAzureConfigured,
+                cfHealthy,
+                azureHealthy: azHealthy,
+                cfPoolFull: false,
+                estimatedOutputBytes: job.inputBytes ?? 0,
+                rotationCounter: workerFfmpegState.rotationCounter,
+                modeOverride:
+                  poolKey === 'media'
+                    ? (job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
+                        ? job.ffmpegModeOverride
+                        : workerFfmpegState.overrideMode ?? defaultMode)
+                    : null,
+                nowMs,
+              })
+            : null;
+
+          const skipCfLeaseForAzure = Boolean(
+            preDecision &&
+              preDecision.primary === 'azure_worker' &&
+              poolAzureConfigured &&
+              (preDecision.decisionKind === 'quota_guard_shift' ||
+                preDecision.decisionKind === 'smart_rotation' ||
+                preDecision.decisionKind === 'manual_override')
+          );
+
+          if (poolKey && !skipCfLeaseForAzure) {
             const lease = await callPoolCoordinator<AcquireSlotResult>(env, '/pool/acquire', {
               jobId: job.jobId,
               poolKey,
@@ -2421,21 +2574,40 @@ export default {
               inputBytes: job.inputBytes ?? 0,
             });
             if (lease && !lease.acquired) {
-              // All slots (4/4 or 2/2) are busy or higher-priority SSO/aged job is ahead: safely re-queue!
-              await env.CONVERT_DB.prepare(
-                'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
-              )
-                .bind(
-                  'queued',
-                  `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${poolKey.toUpperCase()} penuh) · Estimasi ~${lease.etaSeconds} dtk`,
-                  new Date().toISOString(),
-                  job.jobId
+              // Smart Hybrid Overflow: when CF 4/4 (Office/Asset) or 2/2 (Media/Niche) is full,
+              // immediately offload to Azure Container Apps if configured & within Azure's safe quota!
+              const overflowDecision = poolAzureConfigured
+                ? workerHybridQuotaGuard.selectHybridProvider({
+                    poolKey,
+                    cfConfigured: true,
+                    azureConfigured: true,
+                    cfHealthy,
+                    azureHealthy: azHealthy,
+                    cfPoolFull: true,
+                    estimatedOutputBytes: job.inputBytes ?? 0,
+                    rotationCounter: workerFfmpegState.rotationCounter,
+                    nowMs,
+                  })
+                : null;
+
+              if (overflowDecision && overflowDecision.primary === 'azure_worker') {
+                cfPoolFullOverflow = true;
+              } else {
+                // All slots (4/4 or 2/2) are busy and Azure overflow is unavailable or soft-capped: safely re-queue!
+                await env.CONVERT_DB.prepare(
+                  'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
                 )
-                .run();
-              msg.retry({ delaySeconds: lease.retryDelaySeconds || 5 });
-              return;
-            }
-            if (lease?.acquired && lease.poolName && lease.slotIndex) {
+                  .bind(
+                    'queued',
+                    `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${poolKey.toUpperCase()} penuh) · Estimasi ~${lease.etaSeconds} dtk`,
+                    new Date().toISOString(),
+                    job.jobId
+                  )
+                  .run();
+                msg.retry({ delaySeconds: lease.retryDelaySeconds || 5 });
+                return;
+              }
+            } else if (lease?.acquired && lease.poolName && lease.slotIndex) {
               leaseAcquired = true;
               leasedPoolName = lease.poolName;
               leasedSlotIndex = lease.slotIndex;
@@ -2463,10 +2635,31 @@ export default {
           }
 
           if (job.executionTier === 'azure_media_worker') {
-            const activeMode =
+            const requestedMode =
               job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
                 ? job.ffmpegModeOverride
                 : workerFfmpegState.overrideMode ?? defaultMode;
+
+            // Translate Smart Quota & Overflow decision into an effective routing mode for the circuit-breaker failover executor
+            let activeMode: FfmpegRoutingMode = requestedMode;
+            let decisionKind: HybridDecisionKind = 'smart_rotation';
+            if (cfPoolFullOverflow && azureConfigured) {
+              activeMode = 'azure_primary_cf_fallback';
+              decisionKind = 'overflow_to_azure';
+            } else if (preDecision?.decisionKind === 'quota_guard_shift') {
+              activeMode =
+                preDecision.primary === 'azure_worker'
+                  ? 'azure_primary_cf_fallback'
+                  : 'cf_primary_azure_fallback';
+              decisionKind = 'quota_guard_shift';
+            } else if (
+              requestedMode === 'cf_primary_azure_fallback' &&
+              azureConfigured &&
+              preDecision?.primary === 'azure_worker'
+            ) {
+              activeMode = 'azure_primary_cf_fallback';
+              decisionKind = preDecision.decisionKind;
+            }
 
             const outcome = await executeWithHybridFfmpegFailover({
               state: workerFfmpegState,
@@ -2479,28 +2672,15 @@ export default {
                   if (!mediaUrl || !env.MEDIA_WORKER_SECRET) {
                     throw new Error('Azure MEDIA_WORKER_URL atau MEDIA_WORKER_SECRET belum terkonfigurasi.');
                   }
-                  const endpoint = new URL('/transcode', mediaUrl);
-                  const res = await fetch(endpoint.toString(), {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
-                    },
-                    body: JSON.stringify({
-                      ...job,
-                      ...(base64Input ? { base64Input } : {}),
-                      callbackUrl: `${env.APP_URL || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
-                    }),
-                    signal: AbortSignal.timeout(timeoutMs),
+                  const azJson = await invokeAzurePoolEndpoint({
+                    endpointUrl: mediaUrl,
+                    path: '/transcode',
+                    secret: env.MEDIA_WORKER_SECRET,
+                    job,
+                    base64Input,
+                    appUrl: env.APP_URL,
+                    timeoutMs,
                   });
-                  if (!res.ok) {
-                    throw new Error(`Azure FFmpeg HTTP ${res.status}`);
-                  }
-                  const azJson = (await res.json().catch(() => ({}))) as {
-                    uploadedToR2?: boolean;
-                    outputBase64?: string;
-                    outputBytes?: number;
-                  };
                   const persisted = await persistContainerOutputToR2({
                     env,
                     job,
@@ -2509,7 +2689,7 @@ export default {
                   });
                   return {
                     status: persisted.r2Confirmed ? ('completed' as const) : ('offloaded' as const),
-                    label: `Azure FFmpeg Worker (${mediaUrl.hostname})`,
+                    label: `Azure FFmpeg Container (${mediaUrl.hostname})`,
                     r2OutputKey: persisted.r2OutputKey,
                     outputBytes: persisted.outputBytes,
                   };
@@ -2563,9 +2743,19 @@ export default {
               throw new Error(outcome.error || 'Semua engine FFmpeg gagal merespons.');
             }
 
+            const elapsedMs = Math.max(1, Date.now() - startedAt);
+            workerHybridQuotaGuard.recordJobUsage({
+              poolKey: 'media',
+              provider: outcome.engineUsed ?? 'cf_container',
+              durationMs: elapsedMs,
+              outputBytes: outcome.result.outputBytes ?? job.inputBytes ?? 0,
+              decisionKind,
+            });
+            quotaDirty = true;
+
             const failoverNote = outcome.didFailover
               ? ` · Auto-failover instan aktif (mode ${activeMode})`
-              : ` · Mode ${activeMode}`;
+              : ` · Smart Hybrid (${decisionKind})`;
             await env.CONVERT_DB.prepare(
               'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
             )
@@ -2573,50 +2763,121 @@ export default {
                 outcome.result.status,
                 outcome.result.r2OutputKey,
                 outcome.result.outputBytes,
-                Math.max(1, Date.now() - startedAt),
+                elapsedMs,
                 `Diproses oleh ${outcome.result.label}${failoverNote} · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam)`,
                 new Date().toISOString(),
                 job.jobId
               )
               .run();
-          } else if (job.executionTier === 'cf_container' && (env.OFFICE_CONTAINER || env.ASSET_CONTAINER)) {
-            const isAssetPool = poolKey === 'asset';
-            const targetNamespace =
-              isAssetPool && env.ASSET_CONTAINER
-                ? env.ASSET_CONTAINER
-                : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
-            const poolName = leasedPoolName || (isAssetPool ? 'asset-lite-pool-1' : 'office-basic-pool-1');
-            const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
-            const containerRes = await containerStub.fetch('http://container/convert', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-VZ-Internal-Container': '1',
-              },
-              body: JSON.stringify({
-                ...job,
-                ...(base64Input ? { base64Input } : {}),
-              }),
-            });
-            if (!containerRes.ok) {
-              const errBody = (await containerRes.json().catch(() => ({}))) as { error?: string };
-              throw new Error(
-                errBody.error
-                  ? `CF Container (${poolName}): ${errBody.error}`
-                  : `CF Container (${poolName}) HTTP ${containerRes.status}`
-              );
-            }
-            const containerJson = (await containerRes.json().catch(() => ({}))) as {
-              uploadedToR2?: boolean;
-              outputBase64?: string;
-              outputBytes?: number;
+          } else if (job.executionTier === 'cf_container' && (env.OFFICE_CONTAINER || env.ASSET_CONTAINER || poolAzureConfigured)) {
+            const resolvedPoolKey: ContainerPoolKey = poolKey === 'asset' ? 'asset' : 'office';
+            const useAzurePrimary = Boolean(
+              poolAzureConfigured &&
+                poolAzureUrl &&
+                (cfPoolFullOverflow || preDecision?.primary === 'azure_worker')
+            );
+            const decisionKind: HybridDecisionKind = cfPoolFullOverflow
+              ? 'overflow_to_azure'
+              : preDecision?.decisionKind || 'cf_primary';
+
+            let usedProvider: FfmpegEngineTarget = 'cf_container';
+            let containerJson: { uploadedToR2?: boolean; outputBase64?: string; outputBytes?: number };
+            let engineLabel = '';
+
+            const runCfTier2 = async () => {
+              const isAssetPool = resolvedPoolKey === 'asset';
+              const targetNamespace =
+                isAssetPool && env.ASSET_CONTAINER
+                  ? env.ASSET_CONTAINER
+                  : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
+              const poolName = leasedPoolName || (isAssetPool ? 'asset-lite-pool-1' : 'office-basic-pool-1');
+              const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
+              const containerRes = await containerStub.fetch('http://container/convert', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-VZ-Internal-Container': '1',
+                },
+                body: JSON.stringify({
+                  ...job,
+                  ...(base64Input ? { base64Input } : {}),
+                }),
+              });
+              if (!containerRes.ok) {
+                const errBody = (await containerRes.json().catch(() => ({}))) as { error?: string };
+                throw new Error(
+                  errBody.error
+                    ? `CF Container (${poolName}): ${errBody.error}`
+                    : `CF Container (${poolName}) HTTP ${containerRes.status}`
+                );
+              }
+              engineLabel = `Tier 2 Cloudflare Container (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''})`;
+              usedProvider = 'cf_container';
+              return (await containerRes.json().catch(() => ({}))) as {
+                uploadedToR2?: boolean;
+                outputBase64?: string;
+                outputBytes?: number;
+              };
             };
+
+            if (useAzurePrimary && poolAzureUrl && env.MEDIA_WORKER_SECRET) {
+              try {
+                containerJson = await invokeAzurePoolEndpoint({
+                  endpointUrl: poolAzureUrl,
+                  path: '/convert',
+                  secret: env.MEDIA_WORKER_SECRET,
+                  job,
+                  base64Input,
+                  appUrl: env.APP_URL,
+                  timeoutMs,
+                });
+                usedProvider = 'azure_worker';
+                engineLabel = `Azure Container Apps Overflow (${poolAzureUrl.hostname} · ${decisionKind})`;
+              } catch (azErr) {
+                if (env.OFFICE_CONTAINER || env.ASSET_CONTAINER) {
+                  containerJson = await runCfTier2();
+                } else {
+                  throw azErr;
+                }
+              }
+            } else {
+              try {
+                containerJson = await runCfTier2();
+              } catch (cfErr) {
+                if (poolAzureConfigured && poolAzureUrl && env.MEDIA_WORKER_SECRET) {
+                  containerJson = await invokeAzurePoolEndpoint({
+                    endpointUrl: poolAzureUrl,
+                    path: '/convert',
+                    secret: env.MEDIA_WORKER_SECRET,
+                    job,
+                    base64Input,
+                    appUrl: env.APP_URL,
+                    timeoutMs,
+                  });
+                  usedProvider = 'azure_worker';
+                  engineLabel = `Azure Container Apps Failover (${poolAzureUrl.hostname})`;
+                } else {
+                  throw cfErr;
+                }
+              }
+            }
+
             const persisted = await persistContainerOutputToR2({
               env,
               job,
               containerBody: containerJson,
               retentionSeconds,
             });
+            const elapsedMs = Math.max(1, Date.now() - startedAt);
+            workerHybridQuotaGuard.recordJobUsage({
+              poolKey: resolvedPoolKey,
+              provider: usedProvider,
+              durationMs: elapsedMs,
+              outputBytes: persisted.outputBytes ?? job.inputBytes ?? 0,
+              decisionKind,
+            });
+            quotaDirty = true;
+
             await env.CONVERT_DB.prepare(
               'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
             )
@@ -2624,40 +2885,112 @@ export default {
                 'completed',
                 persisted.r2OutputKey,
                 persisted.outputBytes,
-                Math.max(1, Date.now() - startedAt),
-                `Selesai di Tier 2 Cloudflare Container (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''}) · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam).`,
+                elapsedMs,
+                `Selesai di ${engineLabel} · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam).`,
                 new Date().toISOString(),
                 job.jobId
               )
               .run();
-          } else if (job.executionTier === 'cf_niche_container' && env.NICHE_CONTAINER) {
-            const poolName = leasedPoolName || 'niche-standard1-pool-1';
-            const nicheStub = env.NICHE_CONTAINER.get(env.NICHE_CONTAINER.idFromName(poolName));
-            const nicheRes = await nicheStub.fetch('http://container/convert', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-VZ-Internal-Container': '1',
-              },
-              body: JSON.stringify({
-                ...job,
-                ...(base64Input ? { base64Input } : {}),
-              }),
-            });
-            if (!nicheRes.ok) {
-              throw new Error(`CF Niche Container (${poolName}) HTTP ${nicheRes.status}`);
-            }
-            const nicheJson = (await nicheRes.json().catch(() => ({}))) as {
-              uploadedToR2?: boolean;
-              outputBase64?: string;
-              outputBytes?: number;
+          } else if (job.executionTier === 'cf_niche_container' && (env.NICHE_CONTAINER || poolAzureConfigured)) {
+            const useAzurePrimary = Boolean(
+              poolAzureConfigured &&
+                poolAzureUrl &&
+                (cfPoolFullOverflow || preDecision?.primary === 'azure_worker')
+            );
+            const decisionKind: HybridDecisionKind = cfPoolFullOverflow
+              ? 'overflow_to_azure'
+              : preDecision?.decisionKind || 'smart_rotation';
+            let usedProvider: FfmpegEngineTarget = 'cf_container';
+            let nicheJson: { uploadedToR2?: boolean; outputBase64?: string; outputBytes?: number };
+            let engineLabel = '';
+
+            const runCfNiche = async () => {
+              if (!env.NICHE_CONTAINER) {
+                throw new Error('Cloudflare SpecializedNicheContainer tidak tersedia.');
+              }
+              const poolName = leasedPoolName || 'niche-standard1-pool-1';
+              const nicheStub = env.NICHE_CONTAINER.get(env.NICHE_CONTAINER.idFromName(poolName));
+              const nicheRes = await nicheStub.fetch('http://container/convert', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-VZ-Internal-Container': '1',
+                },
+                body: JSON.stringify({
+                  ...job,
+                  ...(base64Input ? { base64Input } : {}),
+                }),
+              });
+              if (!nicheRes.ok) {
+                throw new Error(`CF Niche Container (${poolName}) HTTP ${nicheRes.status}`);
+              }
+              usedProvider = 'cf_container';
+              engineLabel = `Tier 4 SpecializedNicheContainer (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''} · sleep 45s)`;
+              return (await nicheRes.json().catch(() => ({}))) as {
+                uploadedToR2?: boolean;
+                outputBase64?: string;
+                outputBytes?: number;
+              };
             };
+
+            if (useAzurePrimary && poolAzureUrl && env.MEDIA_WORKER_SECRET) {
+              try {
+                nicheJson = await invokeAzurePoolEndpoint({
+                  endpointUrl: poolAzureUrl,
+                  path: '/convert',
+                  secret: env.MEDIA_WORKER_SECRET,
+                  job,
+                  base64Input,
+                  appUrl: env.APP_URL,
+                  timeoutMs,
+                });
+                usedProvider = 'azure_worker';
+                engineLabel = `Azure Container Apps Niche (${poolAzureUrl.hostname} · ${decisionKind})`;
+              } catch (azErr) {
+                if (env.NICHE_CONTAINER) {
+                  nicheJson = await runCfNiche();
+                } else {
+                  throw azErr;
+                }
+              }
+            } else {
+              try {
+                nicheJson = await runCfNiche();
+              } catch (cfErr) {
+                if (poolAzureConfigured && poolAzureUrl && env.MEDIA_WORKER_SECRET) {
+                  nicheJson = await invokeAzurePoolEndpoint({
+                    endpointUrl: poolAzureUrl,
+                    path: '/convert',
+                    secret: env.MEDIA_WORKER_SECRET,
+                    job,
+                    base64Input,
+                    appUrl: env.APP_URL,
+                    timeoutMs,
+                  });
+                  usedProvider = 'azure_worker';
+                  engineLabel = `Azure Container Apps Niche Failover (${poolAzureUrl.hostname})`;
+                } else {
+                  throw cfErr;
+                }
+              }
+            }
+
             const persisted = await persistContainerOutputToR2({
               env,
               job,
               containerBody: nicheJson,
               retentionSeconds,
             });
+            const elapsedMs = Math.max(1, Date.now() - startedAt);
+            workerHybridQuotaGuard.recordJobUsage({
+              poolKey: 'niche',
+              provider: usedProvider,
+              durationMs: elapsedMs,
+              outputBytes: persisted.outputBytes ?? job.inputBytes ?? 0,
+              decisionKind,
+            });
+            quotaDirty = true;
+
             await env.CONVERT_DB.prepare(
               'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
             )
@@ -2665,8 +2998,8 @@ export default {
                 'completed',
                 persisted.r2OutputKey,
                 persisted.outputBytes,
-                Math.max(1, Date.now() - startedAt),
-                `Selesai di Tier 4 SpecializedNicheContainer (${poolName}${usedWarmSlot ? ' · Warm Reuse' : ''} · sleep 45s) · Tersimpan di R2 (auto-hapus 3 jam).`,
+                elapsedMs,
+                `Selesai di ${engineLabel} · Tersimpan di R2 (auto-hapus 3 jam).`,
                 new Date().toISOString(),
                 job.jobId
               )
@@ -2716,6 +3049,10 @@ export default {
         }
       })
     );
+
+    if (quotaDirty) {
+      await persistHybridQuotaToKv(env);
+    }
   },
 
   /**

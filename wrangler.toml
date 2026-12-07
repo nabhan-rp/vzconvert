@@ -173,12 +173,24 @@ FFMPEG_ROUTING_MODE = "cf_primary_azure_fallback"
 FFMPEG_CIRCUIT_COOLDOWN_SECONDS = "300"
 FFMPEG_REQUEST_TIMEOUT_MS = "15000"
 
+# ── Smart Hybrid Multi-Pool Quota & Egress Guard (Shared-Account Safety) ──────
+# Cloudflare Containers (22,500 vCPU-s / 90,000 GiB-s) & Azure Always-Free (180,000 vCPU-s / 360,000 GiB-s / 100 GiB egress)
+# are account-wide grants shared with sibling apps (vzforum containers, rtc.vz.gay, unul.dev).
+# Cap convert.vz.gay at 45% CF & 50% Azure, auto-shifting traffic at 85% of this app's allocated share.
+HYBRID_CF_BUDGET_SHARE = "0.45"
+HYBRID_AZURE_BUDGET_SHARE = "0.50"
+HYBRID_SOFT_CAP_RATIO = "0.85"
+
 # Secrets (configure via `wrangler secret put <KEY>` — NEVER commit values):
 # - ADMIN_EMAILS              (comma-separated operator emails allowed to change FFmpeg routing; public Galbay SSO users are NOT admins!)
 # - VZ_ECOSYSTEM_SHARED_SECRET
-# - MEDIA_WORKER_URL          (e.g. https://vz-ffmpeg.<region>.azurecontainerapps.io or portable VPS)
+# - MEDIA_WORKER_URL          (Azure Container Apps Media/FFmpeg pool: https://vzconvert-media.<region>.azurecontainerapps.io)
+# - AZURE_NICHE_WORKER_URL    (Optional Azure Container Apps Niche pool: Calibre + Inkscape + LibreDWG)
+# - AZURE_OFFICE_WORKER_URL   (Optional Azure Container Apps Office overflow pool: LibreOffice + OCR + Pandoc)
+# - AZURE_ASSET_WORKER_URL    (Optional Azure Container Apps Asset/RAW/Archive overflow pool: ImageMagick + LibRaw + 7z)
 # - MEDIA_WORKER_SECRET
 # - CALLBACK_HMAC_SECRET
 # - AUTH0_AUDIENCE
 # - CLOUDCONVERT_API_KEY      (optional fallback ONLY for exotic proprietary formats like .pages/.key/.dwg)
+
 

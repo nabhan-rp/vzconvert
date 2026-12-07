@@ -289,6 +289,53 @@ export interface FfmpegFailoverEvent {
   simulated?: boolean;
 }
 
+export interface HybridPoolUsageCounts {
+  cfJobs: number;
+  azureJobs: number;
+  overflowToAzureJobs: number;
+  quotaShiftJobs: number;
+}
+
+export interface HybridMonthlyUsageSnapshot {
+  monthKey: string; // e.g. "2026-12"
+  cfBudgetShare: number; // fraction of account-wide 22.5k vCPU-s / 90k GiB-s allocated to VZ Convert
+  azureBudgetShare: number; // fraction of subscription-wide 180k vCPU-s / 360k GiB-s / 100GB egress allocated to VZ Convert
+  softCapRatio: number; // default 0.85
+  cf: {
+    vcpuSeconds: number;
+    gibSeconds: number;
+    jobsCount: number;
+    accountFreeVcpuSec: number;
+    accountFreeGibSec: number;
+    allocatedVcpuSec: number;
+    allocatedGibSec: number;
+    vcpuPct: number;
+    gibPct: number;
+    peakPct: number;
+    isSoftCapped: boolean;
+  };
+  azure: {
+    vcpuSeconds: number;
+    gibSeconds: number;
+    egressBytes: number;
+    jobsCount: number;
+    accountFreeVcpuSec: number;
+    accountFreeGibSec: number;
+    accountFreeEgressBytes: number;
+    allocatedVcpuSec: number;
+    allocatedGibSec: number;
+    allocatedEgressBytes: number;
+    vcpuPct: number;
+    gibPct: number;
+    egressPct: number;
+    peakPct: number;
+    isSoftCapped: boolean;
+  };
+  perPool: Record<ContainerPoolKey, HybridPoolUsageCounts>;
+  configuredAzurePools: Record<ContainerPoolKey, boolean>;
+  updatedAt: string;
+}
+
 export interface FfmpegRoutingStateSnapshot {
   mode: FfmpegRoutingMode;
   defaultMode: FfmpegRoutingMode;
@@ -301,6 +348,7 @@ export interface FfmpegRoutingStateSnapshot {
   azureHost: string | null;
   engines: Record<FfmpegEngineTarget, FfmpegEngineCircuitState>;
   lastFailoverEvent: FfmpegFailoverEvent | null;
+  hybridQuota?: HybridMonthlyUsageSnapshot;
 }
 
 export interface SystemCapabilitiesResponse {
