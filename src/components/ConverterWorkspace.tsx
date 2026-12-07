@@ -47,6 +47,7 @@ import type {
 } from '../types/converter';
 import { LiveQueueStatusCard } from './LiveQueueStatusCard';
 import { resolvePoolKeyForJob } from '../utils/containerPoolScheduler';
+import { resolveQueueItemPublicLifecycle } from '../utils/r2MultipartAndStream';
 import {
   formatBytes,
   triggerBlobDownload,
@@ -67,6 +68,7 @@ interface ConverterWorkspaceProps {
   onUpdateTarget: (id: string, targetExt: string) => void;
   onUpdateOptions: (id: string, patch: Partial<ConversionOptions>) => void;
   onRemoveItem: (id: string) => void;
+  onCancelItem: (id: string) => void;
   onConvertOne: (id: string) => Promise<void>;
   onConvertAll: () => Promise<void>;
   onClearCompleted: () => void;
@@ -127,6 +129,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   onUpdateTarget,
   onUpdateOptions,
   onRemoveItem,
+  onCancelItem,
   onConvertOne,
   onConvertAll,
   onClearCompleted,
@@ -775,6 +778,10 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 authUser.isAuthenticated,
                 quotaPolicy
               );
+              const liveTelemetry =
+                (item.remoteJobId ? queueStatus?.jobs[item.remoteJobId] : undefined) ||
+                item.queueTelemetry;
+              const lifecycle = resolveQueueItemPublicLifecycle(item, liveTelemetry, lang);
 
               return (
                 <div key={item.id} className="p-4 sm:px-5 space-y-3">
@@ -795,8 +802,23 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                           {formatBytes(item.file.size)} / {itemMaxMb} MB
                         </span>
                         <span>·</span>
-                        <span className="font-sans text-slate-600 dark:text-slate-300">
-                          {t.tiers[liveTier]}
+                        <span
+                          className={`font-sans font-medium ${
+                            lifecycle.tone === 'emerald'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : lifecycle.tone === 'red'
+                                ? 'text-red-600 dark:text-red-400'
+                                : lifecycle.tone === 'amber'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : lifecycle.tone === 'blue'
+                                    ? 'text-[#2563EB] dark:text-blue-400'
+                                    : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {lifecycle.label}
+                          {lifecycle.detail && lifecycle.phase !== 'upload_failed' && lifecycle.phase !== 'process_failed' && lifecycle.phase !== 'cdn_failed'
+                            ? ` · ${lifecycle.detail}`
+                            : ''}
                         </span>
                         {ocrOn ? (
                           <>
@@ -896,10 +918,22 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       ) : null}
 
                       {item.status === 'converting' ? (
-                        <span className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#2563EB] dark:text-blue-400">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>{lang === 'id' ? 'Memproses...' : 'Converting...'}</span>
-                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#2563EB] dark:text-blue-400">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>{lifecycle.label}</span>
+                          </span>
+                          {lifecycle.canCancel ? (
+                            <button
+                              type="button"
+                              onClick={() => onCancelItem(item.id)}
+                              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-red-200 dark:border-red-500/40 bg-red-50/80 dark:bg-red-500/10 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5 shrink-0" />
+                              <span>{lang === 'id' ? 'Batal' : 'Cancel'}</span>
+                            </button>
+                          ) : null}
+                        </div>
                       ) : item.status === 'completed' && item.result ? (
                         <>
                           {(item.result.previewText || item.result.previewDataUrl) ? (
@@ -914,6 +948,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                           ) : null}
                           <button
                             type="button"
+                            disabled={lifecycle.phase === 'uploading_cdn'}
                             onClick={() => onShareItem(item.id)}
                             className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                               item.shareLink
@@ -921,15 +956,21 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                                 : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
                             }`}
                           >
-                            <Share2 className="w-3.5 h-3.5" />
+                            {lifecycle.phase === 'uploading_cdn' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Share2 className="w-3.5 h-3.5" />
+                            )}
                             <span>
-                              {item.shareLink
-                                ? lang === 'id'
-                                  ? 'Tautan 3 Jam'
-                                  : '3h Link'
-                                : lang === 'id'
-                                  ? 'Bagikan'
-                                  : 'Share'}
+                              {lifecycle.phase === 'uploading_cdn'
+                                ? lifecycle.label
+                                : item.shareLink
+                                  ? lang === 'id'
+                                    ? 'Tautan 3 Jam'
+                                    : '3h Link'
+                                  : lang === 'id'
+                                    ? 'Bagikan'
+                                    : 'Share'}
                             </span>
                           </button>
                           <button
@@ -948,7 +989,15 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                           className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium transition-colors cursor-pointer"
                         >
                           {isCloudOnly ? <CloudUpload className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                          <span>{isCloudOnly ? t.queue.offloadCloud : t.queue.convertOne}</span>
+                          <span>
+                            {lifecycle.canRetry
+                              ? lang === 'id'
+                                ? 'Coba Lagi'
+                                : 'Retry'
+                              : isCloudOnly
+                                ? t.queue.offloadCloud
+                                : t.queue.convertOne}
+                          </span>
                         </button>
                       )}
 
@@ -963,11 +1012,30 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                     </div>
                   </div>
 
-                  {/* Live Cloud Container Queue & Slot Telemetry */}
-                  {item.status === 'converting' && (isCloudOnly || item.queueTelemetry) ? (() => {
-                    const liveTelemetry =
-                      (item.remoteJobId ? queueStatus?.jobs[item.remoteJobId] : undefined) ||
-                      item.queueTelemetry;
+                  {/* Live Upload Progress Bar (MB uploaded / total MB & %) */}
+                  {lifecycle.phase === 'uploading' ? (
+                    <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/80 dark:bg-[#0F1218] p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          {lifecycle.label}
+                        </span>
+                        <span className="font-mono tabular-nums font-semibold text-[#2563EB] dark:text-blue-400">
+                          {lifecycle.detail}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-sm bg-slate-200 dark:bg-[#232732] overflow-hidden">
+                        <div
+                          className="h-full bg-[#2563EB] dark:bg-blue-500 transition-all duration-150"
+                          style={{ width: `${Math.min(100, Math.max(2, item.progress))}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Live Queue & Processing Status Card */}
+                  {item.status === 'converting' &&
+                  (lifecycle.phase === 'queued' || lifecycle.phase === 'processing') &&
+                  (isCloudOnly || item.queueTelemetry) ? (() => {
                     const resolvedPool =
                       liveTelemetry?.poolKey || resolvePoolKeyForJob(liveTier, item.sourceExt);
                     const poolSnapshot = resolvedPool ? queueStatus?.pools[resolvedPool] : undefined;
@@ -987,9 +1055,9 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-700 dark:text-emerald-400">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       <span className="font-mono">{item.result.outputFileName}</span>
-                      {item.result.notes ? (
-                        <span className="text-slate-500 dark:text-slate-400">· {item.result.notes}</span>
-                      ) : null}
+                      <span className="text-slate-500 dark:text-slate-400">
+                        · {lang === 'id' ? 'Berhasil · Siap diunduh' : 'Completed · Ready to download'}
+                      </span>
                     </div>
                   ) : null}
 
@@ -998,16 +1066,30 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       <CloudUpload className="w-3.5 h-3.5 shrink-0" />
                       <span>
                         {lang === 'id'
-                          ? `Job tercatat di antrean Cloud (${item.remoteJobId}) · auto-hapus server maksimal 3 jam · pantau di Riwayat & Antrean Job.`
-                          : `Job dispatched to Cloud Queue (${item.remoteJobId}) · strict 3-hour server auto-delete · track in Job History.`}
+                          ? 'Dalam antrean pemrosesan · hasil otomatis dihapus dari server maksimal 3 jam · pantau di Riwayat & Antrean Job.'
+                          : 'In processing queue · converted files are automatically deleted after 3 hours · track in Job History.'}
                       </span>
                     </div>
                   ) : null}
 
-                  {item.status === 'error' && item.error ? (
+                  {(item.status === 'error' || lifecycle.phase === 'cdn_failed') && (item.error || lifecycle.detail) ? (
                     <div className="flex items-center gap-2 text-xs text-red-600 dark:text-red-400">
                       <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>{item.error}</span>
+                      <span>
+                        <strong className="font-semibold">{lifecycle.label}:</strong>{' '}
+                        {item.error || lifecycle.detail}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {lifecycle.phase === 'cancelled' && item.status === 'ready' ? (
+                    <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                      <X className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {lang === 'id'
+                          ? 'Dibatalkan · Tekan "Coba Lagi" jika ingin mengulang konversi berkas ini.'
+                          : 'Cancelled · Click "Retry" if you want to convert this file again.'}
+                      </span>
                     </div>
                   ) : null}
 

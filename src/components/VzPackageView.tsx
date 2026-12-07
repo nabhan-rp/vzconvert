@@ -89,7 +89,7 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
       const bytes = new Uint8Array(await file.arrayBuffer());
       const info = await inspectVzOrZipArchive(file.name, bytes);
       setInspection(info);
-      setTargetExt(info.extractedRows ? 'xlsx' : 'docx');
+      setTargetExt(info.extractedSvg ? 'svg' : info.extractedRows ? 'xlsx' : 'docx');
     } catch (err) {
       setInspection(null);
       setError(err instanceof Error ? err.message : 'Gagal memeriksa paket arsip.');
@@ -174,9 +174,11 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
     await runInspection(file);
   };
 
-  const convertOptions = inspection?.extractedRows
-    ? ['xlsx', 'ods', 'csv', 'json', 'yaml', 'pdf', 'html']
-    : ['docx', 'odt', 'pdf', 'html', 'md', 'txt', 'json'];
+  const convertOptions = inspection?.extractedSvg
+    ? ['svg', 'png', 'webp', 'jpg', 'pdf', 'html', 'md', 'json']
+    : inspection?.extractedRows
+      ? ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'pdf', 'docx', 'md', 'html']
+      : ['docx', 'odt', 'pdf', 'epub', 'html', 'md', 'txt', 'json'];
 
   return (
     <div className="space-y-6">

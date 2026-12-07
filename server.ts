@@ -34,6 +34,7 @@ import {
 } from './src/utils/containerPoolScheduler';
 import {
   buildContentSecurityPolicyHeader,
+  buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
   evictSessionCacheByBearer,
   isAllowedVzOrigin,
@@ -85,6 +86,11 @@ import {
   resolveHybridQuotaConfig,
   SmartQuotaEgressGuard,
 } from './src/utils/hybridQuotaGuard';
+import {
+  createSignedUploadSessionToken,
+  DEFAULT_MULTIPART_CHUNK_BYTES,
+  verifySignedUploadSessionToken,
+} from './src/utils/r2MultipartAndStream';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -1239,6 +1245,222 @@ async function startServer() {
       }
     }
     res.json({ deleted: true, id: req.params.id });
+  });
+
+  app.post('/api/v1/convert/jobs/:id/cancel', async (req, res) => {
+    const job = jobsStore.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.json({ ok: true, cancelled: true, id: req.params.id });
+      return;
+    }
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    if (!canActorAccessJob(job, session.email, session.isAuthenticated, actor.authorized)) {
+      res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
+      return;
+    }
+    job.status = 'failed';
+    job.notes = 'Dibatalkan oleh pengguna.';
+    job.updatedAt = new Date().toISOString();
+
+    const activeTimer = devActiveTimers.get(job.id);
+    if (activeTimer) {
+      clearTimeout(activeTimer);
+      devActiveTimers.delete(job.id);
+    }
+    const removedPool = job.poolKey || resolvePoolKeyForJob(job.executionTier, job.sourceFormat);
+    if (removedPool) {
+      devPoolCoordinator.releaseSlot({ jobId: job.id, poolKey: removedPool });
+      pumpDevPool(removedPool);
+    }
+    res.json({ ok: true, cancelled: true, id: job.id });
+  });
+
+  // ── Dev R2 Multipart Chunked Upload Endpoints ──────────────────────────
+  const devMultipartParts = new Map<string, Set<number>>();
+  const getDevHmacSecret = () =>
+    process.env.CALLBACK_HMAC_SECRET ||
+    process.env.MEDIA_WORKER_SECRET ||
+    process.env.VZ_ECOSYSTEM_SHARED_SECRET ||
+    'vz-convert-internal-hmac-fallback-v1';
+
+  app.post('/api/v1/upload/multipart/init', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const src = normalizeExtension(String(body.sourceFormat || ''));
+    const tgt = normalizeExtension(String(body.targetFormat || ''));
+    if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
+      res.status(400).json({ error: 'Format sumber atau target tidak didukung.' });
+      return;
+    }
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
+    const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+    const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
+    const quotaCheck = validateFileAgainstQuota(inputFileName, inputBytes, session.isAuthenticated, policy);
+    if (!quotaCheck.allowed) {
+      res.status(413).json({ error: quotaCheck.reasonId });
+      return;
+    }
+    const jobId = `vzc_${crypto.randomBytes(5).toString('hex')}`;
+    const uploadId = `mp_${crypto.randomBytes(8).toString('hex')}`;
+    const r2InputKey = buildSafeTempR2InputKey(jobId, inputFileName, src);
+    devMultipartParts.set(uploadId, new Set<number>());
+
+    const uploadToken = await createSignedUploadSessionToken({
+      jobId,
+      uploadId,
+      r2InputKey,
+      inputBytes,
+      expiresAtEpochSec: Math.floor(Date.now() / 1000) + 7200,
+      secret: getDevHmacSecret(),
+    });
+
+    res.json({
+      ok: true,
+      jobId,
+      uploadId,
+      r2InputKey,
+      uploadToken,
+      chunkSizeBytes: DEFAULT_MULTIPART_CHUNK_BYTES,
+    });
+  });
+
+  app.put(
+    '/api/v1/upload/multipart/part',
+    express.raw({ type: '*/*', limit: '32mb' }),
+    async (req, res) => {
+      const jobId = String(req.query.jobId || '').trim();
+      const uploadId = String(req.query.uploadId || '').trim();
+      const rawKey = String(req.query.r2InputKey || '').trim();
+      const partNumber = Number(req.query.partNumber || '0');
+      const inputBytes = Number(req.query.inputBytes || '0');
+      const uploadToken = String(req.query.uploadToken || '').trim();
+      const safeKey = sanitizeR2ObjectKey(rawKey);
+      if (!jobId || !uploadId || !safeKey || !Number.isInteger(partNumber) || partNumber < 1) {
+        res.status(400).json({ error: 'Parameter bagian unggahan multipart tidak valid.' });
+        return;
+      }
+      const valid = await verifySignedUploadSessionToken({
+        token: uploadToken,
+        jobId,
+        uploadId,
+        r2InputKey: safeKey,
+        inputBytes,
+        secret: getDevHmacSecret(),
+      });
+      if (!valid) {
+        res.status(401).json({ error: 'Sesi unggahan tidak valid atau kedaluwarsa.' });
+        return;
+      }
+      let partsSet = devMultipartParts.get(uploadId);
+      if (!partsSet) {
+        partsSet = new Set<number>();
+        devMultipartParts.set(uploadId, partsSet);
+      }
+      partsSet.add(partNumber);
+      res.json({ ok: true, partNumber, etag: `dev-etag-${partNumber}` });
+    }
+  );
+
+  app.post('/api/v1/upload/multipart/complete', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const jobId = String(body.jobId || '').trim();
+    const uploadId = String(body.uploadId || '').trim();
+    const rawKey = String(body.r2InputKey || '').trim();
+    const uploadToken = String(body.uploadToken || '').trim();
+    const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+    const safeKey = sanitizeR2ObjectKey(rawKey);
+    if (!jobId || !uploadId || !safeKey) {
+      res.status(400).json({ error: 'Data penyelesaian multipart tidak lengkap.' });
+      return;
+    }
+    const valid = await verifySignedUploadSessionToken({
+      token: uploadToken,
+      jobId,
+      uploadId,
+      r2InputKey: safeKey,
+      inputBytes,
+      secret: getDevHmacSecret(),
+    });
+    if (!valid) {
+      res.status(401).json({ error: 'Token sesi unggahan tidak valid.' });
+      return;
+    }
+    devMultipartParts.delete(uploadId);
+
+    const sourceFormat = normalizeExtension(String(body.sourceFormat || ''));
+    const targetFormat = normalizeExtension(String(body.targetFormat || ''));
+    const inputFileName = String(body.inputFileName || `document.${sourceFormat}`).trim().slice(0, 180);
+    const ocrEnabled = Boolean(body.ocrEnabled);
+    const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+    const ocrLanguage: OcrLanguageCode | null = ocrEnabled
+      ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+        ? rawOcrLang
+        : 'ind+eng'
+      : null;
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    const tier = resolveExecutionTier(sourceFormat, targetFormat, inputBytes, ocrEnabled);
+    const poolKey = resolvePoolKeyForJob(tier, sourceFormat);
+    const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + TEMP_FILE_RETENTION_MS).toISOString();
+
+    const job: ServerConversionJob = {
+      id: jobId,
+      sourceApp: 'portal',
+      actorEmail: session.email,
+      inputFileName,
+      sourceFormat,
+      targetFormat,
+      inputBytes,
+      outputBytes: null,
+      executionTier: tier,
+      status: 'queued',
+      priorityTier,
+      poolKey,
+      assignedSlot: null,
+      ocrEnabled,
+      ocrLanguage,
+      r2InputKey: safeKey,
+      r2OutputKey: buildSafeTempR2OutputKey(jobId, inputFileName, targetFormat),
+      durationMs: null,
+      notes: 'Antrean Cloud Container · Auto-hapus server 3 jam.',
+      expiresAt,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    jobsStore.unshift(job);
+    if (jobsStore.length > 200) jobsStore.length = 200;
+
+    let initialTelemetry = undefined;
+    if (poolKey) {
+      devPoolCoordinator.enqueueJob({
+        jobId: job.id,
+        poolKey,
+        priorityTier,
+        inputBytes,
+      });
+      pumpDevPool(poolKey);
+      initialTelemetry = devPoolCoordinator.getJobTelemetry(job.id, poolKey) ?? undefined;
+    }
+
+    res.status(202).json({
+      job: !actor.authorized && !session.isAuthenticated ? redactGuestJob(job) : job,
+      ...(initialTelemetry ? { queueTelemetry: initialTelemetry } : {}),
+    });
+  });
+
+  app.post('/api/v1/upload/multipart/abort', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const uploadId = String(body.uploadId || '').trim();
+    const jobId = String(body.jobId || '').trim();
+    if (uploadId) {
+      devMultipartParts.delete(uploadId);
+    }
+    res.json({ ok: true, aborted: true, jobId, uploadId });
   });
 
   // ── Media Worker (Azure Container Apps / VPS FFmpeg) Signed Callback ───

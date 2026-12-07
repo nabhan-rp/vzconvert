@@ -247,16 +247,16 @@ test('exhaustive 245-format N->M routing has zero local-vs-cloud deadlocks (incl
     getFormatSpec,
   } = await import('../data/formats');
 
-  // Regression checks for previously deadlocked or misrouted pairs
-  assert.equal(resolveExecutionTier('docx', 'epub', 14100), 'cf_container');
+  // Regression checks for local browser vs cloud container routing
+  assert.equal(resolveExecutionTier('docx', 'epub', 14100), 'browser_edge');
   assert.equal(resolveExecutionTier('docx', 'doc', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('docx', 'rst', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('docx', 'tex', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('docx', 'djvu', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('docx', 'png', 14100), 'cf_container');
-  assert.equal(resolveExecutionTier('vzdoc', 'epub', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('vzdoc', 'epub', 14100), 'browser_edge');
   assert.equal(resolveExecutionTier('vzbk', '7z', 14100), 'cf_container');
-  assert.equal(resolveExecutionTier('vzdraw', 'png', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('vzdraw', 'png', 14100), 'browser_edge');
   assert.equal(resolveExecutionTier('rar', 'zip', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('7z', 'zip', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('tar.gz', 'zip', 14100), 'cf_container');
@@ -293,6 +293,174 @@ test('exhaustive 245-format N->M routing has zero local-vs-cloud deadlocks (incl
   assert.deepEqual(deadlocks, [], `Found local-vs-cloud routing deadlocks: ${deadlocks.join(', ')}`);
 });
 
+test('VZ Desk (nabhan-rp/vzdesk) and VZ Library (nabhan-rp/vzlibrary) full v2 schema parity and SHA-256 tamper protection', async () => {
+  const JSZip = (await import('jszip')).default;
+  const { buildEpubBytes, parseEpubToMarkdown } = await import('./documentEngine');
+  const { computeSha256Hex } = await import('./vzPackageEngine');
+
+  // 1. Verify buildVzDocPackage outputs exact desk.vz.gay & library.vz.gay fields
+  const docPkg = await buildVzDocPackage({
+    title: 'Naskah Publikasi VZ Library',
+    markdown: '# Bab 1: Pendahuluan\n\nKompatibilitas penuh antara `convert.vz.gay`, `desk.vz.gay`, dan `library.vz.gay`.',
+    author: 'Nabhan',
+  });
+  const docZip = await JSZip.loadAsync(docPkg.bytes);
+  const docManifest = JSON.parse(await docZip.file('manifest.json')!.async('string'));
+  const docContentBytes = await docZip.file('content.json')!.async('uint8array');
+  const docContent = JSON.parse(new TextDecoder().decode(docContentBytes));
+
+  assert.equal(docManifest.schema, 'vz-desk-package-v2');
+  assert.equal(docManifest.appId, 'desk-docs');
+  assert.equal(docManifest.appType, 'docs');
+  assert.equal(docManifest.contentSha256, await computeSha256Hex(docContentBytes));
+  assert.ok(Array.isArray(docManifest.embeddedAssets));
+  assert.equal(docContent.type, 'docs');
+  assert.match(docContent.payload.docContent, /Bab 1: Pendahuluan/);
+
+  // 2. Verify buildVzSheetPackage stores SheetCell objects ({ value, bold }) inside payload.sheetData
+  const sheetPkg = await buildVzSheetPackage({
+    title: 'Neraca Keuangan',
+    matrix: [
+      ['Kuartal', 'Pendapatan'],
+      ['Q1 2026', '150000000'],
+    ],
+  });
+  const sheetZip = await JSZip.loadAsync(sheetPkg.bytes);
+  const sheetManifest = JSON.parse(await sheetZip.file('manifest.json')!.async('string'));
+  const sheetContent = JSON.parse(await sheetZip.file('content.json')!.async('string'));
+  assert.equal(sheetManifest.appId, 'desk-sheets');
+  assert.equal(sheetManifest.appType, 'sheets');
+  assert.equal(sheetContent.payload.sheetData.cells.A1.value, 'Kuartal');
+  assert.equal(sheetContent.payload.sheetData.cells.A1.bold, true);
+  assert.equal(sheetContent.payload.sheetData.cells.B2.value, '150000000');
+
+  // 3. Simulate real desk.vz.gay v2 packages (payload.docContent HTML, payload.pressData, payload.presentationData.slides, payload.citations, payload.drawData)
+  async function makeRealVzDeskZip(
+    appType: string,
+    ext: string,
+    mime: string,
+    title: string,
+    payload: Record<string, unknown>,
+    tamperSha = false
+  ): Promise<Uint8Array> {
+    const z = new JSZip();
+    const contentJson = JSON.stringify({
+      schema: 'vz-desk-package-v2',
+      schemaVersion: '2.0.0',
+      type: appType,
+      title,
+      folder: 'Workspace',
+      payload,
+    });
+    const contentBytes = new TextEncoder().encode(contentJson);
+    const sha = tamperSha
+      ? '0000000000000000000000000000000000000000000000000000000000000000'
+      : await computeSha256Hex(contentBytes);
+    z.file('mimetype', mime, { compression: 'STORE' });
+    z.file(
+      'manifest.json',
+      JSON.stringify({
+        schema: 'vz-desk-package-v2',
+        schemaVersion: '2.0.0',
+        appId: `desk-${appType}`,
+        appType,
+        extension: `.${ext}`,
+        mimeType: mime,
+        subdomain: `${appType}.vz.gay`,
+        title,
+        contentSha256: sha,
+        embeddedAssets: [],
+      })
+    );
+    z.file('content.json', contentBytes);
+    return z.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  }
+
+  // Real VZ Docs with HTML docContent
+  const htmlVzDoc = await makeRealVzDeskZip('docs', 'vzdoc', 'application/vnd.vzdesk.doc+zip', 'Riset AI', {
+    docContent: '<h1>Riset AI Terbuka</h1><p>Paragraf dengan <strong>teks tebal</strong> dari VZ Docs.</p>',
+  });
+  const inspectedHtmlDoc = await inspectVzOrZipArchive('riset.vzdoc', htmlVzDoc);
+  assert.equal(inspectedHtmlDoc.contentSha256Verified, true);
+  assert.match(inspectedHtmlDoc.extractedMarkdown, /# Riset AI Terbuka/);
+  assert.match(inspectedHtmlDoc.extractedMarkdown, /\*\*teks tebal\*\*/);
+
+  // Real VZ Press (.vzpress)
+  const pressBytes = await makeRealVzDeskZip('press', 'vzpress', 'application/vnd.vzdesk.press+zip', 'Buletin Galbay', {
+    pressData: {
+      issueNumber: 'Vol. 12',
+      publicationDate: '2026-12-07',
+      leadQuote: 'Literasi terbuka untuk semua.',
+      blocks: [{ heading: 'Editorial Utama', text: 'Peluncuran integrasi VZ Library dan VZ Convert.' }],
+    },
+  });
+  const inspectedPress = await inspectVzOrZipArchive('buletin.vzpress', pressBytes);
+  assert.match(inspectedPress.extractedMarkdown, /Editorial Utama/);
+  assert.match(inspectedPress.extractedMarkdown, /Peluncuran integrasi VZ Library/);
+
+  // Real VZ Cite (.vzcite)
+  const citeBytes = await makeRealVzDeskZip('cite', 'vzcite', 'application/vnd.vzdesk.cite+zip', 'Sitasi Skripsi', {
+    citations: [
+      {
+        authors: ['Yuwana, N.', 'Galbay Research'],
+        year: '2026',
+        title: 'Arsitektur Cloud Hybrid Tanpa Egress',
+        publisher: 'VZ Press',
+        doi: '10.1234/vz.2026.01',
+      },
+    ],
+  });
+  const inspectedCite = await inspectVzOrZipArchive('sitasi.vzcite', citeBytes);
+  assert.match(inspectedCite.extractedMarkdown, /Arsitektur Cloud Hybrid Tanpa Egress/);
+  assert.equal(inspectedCite.extractedRows?.[1][2], 'Arsitektur Cloud Hybrid Tanpa Egress');
+
+  // Real VZ Draw (.vzdraw) -> SVG extraction
+  const drawBytes = await makeRealVzDeskZip('draw', 'vzdraw', 'application/vnd.vzdesk.draw+zip', 'Sketsa Vektor', {
+    drawData: {
+      background: '#ffffff',
+      paths: [{ id: 'p1', d: 'M 40 40 L 200 180', stroke: '#2563eb', strokeWidth: 4, fill: 'none' }],
+    },
+  });
+  const inspectedDraw = await inspectVzOrZipArchive('sketsa.vzdraw', drawBytes);
+  assert.ok(inspectedDraw.extractedSvg && inspectedDraw.extractedSvg.includes('<svg'));
+  assert.match(inspectedDraw.extractedSvg!, /M 40 40 L 200 180/);
+
+  // Real VZ Ekonometrics (.vzekon) -> Tabular rows + Markdown
+  const ekonBytes = await makeRealVzDeskZip('ekonometrics', 'vzekon', 'application/vnd.vzdesk.ekon+zip', 'Regresi PDB', {
+    ekonometricsData: {
+      dependentLabel: 'PDB_Riil',
+      independentLabel: 'Investasi',
+      modelSummary: 'R2 = 0.94, p < 0.001',
+      observations: [
+        { period: '2025-Q1', x: 12.4, y: 5.1 },
+        { period: '2025-Q2', x: 14.1, y: 5.4 },
+      ],
+    },
+  });
+  const inspectedEkon = await inspectVzOrZipArchive('pdb.vzekon', ekonBytes);
+  assert.equal(inspectedEkon.extractedRows?.length, 3);
+  assert.equal(inspectedEkon.extractedRows?.[0][2], 'PDB_Riil');
+
+  // Tampered SHA-256 must be rejected
+  const tamperedBytes = await makeRealVzDeskZip(
+    'docs',
+    'vzdoc',
+    'application/vnd.vzdesk.doc+zip',
+    'Dokumen Palsu',
+    { docContent: 'Isi telah diubah tanpa memperbarui checksum' },
+    true
+  );
+  await assert.rejects(
+    () => inspectVzOrZipArchive('palsu.vzdoc', tamperedBytes),
+    /checksum SHA-256 content\.json tidak cocok/i
+  );
+
+  // EPUB 3.0 round-trip from extracted VZ Markdown
+  const epubBytes = await buildEpubBytes(inspectedPress.extractedMarkdown, inspectedPress.docTitle, 'Galbay');
+  const parsedEpubMd = await parseEpubToMarkdown(epubBytes);
+  assert.match(parsedEpubMd, /Editorial Utama/);
+});
+
 test('wrangler.toml configures Cloudflare Workers Observability (logs, traces, issue_detection)', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
@@ -302,4 +470,5 @@ test('wrangler.toml configures Cloudflare Workers Observability (logs, traces, i
   assert.match(toml, /\[observability\.traces\][\s\S]*enabled\s*=\s*true[\s\S]*head_sampling_rate\s*=\s*1[\s\S]*persist\s*=\s*true/);
   assert.match(toml, /\[observability\.issue_detection\][\s\S]*enabled\s*=\s*true/);
 });
+
 

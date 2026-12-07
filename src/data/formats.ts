@@ -582,17 +582,22 @@ export function getSupportedTargets(sourceExtRaw: string): string[] {
       return ['woff2', 'woff', 'ttf', 'otf', 'eot', 'zip'].filter((t) => t !== ext);
     }
     case 'vz_native': {
-      if (ext === 'vzsheet' || ext === 'vzekon' || ext === 'vzmetric') {
-        return ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'zip'];
+      if (ext === 'vzsheet' || ext === 'vzekon' || ext === 'vzmetric' || ext === 'vzcontact' || ext === 'vzgroup') {
+        return ['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'docx', 'txt', 'zip'];
       }
       if (ext === 'vzmotion') {
-        return ['mp4', 'webm', 'gif', 'mov', 'mkv', 'mp3', 'wav', 'json', 'zip'];
+        return ['mp4', 'webm', 'gif', 'mov', 'mkv', 'mp3', 'wav', 'xlsx', 'csv', 'md', 'pdf', 'json', 'zip'];
       }
       if (ext === 'vzbk') {
         return ['zip', 'tar.gz', '7z', 'json', 'html', 'md', 'txt'];
       }
       if (ext === 'vzdraw' || ext === 'vzdesign' || ext === 'vzflow') {
-        return ['svg', 'png', 'webp', 'jpg', 'pdf', 'json', 'html', 'zip'];
+        return ['svg', 'png', 'webp', 'jpg', 'pdf', 'json', 'html', 'md', 'zip'];
+      }
+      if (ext === 'vzcite' || ext === 'vzmath' || ext === 'vzform' || ext === 'vzchat' || ext === 'vzcraft') {
+        return ['pdf', 'docx', 'odt', 'rtf', 'html', 'md', 'txt', 'epub', 'xlsx', 'csv', 'json', 'zip'].filter(
+          (t) => t !== ext
+        );
       }
       return ['pdf', 'docx', 'odt', 'rtf', 'html', 'md', 'txt', 'epub', 'json', 'zip'].filter((t) => t !== ext);
     }
@@ -625,14 +630,18 @@ export function getGroupedSupportedTargets(sourceExtRaw: string): GroupedTargetF
 export const LOCAL_BROWSER_IMAGE_INPUTS = new Set(['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'avif', 'bmp', 'gif', 'ico', 'svg']);
 export const LOCAL_BROWSER_IMAGE_OUTPUTS = new Set(['png', 'jpg', 'webp', 'avif', 'bmp', 'ico', 'svg', 'pdf', 'txt', 'md', 'docx', 'zip']);
 export const LOCAL_BROWSER_DOC_INPUTS = new Set(['md', 'html', 'htm', 'txt', 'rtf', 'docx', 'odt', 'pdf']);
-export const LOCAL_BROWSER_DOC_OUTPUTS = new Set(['md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'pdf']);
+export const LOCAL_BROWSER_DOC_OUTPUTS = new Set(['md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'pdf', 'epub']);
 export const LOCAL_BROWSER_DATA_INPUTS = new Set(['csv', 'tsv', 'json', 'yaml', 'xml', 'xlsx', 'ods']);
 export const LOCAL_BROWSER_DATA_OUTPUTS = new Set(['xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'html', 'md', 'pdf', 'vzsheet']);
-export const LOCAL_BROWSER_VZ_SHEET_INPUTS = new Set(['vzsheet', 'vzekon', 'vzmetric']);
-export const LOCAL_BROWSER_VZ_DOC_OUTPUTS = new Set(['json', 'md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'pdf', 'zip']);
+export const LOCAL_BROWSER_VZ_SHEET_INPUTS = new Set([
+  'vzsheet', 'vzekon', 'vzmetric', 'vzcontact', 'vzgroup', 'vzcite', 'vzmath', 'vzform', 'vzchat', 'vzcraft', 'vzmotion',
+]);
+export const LOCAL_BROWSER_VZ_DOC_OUTPUTS = new Set([
+  'json', 'md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'pdf', 'epub', 'svg', 'png', 'webp', 'jpg', 'zip',
+]);
 export const LOCAL_BROWSER_VZ_SHEET_OUTPUTS = new Set([
   'xlsx', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml',
-  'html', 'md', 'pdf', 'txt', 'docx', 'odt', 'rtf', 'vzdoc', 'zip',
+  'html', 'md', 'pdf', 'txt', 'docx', 'odt', 'rtf', 'epub', 'vzdoc', 'zip',
 ]);
 export const LOCAL_BROWSER_AUDIO_INPUTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'weba', 'flac', 'aac', 'opus']);
 

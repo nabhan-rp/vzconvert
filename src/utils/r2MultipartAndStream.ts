@@ -1,0 +1,688 @@
+/**
+ * VZ Convert (convert.vz.gay) — R2 Multipart Chunked Upload, Signed Container R2 Streaming,
+ * Abort Cleanup, and Public-Facing Lifecycle Status Formatter.
+ *
+ * Solves two production limits for large files (up to 768 MB SSO):
+ * 1. Browser -> Worker: Splits files > 20 MiB into 20 MiB R2 multipart parts (well below Cloudflare's
+ *    100 MB per-request body limit) with real-time byte/percentage progress and immediate R2
+ *    `multipart.abort()` cleanup when the user clicks Cancel.
+ * 2. Worker <-> All 4 Containers (Cloudflare Containers & Azure Container Apps): Provides short-lived
+ *    HMAC-SHA256 signed streaming endpoints (`/api/v1/internal/r2-stream`) so containers stream input
+ *    directly from R2 to disk and upload output (single PUT <= 20 MiB or chunked multipart > 20 MiB)
+ *    back to R2 without hitting Base64 / 128 MB Worker isolate memory limits.
+ */
+import type {
+  ConversionQueueItem,
+  JobQueueTelemetry,
+  Language,
+  OcrLanguageCode,
+  QueueLifecyclePhase,
+  ServerConversionJob,
+} from '../types/converter';
+import { computeHmacSha256Hex, timingSafeStringEqual } from './auth0Verify';
+
+export const DEFAULT_MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB per part (>= 5 MiB R2 minimum, <= 100 MB CF cap)
+export const MIN_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024; // 5 MiB R2 minimum part size (except last part)
+export const MAX_SINGLE_PART_UPLOAD_BYTES = 20 * 1024 * 1024; // Switch to multipart when file > 20 MiB
+export const MAX_CONTAINER_INLINE_BASE64_BYTES = 16 * 1024 * 1024; // Only inline base64 for files <= 16 MiB
+
+export interface MultipartPartDescriptor {
+  partNumber: number; // 1-based (1..10000)
+  startByte: number;
+  endByte: number; // exclusive
+  sizeBytes: number;
+}
+
+export interface UploadedMultipartPart {
+  partNumber: number;
+  etag: string;
+}
+
+/**
+ * Computes deterministic 1-based part slices for a file of `totalBytes`.
+ */
+export function planMultipartChunks(
+  totalBytes: number,
+  chunkSizeBytes = DEFAULT_MULTIPART_CHUNK_BYTES
+): MultipartPartDescriptor[] {
+  const safeTotal = Math.max(0, Math.floor(totalBytes));
+  const safeChunk = Math.max(MIN_R2_MULTIPART_PART_BYTES, Math.floor(chunkSizeBytes));
+  if (safeTotal === 0) return [];
+
+  const parts: MultipartPartDescriptor[] = [];
+  let offset = 0;
+  let partNumber = 1;
+  while (offset < safeTotal) {
+    const endByte = Math.min(safeTotal, offset + safeChunk);
+    parts.push({
+      partNumber,
+      startByte: offset,
+      endByte,
+      sizeBytes: endByte - offset,
+    });
+    offset = endByte;
+    partNumber++;
+  }
+  return parts;
+}
+
+/**
+ * Creates a short-lived HMAC-SHA256 token authorizing a client session to upload parts,
+ * complete, or abort a specific `(jobId, uploadId, r2InputKey)` tuple.
+ */
+export async function createSignedUploadSessionToken(params: {
+  jobId: string;
+  uploadId: string;
+  r2InputKey: string;
+  inputBytes: number;
+  expiresAtEpochSec: number;
+  secret: string;
+}): Promise<string> {
+  const payload = `vz-mp-v1|${params.jobId}|${params.uploadId}|${params.r2InputKey}|${params.inputBytes}|${params.expiresAtEpochSec}`;
+  const sig = await computeHmacSha256Hex(params.secret, payload);
+  return `${params.expiresAtEpochSec}.${sig}`;
+}
+
+export async function verifySignedUploadSessionToken(params: {
+  token: string | null | undefined;
+  jobId: string;
+  uploadId: string;
+  r2InputKey: string;
+  inputBytes: number;
+  secret: string;
+  nowEpochSec?: number;
+}): Promise<boolean> {
+  if (!params.token || !params.secret) return false;
+  const dotIdx = params.token.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const expSec = Number(params.token.slice(0, dotIdx));
+  const providedSig = params.token.slice(dotIdx + 1).trim();
+  const nowSec = params.nowEpochSec ?? Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(expSec) || expSec < nowSec || !providedSig) {
+    return false;
+  }
+  const payload = `vz-mp-v1|${params.jobId}|${params.uploadId}|${params.r2InputKey}|${params.inputBytes}|${expSec}`;
+  const expectedSig = await computeHmacSha256Hex(params.secret, payload);
+  return timingSafeStringEqual(providedSig, expectedSig);
+}
+
+export type InternalR2StreamMode = 'read' | 'write';
+
+/**
+ * Creates an HMAC-SHA256 signature for internal Worker <-> Container R2 streaming
+ * (`/api/v1/internal/r2-stream`), valid for both Cloudflare Containers and Azure Container Apps.
+ */
+export async function signInternalR2StreamParams(params: {
+  jobId: string;
+  r2Key: string;
+  mode: InternalR2StreamMode;
+  expiresAtEpochSec: number;
+  secret: string;
+}): Promise<string> {
+  const canonical = `vz-r2stream-v1|${params.jobId}|${params.r2Key}|${params.mode}|${params.expiresAtEpochSec}`;
+  return computeHmacSha256Hex(params.secret, canonical);
+}
+
+export async function verifyInternalR2StreamParams(params: {
+  jobId: string;
+  r2Key: string;
+  mode: InternalR2StreamMode;
+  expiresAtEpochSec: number;
+  signature: string | null | undefined;
+  secret: string;
+  nowEpochSec?: number;
+}): Promise<boolean> {
+  if (!params.signature || !params.secret || !params.jobId || !params.r2Key) {
+    return false;
+  }
+  const nowSec = params.nowEpochSec ?? Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(params.expiresAtEpochSec) || params.expiresAtEpochSec < nowSec) {
+    return false;
+  }
+  const expected = await signInternalR2StreamParams({
+    jobId: params.jobId,
+    r2Key: params.r2Key,
+    mode: params.mode,
+    expiresAtEpochSec: params.expiresAtEpochSec,
+    secret: params.secret,
+  });
+  return timingSafeStringEqual(params.signature.trim(), expected);
+}
+
+export async function buildSignedContainerR2StreamUrls(params: {
+  baseOrigin: string;
+  jobId: string;
+  r2InputKey: string;
+  r2OutputKey: string;
+  secret: string;
+  ttlSeconds?: number;
+  nowEpochSec?: number;
+}): Promise<{ inputStreamUrl: string; outputStreamUrl: string; expiresAtEpochSec: number }> {
+  const origin = params.baseOrigin.replace(/\/+$/, '');
+  const nowSec = params.nowEpochSec ?? Math.floor(Date.now() / 1000);
+  const expiresAtEpochSec = nowSec + (params.ttlSeconds ?? 3600);
+
+  const [readSig, writeSig] = await Promise.all([
+    signInternalR2StreamParams({
+      jobId: params.jobId,
+      r2Key: params.r2InputKey,
+      mode: 'read',
+      expiresAtEpochSec,
+      secret: params.secret,
+    }),
+    signInternalR2StreamParams({
+      jobId: params.jobId,
+      r2Key: params.r2OutputKey,
+      mode: 'write',
+      expiresAtEpochSec,
+      secret: params.secret,
+    }),
+  ]);
+
+  const readQs = new URLSearchParams({
+    jobId: params.jobId,
+    key: params.r2InputKey,
+    mode: 'read',
+    exp: String(expiresAtEpochSec),
+    sig: readSig,
+  });
+
+  const writeQs = new URLSearchParams({
+    jobId: params.jobId,
+    key: params.r2OutputKey,
+    mode: 'write',
+    exp: String(expiresAtEpochSec),
+    sig: writeSig,
+  });
+
+  return {
+    inputStreamUrl: `${origin}/api/v1/internal/r2-stream?${readQs.toString()}`,
+    outputStreamUrl: `${origin}/api/v1/internal/r2-stream?${writeQs.toString()}`,
+    expiresAtEpochSec,
+  };
+}
+
+export function formatMegabytesTabular(bytes: number): string {
+  const safe = Math.max(0, Number(bytes) || 0);
+  if (safe < 1024 * 1024) {
+    return `${(safe / 1024).toFixed(1)} KB`;
+  }
+  return `${(safe / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export interface PublicLifecyclePresentation {
+  phase: QueueLifecyclePhase;
+  label: string;
+  detail: string | null;
+  tone: 'neutral' | 'blue' | 'amber' | 'emerald' | 'red';
+  canCancel: boolean;
+  canRetry: boolean;
+}
+
+/**
+ * Resolves the effective public-facing lifecycle phase for a queue item and formats clean,
+ * non-technical bilingual status copy with zero internal pool/container/R2 system names.
+ */
+export function resolveQueueItemPublicLifecycle(
+  item: Pick<
+    ConversionQueueItem,
+    | 'status'
+    | 'lifecyclePhase'
+    | 'progress'
+    | 'uploadedBytes'
+    | 'totalUploadBytes'
+    | 'file'
+    | 'error'
+    | 'queueTelemetry'
+  >,
+  liveTelemetry: JobQueueTelemetry | undefined,
+  lang: Language
+): PublicLifecyclePresentation {
+  const isId = lang === 'id';
+  const totalBytes = item.totalUploadBytes || item.file?.size || 0;
+  const uploadedBytes = Math.min(totalBytes, Math.max(0, item.uploadedBytes ?? 0));
+
+  let phase: QueueLifecyclePhase = item.lifecyclePhase || 'ready';
+  if (!item.lifecyclePhase) {
+    if (item.status === 'ready') phase = 'ready';
+    else if (item.status === 'completed') phase = 'completed';
+    else if (item.status === 'offloaded') phase = 'queued';
+    else if (item.status === 'error') phase = 'process_failed';
+    else if (item.status === 'converting') {
+      if (liveTelemetry?.status === 'queued') phase = 'queued';
+      else phase = 'processing';
+    }
+  } else if (item.status === 'converting' && (phase === 'queued' || phase === 'processing') && liveTelemetry) {
+    if (liveTelemetry.status === 'processing') phase = 'processing';
+    else if (liveTelemetry.status === 'queued') phase = 'queued';
+  }
+
+  switch (phase) {
+    case 'uploading': {
+      const pct =
+        totalBytes > 0
+          ? Math.min(100, Math.max(0, Math.round((uploadedBytes / totalBytes) * 100)))
+          : Math.min(100, Math.max(0, Math.round(item.progress)));
+      const mbDetail =
+        totalBytes > 0
+          ? `${pct}% · ${formatMegabytesTabular(uploadedBytes)} / ${formatMegabytesTabular(totalBytes)}`
+          : `${pct}%`;
+      return {
+        phase,
+        label: isId ? 'Sedang diunggah' : 'Uploading',
+        detail: mbDetail,
+        tone: 'blue',
+        canCancel: true,
+        canRetry: false,
+      };
+    }
+    case 'upload_failed':
+      return {
+        phase,
+        label: isId ? 'Gagal mengunggah' : 'Upload failed',
+        detail: item.error || (isId ? 'Koneksi unggahan terputus.' : 'Upload connection interrupted.'),
+        tone: 'red',
+        canCancel: false,
+        canRetry: true,
+      };
+    case 'queued': {
+      const pos = liveTelemetry?.queuePosition;
+      const queueHint =
+        pos && pos > 0
+          ? isId
+            ? `Antrean #${pos}`
+            : `Queue #${pos}`
+          : isId
+            ? 'Menunggu giliran pemrosesan'
+            : 'Waiting for processing turn';
+      return {
+        phase,
+        label: isId ? 'Dalam antrean' : 'In queue',
+        detail: queueHint,
+        tone: 'amber',
+        canCancel: true,
+        canRetry: false,
+      };
+    }
+    case 'processing':
+      return {
+        phase,
+        label: isId ? 'Sedang diproses' : 'Processing',
+        detail: isId ? 'Mengonversi berkas Anda...' : 'Converting your file...',
+        tone: 'blue',
+        canCancel: true,
+        canRetry: false,
+      };
+    case 'process_failed':
+      return {
+        phase,
+        label: isId ? 'Gagal diproses' : 'Processing failed',
+        detail: item.error || (isId ? 'Konversi berkas tidak berhasil.' : 'File conversion did not succeed.'),
+        tone: 'red',
+        canCancel: false,
+        canRetry: true,
+      };
+    case 'uploading_cdn':
+      return {
+        phase,
+        label: isId ? 'Mengunggah ke CDN' : 'Uploading to CDN',
+        detail: isId ? 'Menyiapkan tautan berbagi...' : 'Preparing share link...',
+        tone: 'blue',
+        canCancel: false,
+        canRetry: false,
+      };
+    case 'cdn_failed':
+      return {
+        phase,
+        label: isId ? 'Gagal unggah ke CDN' : 'CDN upload failed',
+        detail: item.error || (isId ? 'Gagal membuat tautan berbagi.' : 'Could not create share link.'),
+        tone: 'red',
+        canCancel: false,
+        canRetry: true,
+      };
+    case 'completed':
+      return {
+        phase,
+        label: isId ? 'Berhasil' : 'Completed',
+        detail: isId ? 'Selesai dan siap diunduh' : 'Finished and ready to download',
+        tone: 'emerald',
+        canCancel: false,
+        canRetry: false,
+      };
+    case 'cancelled':
+      return {
+        phase,
+        label: isId ? 'Dibatalkan' : 'Cancelled',
+        detail: isId ? 'Unggahan atau konversi dibatalkan' : 'Upload or conversion cancelled',
+        tone: 'neutral',
+        canCancel: false,
+        canRetry: true,
+      };
+    case 'ready':
+    default:
+      return {
+        phase: 'ready',
+        label: isId ? 'Siap dikonversi' : 'Ready',
+        detail: null,
+        tone: 'neutral',
+        canCancel: false,
+        canRetry: false,
+      };
+  }
+}
+
+export interface BrowserCloudUploadParams {
+  file: File;
+  sourceExt: string;
+  targetExt: string;
+  ocrEnabled: boolean;
+  ocrLanguage: OcrLanguageCode;
+  authBearerToken?: string | null;
+  signal: AbortSignal;
+  onProgress: (progress: { uploadedBytes: number; totalBytes: number; percent: number; uploadId?: string }) => void;
+}
+
+export interface BrowserCloudUploadResult {
+  job: ServerConversionJob;
+  queueTelemetry?: JobQueueTelemetry;
+}
+
+/**
+ * Sends a binary chunk or FormData with XMLHttpRequest so the browser emits granular
+ * `xhr.upload.onprogress` events and supports immediate `AbortSignal` cancellation.
+ */
+function sendXhrWithUploadProgress(params: {
+  method: 'POST' | 'PUT';
+  url: string;
+  headers: Record<string, string>;
+  body: Blob | FormData;
+  signal: AbortSignal;
+  onBytesUploaded?: (loadedBytes: number) => void;
+}): Promise<{ status: number; responseText: string }> {
+  return new Promise((resolve, reject) => {
+    if (params.signal.aborted) {
+      reject(new DOMException('Upload dibatalkan oleh pengguna.', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open(params.method, params.url, true);
+
+    for (const [k, v] of Object.entries(params.headers)) {
+      if (v) xhr.setRequestHeader(k, v);
+    }
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore
+      }
+      reject(new DOMException('Upload dibatalkan oleh pengguna.', 'AbortError'));
+    };
+
+    params.signal.addEventListener('abort', onAbort, { once: true });
+
+    if (xhr.upload && params.onBytesUploaded) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          params.onBytesUploaded!(ev.loaded);
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      params.signal.removeEventListener('abort', onAbort);
+      resolve({ status: xhr.status, responseText: xhr.responseText || '' });
+    };
+
+    xhr.onerror = () => {
+      params.signal.removeEventListener('abort', onAbort);
+      reject(new Error('Koneksi jaringan terputus saat mengunggah berkas.'));
+    };
+
+    xhr.onabort = () => {
+      params.signal.removeEventListener('abort', onAbort);
+      reject(new DOMException('Upload dibatalkan oleh pengguna.', 'AbortError'));
+    };
+
+    xhr.send(params.body);
+  });
+}
+
+/**
+ * Browser uploader that automatically uses:
+ * - Direct single-request XHR upload with live `upload.onprogress` for files <= 20 MiB
+ * - R2 Multipart Chunked Upload (20 MiB parts) for files > 20 MiB up to 768 MiB
+ * - Immediate `POST /api/v1/upload/multipart/abort` cleanup on user cancellation so 0 B
+ *   of incomplete chunks remain in Cloudflare R2.
+ */
+export async function uploadCloudJobWithProgressAndMultipart(
+  params: BrowserCloudUploadParams
+): Promise<BrowserCloudUploadResult> {
+  const totalBytes = params.file.size;
+  const authHeaders: Record<string, string> = {
+    'X-VZ-Source-App': 'portal',
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(params.authBearerToken ? { Authorization: `Bearer ${params.authBearerToken}` } : {}),
+  };
+
+  params.onProgress({ uploadedBytes: 0, totalBytes, percent: 0 });
+
+  // Path A: Small/Medium files (<= 20 MiB) -> Single XHR with real byte progress
+  if (totalBytes <= MAX_SINGLE_PART_UPLOAD_BYTES) {
+    const form = new FormData();
+    form.append('file', params.file, params.file.name);
+    form.append('sourceApp', 'portal');
+    form.append('inputFileName', params.file.name);
+    form.append('sourceFormat', params.sourceExt);
+    form.append('targetFormat', params.targetExt);
+    form.append('inputBytes', String(totalBytes));
+    form.append('ocrEnabled', String(Boolean(params.ocrEnabled)));
+    form.append('ocrLanguage', params.ocrLanguage || 'ind+eng');
+
+    const res = await sendXhrWithUploadProgress({
+      method: 'POST',
+      url: '/api/v1/convert/jobs',
+      headers: authHeaders,
+      body: form,
+      signal: params.signal,
+      onBytesUploaded: (loaded) => {
+        const clamped = Math.min(totalBytes, Math.max(0, loaded));
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((clamped / totalBytes) * 100)) : 100;
+        params.onProgress({ uploadedBytes: clamped, totalBytes, percent: pct });
+      },
+    });
+
+    let parsed: { job?: ServerConversionJob; queueTelemetry?: JobQueueTelemetry; error?: string } = {};
+    try {
+      parsed = JSON.parse(res.responseText);
+    } catch {
+      throw new Error(`Unggahan gagal (HTTP ${res.status}).`);
+    }
+    if (res.status < 200 || res.status >= 300 || !parsed.job) {
+      throw new Error(parsed.error || `Gagal mengunggah berkas (HTTP ${res.status}).`);
+    }
+    params.onProgress({ uploadedBytes: totalBytes, totalBytes, percent: 100 });
+    return { job: parsed.job, queueTelemetry: parsed.queueTelemetry };
+  }
+
+  // Path B: Large files (> 20 MiB up to 768 MiB) -> R2 Multipart Chunked Upload
+  const initRes = await fetch('/api/v1/upload/multipart/init', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      sourceApp: 'portal',
+      inputFileName: params.file.name,
+      sourceFormat: params.sourceExt,
+      targetFormat: params.targetExt,
+      inputBytes: totalBytes,
+      mimeType: params.file.type || 'application/octet-stream',
+      ocrEnabled: Boolean(params.ocrEnabled),
+      ocrLanguage: params.ocrLanguage || 'ind+eng',
+    }),
+    signal: params.signal,
+  });
+
+  const initJson = (await initRes.json().catch(() => ({}))) as {
+    jobId?: string;
+    uploadId?: string;
+    r2InputKey?: string;
+    uploadToken?: string;
+    chunkSizeBytes?: number;
+    error?: string;
+  };
+
+  if (!initRes.ok || !initJson.jobId || !initJson.uploadId || !initJson.r2InputKey || !initJson.uploadToken) {
+    throw new Error(initJson.error || `Gagal memulai unggahan bertahap (HTTP ${initRes.status}).`);
+  }
+
+  const { jobId, uploadId, r2InputKey, uploadToken } = initJson;
+  const chunkSizeBytes = initJson.chunkSizeBytes || DEFAULT_MULTIPART_CHUNK_BYTES;
+  const chunks = planMultipartChunks(totalBytes, chunkSizeBytes);
+  const completedParts: UploadedMultipartPart[] = [];
+
+  const abortMultipartOnServer = async () => {
+    try {
+      await fetch('/api/v1/upload/multipart/abort', {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          jobId,
+          uploadId,
+          r2InputKey,
+          inputBytes: totalBytes,
+          uploadToken,
+        }),
+      });
+    } catch {
+      // Best-effort abort cleanup
+    }
+  };
+
+  try {
+    for (const chunk of chunks) {
+      if (params.signal.aborted) {
+        throw new DOMException('Upload dibatalkan oleh pengguna.', 'AbortError');
+      }
+
+      const sliceBlob = params.file.slice(chunk.startByte, chunk.endByte);
+      const qs = new URLSearchParams({
+        jobId,
+        uploadId,
+        r2InputKey,
+        partNumber: String(chunk.partNumber),
+        inputBytes: String(totalBytes),
+        uploadToken,
+      });
+
+      const partRes = await sendXhrWithUploadProgress({
+        method: 'PUT',
+        url: `/api/v1/upload/multipart/part?${qs.toString()}`,
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: sliceBlob,
+        signal: params.signal,
+        onBytesUploaded: (loadedInChunk) => {
+          const aggregateLoaded = Math.min(
+            totalBytes,
+            chunk.startByte + Math.min(chunk.sizeBytes, Math.max(0, loadedInChunk))
+          );
+          const pct = Math.min(99, Math.max(1, Math.round((aggregateLoaded / totalBytes) * 100)));
+          params.onProgress({
+            uploadedBytes: aggregateLoaded,
+            totalBytes,
+            percent: pct,
+            uploadId,
+          });
+        },
+      });
+
+      let partJson: { partNumber?: number; etag?: string; error?: string } = {};
+      try {
+        partJson = JSON.parse(partRes.responseText);
+      } catch {
+        throw new Error(`Gagal mengunggah bagian #${chunk.partNumber} (HTTP ${partRes.status}).`);
+      }
+
+      if (partRes.status < 200 || partRes.status >= 300 || !partJson.etag) {
+        throw new Error(
+          partJson.error || `Gagal mengunggah bagian #${chunk.partNumber} (HTTP ${partRes.status}).`
+        );
+      }
+
+      completedParts.push({
+        partNumber: chunk.partNumber,
+        etag: partJson.etag,
+      });
+
+      const finishedBytes = chunk.endByte;
+      const pct = Math.min(99, Math.max(1, Math.round((finishedBytes / totalBytes) * 100)));
+      params.onProgress({
+        uploadedBytes: finishedBytes,
+        totalBytes,
+        percent: pct,
+        uploadId,
+      });
+    }
+
+    const completeRes = await fetch('/api/v1/upload/multipart/complete', {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jobId,
+        uploadId,
+        r2InputKey,
+         uploadToken,
+        sourceApp: 'portal',
+        inputFileName: params.file.name,
+        sourceFormat: params.sourceExt,
+        targetFormat: params.targetExt,
+        inputBytes: totalBytes,
+        ocrEnabled: Boolean(params.ocrEnabled),
+        ocrLanguage: params.ocrLanguage || 'ind+eng',
+        parts: completedParts,
+      }),
+      signal: params.signal,
+    });
+
+    const completeJson = (await completeRes.json().catch(() => ({}))) as {
+      job?: ServerConversionJob;
+      queueTelemetry?: JobQueueTelemetry;
+      error?: string;
+    };
+
+    if (!completeRes.ok || !completeJson.job) {
+      throw new Error(
+        completeJson.error || `Gagal menyelesaikan penggabungan berkas (HTTP ${completeRes.status}).`
+      );
+    }
+
+    params.onProgress({
+      uploadedBytes: totalBytes,
+      totalBytes,
+      percent: 100,
+      uploadId,
+    });
+
+    return {
+      job: completeJson.job,
+      queueTelemetry: completeJson.queueTelemetry,
+    };
+  } catch (err) {
+    // Immediately abort R2 multipart upload on cancellation OR part failure so zero orphan parts consume R2 quota
+    await abortMultipartOnServer();
+    throw err;
+  }
+}

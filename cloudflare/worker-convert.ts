@@ -100,6 +100,15 @@ import {
   type HybridDecisionKind,
   type SerializedMonthlyUsageState,
 } from '../src/utils/hybridQuotaGuard';
+import {
+  buildSignedContainerR2StreamUrls,
+  createSignedUploadSessionToken,
+  DEFAULT_MULTIPART_CHUNK_BYTES,
+  MAX_CONTAINER_INLINE_BASE64_BYTES,
+  verifyInternalR2StreamParams,
+  verifySignedUploadSessionToken,
+  type UploadedMultipartPart,
+} from '../src/utils/r2MultipartAndStream';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -118,10 +127,32 @@ interface KVNamespaceLike {
   put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>;
 }
 
+interface R2MultipartPartResult {
+  partNumber: number;
+  etag: string;
+}
+
+interface R2MultipartUploadLike {
+  uploadId: string;
+  key: string;
+  uploadPart(
+    partNumber: number,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array | string
+  ): Promise<R2MultipartPartResult>;
+  complete(uploadedParts: R2MultipartPartResult[]): Promise<{ key: string; etag?: string }>;
+  abort(): Promise<void>;
+}
+
 interface R2BucketLike {
   get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; body?: ReadableStream<Uint8Array> | null; size: number } | null>;
   head?(key: string): Promise<{ size: number; uploaded: Date } | null>;
-  put(key: string, value: ArrayBuffer | Uint8Array | string, opts?: Record<string, unknown>): Promise<unknown>;
+  put(
+    key: string,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array | string,
+    opts?: Record<string, unknown>
+  ): Promise<unknown>;
+  createMultipartUpload?(key: string, opts?: Record<string, unknown>): Promise<R2MultipartUploadLike>;
+  resumeMultipartUpload?(key: string, uploadId: string): R2MultipartUploadLike;
   list?(opts?: { prefix?: string; cursor?: string }): Promise<{ objects: Array<{ key: string; uploaded: Date }>; truncated: boolean; cursor?: string }>;
   delete?(keys: string | string[]): Promise<void>;
 }
@@ -274,12 +305,23 @@ async function persistHybridQuotaToKv(env: CfConvertEnv): Promise<void> {
   }
 }
 
+function resolveInternalHmacSecret(env: CfConvertEnv): string {
+  return (
+    env.CALLBACK_HMAC_SECRET ||
+    env.MEDIA_WORKER_SECRET ||
+    env.VZ_ECOSYSTEM_SHARED_SECRET ||
+    'vz-convert-internal-hmac-fallback-v1'
+  );
+}
+
 async function invokeAzurePoolEndpoint(params: {
   endpointUrl: URL;
   path: '/convert' | '/transcode';
   secret: string;
   job: QueueJobMessage;
   base64Input?: string;
+  inputStreamUrl?: string;
+  outputStreamUrl?: string;
   appUrl?: string;
   timeoutMs: number;
 }): Promise<{ uploadedToR2?: boolean; outputBase64?: string; outputBytes?: number }> {
@@ -293,10 +335,12 @@ async function invokeAzurePoolEndpoint(params: {
     body: JSON.stringify({
       ...params.job,
       ...(params.base64Input ? { base64Input: params.base64Input } : {}),
+      ...(params.inputStreamUrl ? { inputStreamUrl: params.inputStreamUrl, presignedInputUrl: params.inputStreamUrl } : {}),
+      ...(params.outputStreamUrl ? { outputStreamUrl: params.outputStreamUrl, presignedOutputUrl: params.outputStreamUrl } : {}),
       syncResponse: true,
       callbackUrl: `${params.appUrl || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
     }),
-    signal: AbortSignal.timeout(Math.max(params.timeoutMs, 120_000)),
+    signal: AbortSignal.timeout(Math.max(params.timeoutMs, 180_000)),
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1142,7 +1186,11 @@ async function handleWorkerFetch(
       return new Response(null, { status: 204, headers: buildSecurityHeaders(origin, true) });
     }
 
-    if (url.pathname.startsWith('/api/') && url.pathname !== '/api/v1/callbacks/media-worker') {
+    if (
+      url.pathname.startsWith('/api/') &&
+      url.pathname !== '/api/v1/callbacks/media-worker' &&
+      url.pathname !== '/api/v1/internal/r2-stream'
+    ) {
       const csrfCheck = verifyMutationCsrfGuard({
         method: request.method,
         originHeader: origin,
@@ -1153,6 +1201,117 @@ async function handleWorkerFetch(
       if (!csrfCheck.allowed) {
         return jsonResponse({ error: csrfCheck.reason || 'Permintaan lintas-situs ditolak.' }, 403, origin);
       }
+    }
+
+    // ── Internal Signed HMAC R2 Streaming Endpoint for All 4 Containers (CF & Azure) ──
+    if (url.pathname === '/api/v1/internal/r2-stream') {
+      const jobId = (url.searchParams.get('jobId') || '').trim();
+      const rawKey = (url.searchParams.get('key') || '').trim();
+      const mode = url.searchParams.get('mode') === 'write' ? 'write' : 'read';
+      const expSec = Number(url.searchParams.get('exp') || '0');
+      const sig = url.searchParams.get('sig') || '';
+      const safeKey = sanitizeR2ObjectKey(rawKey);
+      if (!safeKey || !env.CONVERT_TEMP_R2) {
+        return jsonResponse({ error: 'Invalid or unavailable R2 stream key.' }, 400, origin);
+      }
+      const validSig = await verifyInternalR2StreamParams({
+        jobId,
+        r2Key: safeKey,
+        mode,
+        expiresAtEpochSec: expSec,
+        signature: sig,
+        secret: resolveInternalHmacSecret(env),
+      });
+      if (!validSig) {
+        return jsonResponse({ error: 'Unauthorized or expired R2 stream signature.' }, 401, origin);
+      }
+
+      if (mode === 'read' && request.method === 'GET') {
+        const obj = await env.CONVERT_TEMP_R2.get(safeKey);
+        if (!obj) {
+          return jsonResponse({ error: 'R2 input object not found.' }, 404, origin);
+        }
+        const headers = buildSecurityHeaders(origin, true);
+        headers.set('Content-Type', 'application/octet-stream');
+        headers.set('Content-Length', String(obj.size));
+        headers.set('Cache-Control', 'private, no-store');
+        const payload = obj.body ?? (await obj.arrayBuffer());
+        return new Response(payload, { status: 200, headers });
+      }
+
+      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const expiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
+
+      if (mode === 'write' && request.method === 'PUT') {
+        const action = url.searchParams.get('action') || 'single';
+        if (action === 'part') {
+          const uploadId = (url.searchParams.get('uploadId') || '').trim();
+          const partNumber = Number(url.searchParams.get('partNumber') || '0');
+          if (!uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+            return jsonResponse({ error: 'Invalid multipart write part parameters.' }, 400, origin);
+          }
+          if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
+            const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
+            const partBody = (request.body as ReadableStream<Uint8Array> | null) ?? (await request.arrayBuffer());
+            const uploadedPart = await mp.uploadPart(partNumber, partBody);
+            return jsonResponse({ ok: true, partNumber: uploadedPart.partNumber, etag: uploadedPart.etag }, 200, origin);
+          }
+          const rawBytes = new Uint8Array(await request.arrayBuffer());
+          const fallbackPartKey = `temp/mp-out/${uploadId}/${String(partNumber).padStart(5, '0')}`;
+          await env.CONVERT_TEMP_R2.put(fallbackPartKey, rawBytes);
+          return jsonResponse({ ok: true, partNumber, etag: `etag-part-${partNumber}` }, 200, origin);
+        }
+
+        const streamBody = (request.body as ReadableStream<Uint8Array> | null) ?? (await request.arrayBuffer());
+        await env.CONVERT_TEMP_R2.put(safeKey, streamBody, {
+          customMetadata: { jobId, expiresAt },
+        });
+        return jsonResponse({ ok: true, r2Key: safeKey }, 200, origin);
+      }
+
+      if (mode === 'write' && request.method === 'POST') {
+        const action = url.searchParams.get('action') || '';
+        if (action === 'init') {
+          if (env.CONVERT_TEMP_R2.createMultipartUpload) {
+            const mp = await env.CONVERT_TEMP_R2.createMultipartUpload(safeKey, {
+              customMetadata: { jobId, expiresAt },
+            });
+            return jsonResponse({ ok: true, uploadId: mp.uploadId, key: safeKey }, 200, origin);
+          }
+          const fallbackId = `mpout_${crypto.randomUUID().replace(/-/g, '')}`;
+          return jsonResponse({ ok: true, uploadId: fallbackId, key: safeKey }, 200, origin);
+        }
+
+        if (action === 'complete') {
+          const parsed = await readJsonBody<{ uploadId?: string; parts?: UploadedMultipartPart[] }>(request, 524_288);
+          if (!parsed.ok || !parsed.data.uploadId || !Array.isArray(parsed.data.parts)) {
+            return jsonResponse({ error: 'Invalid multipart complete payload.' }, 400, origin);
+          }
+          const { uploadId, parts } = parsed.data;
+          if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
+            const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
+            await mp.complete(parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) })));
+            return jsonResponse({ ok: true, r2Key: safeKey }, 200, origin);
+          }
+          return jsonResponse({ ok: true, r2Key: safeKey }, 200, origin);
+        }
+
+        if (action === 'abort') {
+          const parsed = await readJsonBody<{ uploadId?: string }>(request, 65_536);
+          const uploadId = parsed.ok && parsed.data.uploadId ? parsed.data.uploadId : url.searchParams.get('uploadId') || '';
+          if (uploadId && env.CONVERT_TEMP_R2.resumeMultipartUpload) {
+            try {
+              const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
+              await mp.abort();
+            } catch {
+              // ignore already aborted
+            }
+          }
+          return jsonResponse({ ok: true, aborted: true }, 200, origin);
+        }
+      }
+
+      return jsonResponse({ error: 'Unsupported R2 stream method.' }, 405, origin);
     }
 
     if (url.pathname === '/api/icon') {
@@ -1647,14 +1806,376 @@ async function handleWorkerFetch(
       }
 
       await env.CONVERT_DB.prepare('DELETE FROM conversion_jobs WHERE id = ?').bind(jobId).run();
-      if (job.r2OutputKey && env.CONVERT_TEMP_R2?.delete) {
-        try {
-          await env.CONVERT_TEMP_R2.delete(job.r2OutputKey);
-        } catch {
-          // Best-effort temp cleanup
+      if (env.CONVERT_TEMP_R2?.delete) {
+        const keysToDelete = [job.r2InputKey, job.r2OutputKey].filter((k): k is string => Boolean(k));
+        if (keysToDelete.length > 0) {
+          try {
+            await env.CONVERT_TEMP_R2.delete(keysToDelete);
+          } catch {
+            // Best-effort temp cleanup
+          }
         }
       }
       return jsonResponse({ deleted: true, id: jobId }, 200, origin);
+    }
+
+    // ── Cancel In-Queue or Processing Job & Clean Up R2 Input ────────────
+    const cancelJobMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})\/cancel$/);
+    if (cancelJobMatch && request.method === 'POST') {
+      const jobId = cancelJobMatch[1];
+      await ensureD1Schema(env.CONVERT_DB);
+      const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jobId).first();
+      if (!row) {
+        return jsonResponse({ ok: true, cancelled: true, id: jobId }, 200, origin);
+      }
+      const job = mapDbRowToJob(row);
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+      if (!canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+        return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
+      }
+
+      await env.CONVERT_DB.prepare(
+        'UPDATE conversion_jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ?'
+      )
+        .bind('failed', 'Dibatalkan oleh pengguna.', new Date().toISOString(), jobId)
+        .run();
+
+      if (env.JOB_TRACKER_DO && job.poolKey) {
+        try {
+          const trackerStub = env.JOB_TRACKER_DO.get(env.JOB_TRACKER_DO.idFromName('global-pool-coordinator'));
+          await trackerStub.fetch('http://do/pool/release', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jobId,
+              poolKey: job.poolKey,
+              durationMs: 500,
+            }),
+          });
+        } catch {
+          // Best-effort DO slot release
+        }
+      }
+
+      if (env.CONVERT_TEMP_R2?.delete) {
+        const keysToDelete = [job.r2InputKey, job.r2OutputKey].filter((k): k is string => Boolean(k));
+        if (keysToDelete.length > 0) {
+          try {
+            await env.CONVERT_TEMP_R2.delete(keysToDelete);
+          } catch {
+            // Best-effort R2 cleanup
+          }
+        }
+      }
+
+      console.info('[VZObservability] Job cancelled and temporary R2 objects purged', { jobId, r2InputKey: job.r2InputKey });
+      return jsonResponse({ ok: true, cancelled: true, id: jobId }, 200, origin);
+    }
+
+    // ── R2 Multipart Chunked Upload (Supports Large Files up to 768 MB + Immediate Abort Cleanup) ──
+    if (url.pathname === '/api/v1/upload/multipart/init' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(env.CONVERT_KV, `mpinit:${getClientIp(request)}`, 45, 60);
+      if (!allowedRate) {
+        return jsonResponse({ error: 'Batas antrean unggahan sementara tercapai (rate limit).' }, 429, origin);
+      }
+      const parsed = await readJsonBody<Record<string, unknown>>(request, 65_536);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const src = normalizeExtension(String(body.sourceFormat || ''));
+      const tgt = normalizeExtension(String(body.targetFormat || ''));
+      if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
+        return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
+      }
+      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
+        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: env.AUTH0_AUDIENCE,
+        adminEmails: env.ADMIN_EMAILS,
+        allowLocalDevFallback: false,
+      });
+
+      const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
+      const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+      const mimeType = String(body.mimeType || 'application/octet-stream').trim().slice(0, 120);
+
+      const policy = resolveQuotaPolicy({
+        MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
+        MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
+        MAX_MB_ARCHIVE_SSO: env.MAX_MB_ARCHIVE_SSO,
+        MAX_MB_MEDIA_SSO: env.MAX_MB_MEDIA_SSO,
+        GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
+      });
+      const quotaCheck = validateFileAgainstQuota(inputFileName, inputBytes, session.isAuthenticated, policy);
+      if (!quotaCheck.allowed) {
+        return jsonResponse({ error: quotaCheck.reasonId }, 413, origin);
+      }
+      if (!env.CONVERT_TEMP_R2) {
+        return jsonResponse({ error: 'Penyimpanan sementara R2 belum tersedia.' }, 503, origin);
+      }
+
+      const jobId = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const r2InputKey = buildSafeTempR2InputKey(jobId, inputFileName, src);
+      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const expiresAtIso = new Date(Date.now() + retentionSeconds * 1000).toISOString();
+
+      let uploadId = '';
+      if (env.CONVERT_TEMP_R2.createMultipartUpload) {
+        const mp = await env.CONVERT_TEMP_R2.createMultipartUpload(r2InputKey, {
+          httpMetadata: { contentType: mimeType },
+          customMetadata: {
+            jobId,
+            sourceFormat: src,
+            targetFormat: tgt,
+            expiresAt: expiresAtIso,
+          },
+        });
+        uploadId = mp.uploadId;
+      } else {
+        uploadId = `mp_${crypto.randomUUID().replace(/-/g, '')}`;
+      }
+
+      const expiresAtEpochSec = Math.floor(Date.now() / 1000) + 7200; // 2h upload window
+      const uploadToken = await createSignedUploadSessionToken({
+        jobId,
+        uploadId,
+        r2InputKey,
+        inputBytes,
+        expiresAtEpochSec,
+        secret: resolveInternalHmacSecret(env),
+      });
+
+      console.info('[VZObservability] R2 Multipart upload initialized', {
+        jobId,
+        uploadId,
+        r2InputKey,
+        inputBytes,
+        actor: session.email || 'guest',
+      });
+
+      return jsonResponse(
+        {
+          ok: true,
+          jobId,
+          uploadId,
+          r2InputKey,
+          uploadToken,
+          chunkSizeBytes: DEFAULT_MULTIPART_CHUNK_BYTES,
+        },
+        200,
+        origin
+      );
+    }
+
+    if (url.pathname === '/api/v1/upload/multipart/part' && request.method === 'PUT') {
+      const jobId = (url.searchParams.get('jobId') || '').trim();
+      const uploadId = (url.searchParams.get('uploadId') || '').trim();
+      const rawKey = (url.searchParams.get('r2InputKey') || '').trim();
+      const partNumber = Number(url.searchParams.get('partNumber') || '0');
+      const inputBytes = Number(url.searchParams.get('inputBytes') || '0');
+      const uploadToken = (url.searchParams.get('uploadToken') || '').trim();
+
+      const safeKey = sanitizeR2ObjectKey(rawKey);
+      if (
+        !jobId ||
+        !uploadId ||
+        !safeKey ||
+        !Number.isInteger(partNumber) ||
+        partNumber < 1 ||
+        partNumber > 10_000 ||
+        !env.CONVERT_TEMP_R2
+      ) {
+        return jsonResponse({ error: 'Parameter bagian unggahan multipart tidak valid.' }, 400, origin);
+      }
+
+      const validToken = await verifySignedUploadSessionToken({
+        token: uploadToken,
+        jobId,
+        uploadId,
+        r2InputKey: safeKey,
+        inputBytes,
+        secret: resolveInternalHmacSecret(env),
+      });
+      if (!validToken) {
+        return jsonResponse({ error: 'Sesi unggahan tidak valid atau sudah kedaluwarsa.' }, 401, origin);
+      }
+
+      const contentLength = Number(request.headers.get('Content-Length') || '0');
+      if (Number.isFinite(contentLength) && contentLength > 32 * 1024 * 1024) {
+        return jsonResponse({ error: 'Ukuran potongan melebihi batas per-bagian (32 MB).' }, 413, origin);
+      }
+
+      if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
+        const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
+        const bodyStream = (request.body as ReadableStream<Uint8Array> | null) ?? (await request.arrayBuffer());
+        const partRes = await mp.uploadPart(partNumber, bodyStream);
+        return jsonResponse({ ok: true, partNumber: partRes.partNumber, etag: partRes.etag }, 200, origin);
+      }
+
+      const chunkBytes = new Uint8Array(await request.arrayBuffer());
+      const fallbackPartKey = `temp/mp-in/${uploadId}/${String(partNumber).padStart(5, '0')}`;
+      await env.CONVERT_TEMP_R2.put(fallbackPartKey, chunkBytes);
+      return jsonResponse({ ok: true, partNumber, etag: `etag-${partNumber}` }, 200, origin);
+    }
+
+    if (url.pathname === '/api/v1/upload/multipart/complete' && request.method === 'POST') {
+      const parsed = await readJsonBody<Record<string, unknown>>(request, 524_288);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const jobId = String(body.jobId || '').trim();
+      const uploadId = String(body.uploadId || '').trim();
+      const rawKey = String(body.r2InputKey || '').trim();
+      const uploadToken = String(body.uploadToken || '').trim();
+      const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+      const safeKey = sanitizeR2ObjectKey(rawKey);
+      const parts = Array.isArray(body.parts) ? (body.parts as UploadedMultipartPart[]) : [];
+
+      if (!jobId || !uploadId || !safeKey || parts.length === 0 || !env.CONVERT_TEMP_R2) {
+        return jsonResponse({ error: 'Data penyelesaian multipart tidak lengkap.' }, 400, origin);
+      }
+
+      const validToken = await verifySignedUploadSessionToken({
+        token: uploadToken,
+        jobId,
+        uploadId,
+        r2InputKey: safeKey,
+        inputBytes,
+        secret: resolveInternalHmacSecret(env),
+      });
+      if (!validToken) {
+        return jsonResponse({ error: 'Token sesi unggahan tidak valid atau kedaluwarsa.' }, 401, origin);
+      }
+
+      const src = normalizeExtension(String(body.sourceFormat || ''));
+      const tgt = normalizeExtension(String(body.targetFormat || ''));
+      if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
+        return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
+      }
+
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+
+      if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
+        const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
+        const normalizedParts = parts
+          .map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag || '') }))
+          .sort((a, b) => a.partNumber - b.partNumber);
+        await mp.complete(normalizedParts);
+      }
+
+      const sourceAppRaw = String(body.sourceApp || 'portal') as EcosystemSourceApp;
+      const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(sourceAppRaw) ? sourceAppRaw : 'portal';
+      const ocrEnabled = Boolean(body.ocrEnabled);
+      const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+      const ocrLanguage: OcrLanguageCode | null = ocrEnabled
+        ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+          ? rawOcrLang
+          : 'ind+eng'
+        : null;
+      const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
+      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+
+      const job = await enqueueConversionJobRecord(env, {
+        jobIdOverride: jobId,
+        sourceApp,
+        actorEmail: session.email,
+        inputFileName,
+        sourceFormat: src,
+        targetFormat: tgt,
+        inputBytes,
+        ocrEnabled,
+        ocrLanguage,
+        r2InputKey: safeKey,
+        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`,
+      });
+
+      console.info('[VZObservability] R2 Multipart upload completed and job enqueued', {
+        jobId,
+        uploadId,
+        partsCount: parts.length,
+        inputBytes,
+        poolKey: job.poolKey,
+      });
+
+      const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
+      return jsonResponse({ job: safeJob }, 202, origin);
+    }
+
+    if (url.pathname === '/api/v1/upload/multipart/abort' && request.method === 'POST') {
+      const parsed = await readJsonBody<Record<string, unknown>>(request, 65_536);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const jobId = String(body.jobId || '').trim();
+      const uploadId = String(body.uploadId || '').trim();
+      const rawKey = String(body.r2InputKey || '').trim();
+      const uploadToken = String(body.uploadToken || '').trim();
+      const inputBytes = Math.max(0, Number(body.inputBytes || 0));
+      const safeKey = sanitizeR2ObjectKey(rawKey);
+
+      if (!jobId || !uploadId || !safeKey || !env.CONVERT_TEMP_R2) {
+        return jsonResponse({ ok: true, aborted: false }, 200, origin);
+      }
+
+      const validToken = await verifySignedUploadSessionToken({
+        token: uploadToken,
+        jobId,
+        uploadId,
+        r2InputKey: safeKey,
+        inputBytes,
+        secret: resolveInternalHmacSecret(env),
+      });
+      if (!validToken) {
+        return jsonResponse({ error: 'Token sesi pembatalan tidak valid.' }, 401, origin);
+      }
+
+      if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
+        try {
+          const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
+          await mp.abort();
+        } catch {
+          // Already aborted or completed
+        }
+      }
+      if (env.CONVERT_TEMP_R2.delete) {
+        try {
+          await env.CONVERT_TEMP_R2.delete(safeKey);
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+
+      console.info('[VZObservability] R2 Multipart upload aborted and parts purged', {
+        jobId,
+        uploadId,
+        r2InputKey: safeKey,
+      });
+
+      return jsonResponse({ ok: true, aborted: true, jobId, uploadId }, 200, origin);
     }
 
     // ── Record Client-Side Local Conversion Metadata ─────────────────────
@@ -2615,21 +3136,61 @@ export default {
             }
           }
 
+          // Check if the user cancelled the job before executing inside the container
+          const currentRow = await env.CONVERT_DB.prepare('SELECT status, notes FROM conversion_jobs WHERE id = ?')
+            .bind(job.jobId)
+            .first<{ status?: string; notes?: string }>();
+          if (currentRow && currentRow.status === 'failed' && String(currentRow.notes || '').includes('Dibatalkan')) {
+            msg.ack();
+            return;
+          }
+
           await env.CONVERT_DB.prepare(
             'UPDATE conversion_jobs SET status = ?, assigned_slot = ?, updated_at = ? WHERE id = ?'
           )
             .bind('processing', leasedSlotIndex, new Date().toISOString(), job.jobId)
             .run();
 
-          // Pre-load input object from R2 when available so containers run synchronously and return/upload output before sleep
+          // Prepare R2 input & output streaming URLs for all 4 containers (both Cloudflare Containers & Azure Container Apps).
+          // Inline base64 is only used for small files (<= 16 MiB); large files (up to 768 MiB) stream directly via HMAC R2 URLs.
           let base64Input: string | undefined;
           let safeInputKey: string | null = null;
+          const safeOutputKey =
+            sanitizeR2ObjectKey(
+              job.r2OutputKey || buildSafeTempR2OutputKey(job.jobId, job.inputFileName, job.targetFormat)
+            ) || buildSafeTempR2OutputKey(job.jobId, job.inputFileName, job.targetFormat);
+          job.r2OutputKey = safeOutputKey;
+          let inputStreamUrl: string | undefined;
+          let outputStreamUrl: string | undefined;
+
           if (job.r2InputKey && env.CONVERT_TEMP_R2) {
             safeInputKey = sanitizeR2ObjectKey(job.r2InputKey);
             if (safeInputKey) {
-              const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
-              if (obj && obj.size > 0 && obj.size <= 64 * 1024 * 1024) {
-                base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+              const signedUrls = await buildSignedContainerR2StreamUrls({
+                baseOrigin: env.APP_URL || 'https://convert.vz.gay',
+                jobId: job.jobId,
+                r2InputKey: safeInputKey,
+                r2OutputKey: safeOutputKey,
+                secret: resolveInternalHmacSecret(env),
+              });
+              inputStreamUrl = signedUrls.inputStreamUrl;
+              outputStreamUrl = signedUrls.outputStreamUrl;
+
+              const knownBytes = typeof job.inputBytes === 'number' && job.inputBytes > 0 ? job.inputBytes : 0;
+              if (knownBytes > 0 && knownBytes <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
+                if (obj && obj.size > 0 && obj.size <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                  base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+                }
+              } else if (knownBytes === 0) {
+                const headMeta = env.CONVERT_TEMP_R2.head ? await env.CONVERT_TEMP_R2.head(safeInputKey) : null;
+                const actualSize = headMeta?.size ?? 0;
+                if (actualSize > 0 && actualSize <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                  const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
+                  if (obj && obj.size > 0 && obj.size <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                    base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+                  }
+                }
               }
             }
           }
@@ -2678,6 +3239,8 @@ export default {
                     secret: env.MEDIA_WORKER_SECRET,
                     job,
                     base64Input,
+                    inputStreamUrl,
+                    outputStreamUrl,
                     appUrl: env.APP_URL,
                     timeoutMs,
                   });
@@ -2710,9 +3273,11 @@ export default {
                   body: JSON.stringify({
                     ...job,
                     ...(base64Input ? { base64Input } : {}),
+                    ...(inputStreamUrl ? { inputStreamUrl, presignedInputUrl: inputStreamUrl } : {}),
+                    ...(outputStreamUrl ? { outputStreamUrl, presignedOutputUrl: outputStreamUrl } : {}),
                     syncResponse: true,
                   }),
-                  signal: AbortSignal.timeout(Math.max(timeoutMs, 120_000)),
+                  signal: AbortSignal.timeout(Math.max(timeoutMs, 180_000)),
                 });
                 if (!cfRes.ok) {
                   throw new Error(`CF MediaFfmpegContainer (${mediaPoolName}) HTTP ${cfRes.status}`);
@@ -2801,6 +3366,8 @@ export default {
                 body: JSON.stringify({
                   ...job,
                   ...(base64Input ? { base64Input } : {}),
+                  ...(inputStreamUrl ? { inputStreamUrl, presignedInputUrl: inputStreamUrl } : {}),
+                  ...(outputStreamUrl ? { outputStreamUrl, presignedOutputUrl: outputStreamUrl } : {}),
                 }),
               });
               if (!containerRes.ok) {
@@ -2828,6 +3395,8 @@ export default {
                   secret: env.MEDIA_WORKER_SECRET,
                   job,
                   base64Input,
+                  inputStreamUrl,
+                  outputStreamUrl,
                   appUrl: env.APP_URL,
                   timeoutMs,
                 });
@@ -2851,6 +3420,8 @@ export default {
                     secret: env.MEDIA_WORKER_SECRET,
                     job,
                     base64Input,
+                    inputStreamUrl,
+                    outputStreamUrl,
                     appUrl: env.APP_URL,
                     timeoutMs,
                   });
@@ -2919,6 +3490,8 @@ export default {
                 body: JSON.stringify({
                   ...job,
                   ...(base64Input ? { base64Input } : {}),
+                  ...(inputStreamUrl ? { inputStreamUrl, presignedInputUrl: inputStreamUrl } : {}),
+                  ...(outputStreamUrl ? { outputStreamUrl, presignedOutputUrl: outputStreamUrl } : {}),
                 }),
               });
               if (!nicheRes.ok) {
@@ -2941,6 +3514,8 @@ export default {
                   secret: env.MEDIA_WORKER_SECRET,
                   job,
                   base64Input,
+                  inputStreamUrl,
+                  outputStreamUrl,
                   appUrl: env.APP_URL,
                   timeoutMs,
                 });
@@ -2964,6 +3539,8 @@ export default {
                     secret: env.MEDIA_WORKER_SECRET,
                     job,
                     base64Input,
+                    inputStreamUrl,
+                    outputStreamUrl,
                     appUrl: env.APP_URL,
                     timeoutMs,
                   });

@@ -748,3 +748,95 @@ export async function parseEpubToMarkdown(bytes: Uint8Array): Promise<string> {
   return parts.join('\n\n---\n\n');
 }
 
+/**
+ * Builds a valid EPUB 3.0 archive (.epub) from Markdown text, ready for e-readers and VZ Library.
+ */
+export async function buildEpubBytes(
+  markdown: string,
+  title = 'VZ Convert Document',
+  author = 'VZ Convert (convert.vz.gay)'
+): Promise<Uint8Array> {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`
+  );
+
+  const renderedBody = (marked.parse(markdown, { async: false }) as string)
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<(br|hr|img)\b([^>]*?)(?<!\/)>/gi, '<$1$2 />');
+
+  const safeTitle = escapeXml(title);
+  const safeAuthor = escapeXml(author);
+  const modifiedIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const bookId = `urn:vzconvert:${Date.now()}`;
+
+  zip.file(
+    'OEBPS/content.opf',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">${escapeXml(bookId)}</dc:identifier>
+    <dc:title>${safeTitle}</dc:title>
+    <dc:creator>${safeAuthor}</dc:creator>
+    <dc:language>id</dc:language>
+    <meta property="dcterms:modified">${modifiedIso}</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="chapter1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="chapter1"/>
+  </spine>
+</package>`
+  );
+
+  zip.file(
+    'OEBPS/nav.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="id">
+<head><meta charset="utf-8" /><title>${safeTitle}</title></head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>${safeTitle}</h1>
+    <ol><li><a href="chapter1.xhtml">${safeTitle}</a></li></ol>
+  </nav>
+</body>
+</html>`
+  );
+
+  zip.file(
+    'OEBPS/chapter1.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="id">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <style>
+    body { font-family: Georgia, serif; line-height: 1.65; color: #0f172a; margin: 1.5em; }
+    h1, h2, h3 { font-family: sans-serif; color: #0f172a; }
+    pre, code { font-family: monospace; background: #f8fafc; }
+    table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+    th, td { border: 1px solid #cbd5e1; padding: 6px 8px; }
+  </style>
+</head>
+<body>
+${renderedBody}
+</body>
+</html>`
+  );
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+

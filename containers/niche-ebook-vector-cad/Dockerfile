@@ -104,14 +104,18 @@ RUN cat <<'EOF' > /app/server.mjs
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 const PORT = Number(process.env.PORT || 8083);
 const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
 const SHARED_SECRET = process.env.CONTAINER_SHARED_SECRET || process.env.MEDIA_WORKER_SECRET || '';
 const MAX_BODY_BYTES = 48 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 20 * 1024 * 1024;
 
 const CAD_EXTS = new Set(['dwg', 'dxf', 'dgn']);
 const NICHE_VECTOR_EXTS = new Set(['cdr', 'vsd', 'ai', 'cgm', 'emf', 'wmf', 'sk', 'sk1', 'svg', 'svgz']);
@@ -131,9 +135,91 @@ function isAllowedR2PresignedUrl(raw) {
   try {
     const u = new URL(raw);
     if (u.protocol !== 'https:' || u.username || u.password) return false;
-    return u.hostname.toLowerCase().endsWith('.r2.cloudflarestorage.com');
+    const host = u.hostname.toLowerCase();
+    if (host.endsWith('.r2.cloudflarestorage.com')) return true;
+    if ((host === 'vz.gay' || host.endsWith('.vz.gay')) && u.pathname === '/api/v1/internal/r2-stream') return true;
+    return false;
   } catch {
     return false;
+  }
+}
+
+async function downloadInputStreamToFile(streamUrl, inputPath) {
+  if (!isAllowedR2PresignedUrl(streamUrl)) {
+    throw new Error('Blocked untrusted inputStreamUrl host');
+  }
+  const resp = await fetch(streamUrl, { redirect: 'error' });
+  if (!resp.ok) throw new Error(`Failed downloading input from R2: HTTP ${resp.status}`);
+  if (resp.body) {
+    await pipeline(Readable.fromWeb(resp.body), createWriteStream(inputPath));
+  } else {
+    await fs.writeFile(inputPath, Buffer.from(await resp.arrayBuffer()));
+  }
+}
+
+async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes) {
+  if (!isAllowedR2PresignedUrl(outputUrl)) {
+    throw new Error('Blocked untrusted outputStreamUrl host');
+  }
+  const parsedUrl = new URL(outputUrl);
+  const isInternalWorkerStream = parsedUrl.pathname === '/api/v1/internal/r2-stream';
+
+  if (outputBytes <= STREAM_CHUNK_BYTES || !isInternalWorkerStream) {
+    const outBuf = await fs.readFile(outputPath);
+    const putRes = await fetch(outputUrl, { method: 'PUT', body: outBuf, redirect: 'error' });
+    if (!putRes.ok) throw new Error(`R2 output upload failed: HTTP ${putRes.status}`);
+    return;
+  }
+
+  const initUrl = new URL(outputUrl);
+  initUrl.searchParams.set('action', 'init');
+  const initRes = await fetch(initUrl.toString(), { method: 'POST', redirect: 'error' });
+  if (!initRes.ok) throw new Error(`Failed initializing R2 output multipart: HTTP ${initRes.status}`);
+  const initJson = await initRes.json();
+  const uploadId = initJson.uploadId;
+  if (!uploadId) throw new Error('Missing uploadId from R2 output multipart init');
+
+  const fh = await fs.open(outputPath, 'r');
+  const parts = [];
+  try {
+    let offset = 0;
+    let partNumber = 1;
+    while (offset < outputBytes) {
+      const len = Math.min(STREAM_CHUNK_BYTES, outputBytes - offset);
+      const buf = Buffer.allocUnsafe(len);
+      const { bytesRead } = await fh.read(buf, 0, len, offset);
+      const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+
+      const partUrl = new URL(outputUrl);
+      partUrl.searchParams.set('action', 'part');
+      partUrl.searchParams.set('uploadId', uploadId);
+      partUrl.searchParams.set('partNumber', String(partNumber));
+
+      const partRes = await fetch(partUrl.toString(), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: slice,
+        redirect: 'error',
+      });
+      if (!partRes.ok) throw new Error(`R2 output multipart part #${partNumber} failed: HTTP ${partRes.status}`);
+      const partJson = await partRes.json();
+      parts.push({ partNumber, etag: partJson.etag || `etag-${partNumber}` });
+
+      offset += bytesRead;
+      partNumber++;
+    }
+
+    const completeUrl = new URL(outputUrl);
+    completeUrl.searchParams.set('action', 'complete');
+    const completeRes = await fetch(completeUrl.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId, parts }),
+      redirect: 'error',
+    });
+    if (!completeRes.ok) throw new Error(`R2 output multipart complete failed: HTTP ${completeRes.status}`);
+  } finally {
+    await fh.close();
   }
 }
 
@@ -216,11 +302,21 @@ const server = http.createServer(async (req, res) => {
       let outputBase64 = null;
       let outputBytes = 0;
 
-      if (payload.base64Input && payload.inputFileName) {
+      const resolvedInputUrl = payload.inputStreamUrl || payload.presignedInputUrl;
+      const resolvedOutputUrl = payload.outputStreamUrl || payload.presignedOutputUrl;
+
+      if ((payload.base64Input || resolvedInputUrl) && payload.inputFileName) {
         const safeName = (path.basename(String(payload.inputFileName)).replace(/[^a-zA-Z0-9._-]/g, '_') || 'input.bin').replace(/^\.+/, '');
         const inputPath = assertConfinedPath(workDir, path.join(workDir, safeName));
         let outputPath = assertConfinedPath(workDir, path.join(workDir, `output.${dstExt}`));
-        await fs.writeFile(inputPath, Buffer.from(String(payload.base64Input), 'base64'));
+
+        if (resolvedInputUrl && !payload.base64Input) {
+          await downloadInputStreamToFile(resolvedInputUrl, inputPath);
+        } else if (payload.base64Input) {
+          await fs.writeFile(inputPath, Buffer.from(String(payload.base64Input), 'base64'));
+        } else if (resolvedInputUrl) {
+          await downloadInputStreamToFile(resolvedInputUrl, inputPath);
+        }
 
         if (srcExt === 'dwg') {
           if (dstExt === 'dxf') {
@@ -253,16 +349,13 @@ const server = http.createServer(async (req, res) => {
           await runCmd('ebook-convert', [inputPath, outputPath]);
         }
 
-        const outBuf = await fs.readFile(outputPath);
-        outputBytes = outBuf.byteLength;
-        if (payload.presignedOutputUrl) {
-          if (!isAllowedR2PresignedUrl(payload.presignedOutputUrl)) {
-            throw new Error('Blocked untrusted presignedOutputUrl host');
-          }
-          const putRes = await fetch(payload.presignedOutputUrl, { method: 'PUT', body: outBuf, redirect: 'error' });
-          if (!putRes.ok) throw new Error(`R2 output upload failed: HTTP ${putRes.status}`);
+        const stat = await fs.stat(outputPath);
+        outputBytes = stat.size;
+        if (resolvedOutputUrl) {
+          await uploadOutputFileToR2Stream(resolvedOutputUrl, outputPath, outputBytes);
           uploadedToR2 = true;
         } else {
+          const outBuf = await fs.readFile(outputPath);
           outputBase64 = outBuf.toString('base64');
         }
       }

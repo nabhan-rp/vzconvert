@@ -182,13 +182,29 @@ export interface QueueStatusResponse {
   jobs: Record<string, JobQueueTelemetry>;
 }
 
+export type QueueLifecyclePhase =
+  | 'ready'
+  | 'uploading'
+  | 'upload_failed'
+  | 'queued'
+  | 'processing'
+  | 'process_failed'
+  | 'uploading_cdn'
+  | 'cdn_failed'
+  | 'completed'
+  | 'cancelled';
+
 export interface ConversionQueueItem {
   id: string;
   file: File;
   sourceExt: string;
   targetExt: string;
   status: 'ready' | 'converting' | 'completed' | 'offloaded' | 'error';
+  lifecyclePhase?: QueueLifecyclePhase;
   progress: number;
+  uploadedBytes?: number;
+  totalUploadBytes?: number;
+  uploadId?: string;
   tier: ExecutionTier;
   options: ConversionOptions;
   result?: ConversionResultPayload;
@@ -245,6 +261,8 @@ export interface VzPackageInspection {
   contentPreview: string;
   extractedMarkdown: string;
   extractedRows: string[][] | null;
+  extractedSvg?: string | null;
+  contentSha256Verified?: boolean | null;
 }
 
 export interface AuthSessionUser {

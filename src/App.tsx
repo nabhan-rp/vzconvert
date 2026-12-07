@@ -61,6 +61,7 @@ import {
   isShareExpired,
 } from './utils/shareLinkConfig';
 import { parseApiJsonResponse } from './utils/apiResponse';
+import { uploadCloudJobWithProgressAndMultipart } from './utils/r2MultipartAndStream';
 import { PWAInstallGuideModal } from './components/PWAInstallGuideModal';
 import { isConversionPairSupportedOffline } from './utils/pwaDeviceCapabilities';
 import { usePwaInstallAndOffline } from './utils/usePwaInstallAndOffline';
@@ -153,6 +154,7 @@ export default function App() {
   const [shareRevoking, setShareRevoking] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeUploadControllersRef = useRef<Map<string, AbortController>>(new Map());
 
   // Sync dark mode class & checksum-verified vz_theme localStorage
   useEffect(() => {
@@ -516,7 +518,10 @@ export default function App() {
           sourceExt,
           targetExt: preferred,
           status: 'ready',
+          lifecyclePhase: 'ready',
           progress: 0,
+          uploadedBytes: 0,
+          totalUploadBytes: file.size,
           tier: resolveExecutionTier(sourceExt, preferred, file.size),
           options: {
             quality: 88,
@@ -542,6 +547,8 @@ export default function App() {
           ...item,
           targetExt,
           status: 'ready',
+          lifecyclePhase: 'ready',
+          uploadedBytes: 0,
           result: undefined,
           error: undefined,
           tier: resolveExecutionTier(
@@ -571,6 +578,8 @@ export default function App() {
               ...item,
               targetExt,
               status: 'ready',
+              lifecyclePhase: 'ready',
+              uploadedBytes: 0,
               result: undefined,
               error: undefined,
               tier: resolveExecutionTier(item.sourceExt, targetExt, item.file.size),
@@ -599,9 +608,68 @@ export default function App() {
     );
   }, []);
 
-  const handleRemoveItem = useCallback((id: string) => {
-    setQueue((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const cancelActiveJobOnServer = useCallback(
+    async (remoteJobId?: string) => {
+      if (!remoteJobId) return;
+      try {
+        await fetch(`/api/v1/convert/jobs/${encodeURIComponent(remoteJobId)}/cancel`, {
+          method: 'POST',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
+        });
+      } catch {
+        // Best-effort cancellation
+      }
+    },
+    [authBearerToken]
+  );
+
+  const handleCancelItem = useCallback(
+    (id: string) => {
+      const activeCtrl = activeUploadControllersRef.current.get(id);
+      if (activeCtrl) {
+        activeCtrl.abort();
+        activeUploadControllersRef.current.delete(id);
+      }
+      const targetItem = queue.find((item) => item.id === id);
+      if (targetItem?.remoteJobId) {
+        void cancelActiveJobOnServer(targetItem.remoteJobId);
+      }
+      setQueue((prev) =>
+        prev.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                status: 'ready',
+                lifecyclePhase: 'cancelled',
+                progress: 0,
+                uploadedBytes: 0,
+                error: undefined,
+              }
+            : item
+        )
+      );
+    },
+    [queue, cancelActiveJobOnServer]
+  );
+
+  const handleRemoveItem = useCallback(
+    (id: string) => {
+      const activeCtrl = activeUploadControllersRef.current.get(id);
+      if (activeCtrl) {
+        activeCtrl.abort();
+        activeUploadControllersRef.current.delete(id);
+      }
+      const targetItem = queue.find((item) => item.id === id);
+      if (targetItem?.remoteJobId && targetItem.status === 'converting') {
+        void cancelActiveJobOnServer(targetItem.remoteJobId);
+      }
+      setQueue((prev) => prev.filter((item) => item.id !== id));
+    },
+    [queue, cancelActiveJobOnServer]
+  );
 
   const handleClearCompleted = useCallback(() => {
     setQueue((prev) => prev.filter((item) => item.status !== 'completed' && item.status !== 'offloaded'));
@@ -622,7 +690,9 @@ export default function App() {
           setPwaOfflineGateNotice(msg);
           setQueue((prev) =>
             prev.map((item) =>
-              item.id === id ? { ...item, status: 'error', progress: 0, error: msg } : item
+              item.id === id
+                ? { ...item, status: 'error', lifecyclePhase: 'process_failed', progress: 0, error: msg }
+                : item
             )
           );
           return;
@@ -636,7 +706,9 @@ export default function App() {
           setPwaOfflineGateNotice(gateMsg);
           setQueue((prev) =>
             prev.map((item) =>
-              item.id === id ? { ...item, status: 'error', progress: 0, error: gateMsg } : item
+              item.id === id
+                ? { ...item, status: 'error', lifecyclePhase: 'process_failed', progress: 0, error: gateMsg }
+                : item
             )
           );
           return;
@@ -652,12 +724,18 @@ export default function App() {
           const unsupportedMsg =
             pairCheck.reason?.[lang] ||
             (lang === 'id'
-              ? 'Pasangan format ini memerlukan container cloud (online).'
-              : 'This format pair requires a cloud container (online).');
+              ? 'Pasangan format ini memerlukan koneksi internet (online).'
+              : 'This format pair requires an internet connection (online).');
           setQueue((prev) =>
             prev.map((item) =>
               item.id === id
-                ? { ...item, status: 'error', progress: 0, error: unsupportedMsg }
+                ? {
+                    ...item,
+                    status: 'error',
+                    lifecyclePhase: 'process_failed',
+                    progress: 0,
+                    error: unsupportedMsg,
+                  }
                 : item
             )
           );
@@ -672,7 +750,9 @@ export default function App() {
               : `File size exceeds safe device memory limit while offline (${pwa.capabilities.hardware.recommendedOfflineMaxMb} MB on this device).`;
           setQueue((prev) =>
             prev.map((item) =>
-              item.id === id ? { ...item, status: 'error', progress: 0, error: limitMsg } : item
+              item.id === id
+                ? { ...item, status: 'error', lifecyclePhase: 'process_failed', progress: 0, error: limitMsg }
+                : item
             )
           );
           return;
@@ -681,11 +761,12 @@ export default function App() {
         setPwaOfflineGateNotice(null);
       }
 
-      setQueue((prev) =>
-        prev.map((item) =>
-          item.id === id ? { ...item, status: 'converting', progress: 35, error: undefined } : item
-        )
-      );
+      const prevCtrl = activeUploadControllersRef.current.get(id);
+      if (prevCtrl) {
+        prevCtrl.abort();
+      }
+      const abortController = new AbortController();
+      activeUploadControllersRef.current.set(id, abortController);
 
       const tier = resolveExecutionTier(
         targetItem.sourceExt,
@@ -693,131 +774,239 @@ export default function App() {
         targetItem.file.size,
         Boolean(targetItem.options.ocrEnabled)
       );
-      const runCloudContainerUpload = async () => {
-        const uploadForm = new FormData();
-        uploadForm.append('file', targetItem.file, targetItem.file.name);
-        uploadForm.append('sourceApp', 'portal');
-        uploadForm.append('inputFileName', targetItem.file.name);
-        uploadForm.append('sourceFormat', targetItem.sourceExt);
-        uploadForm.append('targetFormat', targetItem.targetExt);
-        uploadForm.append('inputBytes', String(targetItem.file.size));
-        uploadForm.append('ocrEnabled', String(Boolean(targetItem.options.ocrEnabled)));
-        uploadForm.append('ocrLanguage', targetItem.options.ocrLanguage || 'ind+eng');
 
+      const isAbortError = (err: unknown) =>
+        abortController.signal.aborted ||
+        (err instanceof Error && (err.name === 'AbortError' || /dibatalkan|abort/i.test(err.message)));
+
+      const runCloudContainerUpload = async () => {
         const startedCloudAt = performance.now();
-        const res = await fetch('/api/v1/convert/jobs', {
-          method: 'POST',
-          headers: {
-            'X-VZ-Source-App': 'portal',
-            'X-Requested-With': 'XMLHttpRequest',
-            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
-          },
-          body: uploadForm,
-        });
-        const parsed = await parseApiJsonResponse<{
-          job?: ServerConversionJob;
-          queueTelemetry?: JobQueueTelemetry;
-          error?: string;
-        }>(res, lang);
-        if (!parsed.ok || !parsed.data?.job) {
-          throw new Error(parsed.errorMessage || 'Gagal mengirim job ke antrean cloud.');
-        }
-        const createdJob = parsed.data.job;
-        const initialTelemetry = parsed.data.queueTelemetry;
+        let uploadCompleted = false;
+
         setQueue((prev) =>
           prev.map((item) =>
             item.id === id
               ? {
                   ...item,
-                  status: createdJob.status === 'queued' || createdJob.status === 'processing' ? 'converting' : 'offloaded',
-                  progress:
-                    createdJob.status === 'processing'
-                      ? 70
-                      : createdJob.status === 'queued'
-                        ? 45
-                        : 100,
-                  remoteJobId: createdJob.id,
-                  queueTelemetry: initialTelemetry ?? item.queueTelemetry,
+                  status: 'converting',
+                  lifecyclePhase: 'uploading',
+                  uploadedBytes: 0,
+                  totalUploadBytes: targetItem.file.size,
+                  progress: 1,
+                  error: undefined,
                 }
               : item
           )
         );
-        await Promise.all([fetchJobs(), fetchQueueStatus([createdJob.id])]);
 
-        if (createdJob.status === 'queued' || createdJob.status === 'processing') {
-          const authHeaders: Record<string, string> = authBearerToken
-            ? { Authorization: `Bearer ${authBearerToken}` }
-            : {};
-          let finishedJob: ServerConversionJob | null = null;
-          for (let attempt = 0; attempt < 45; attempt++) {
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-            const pollRes = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}`, {
-              headers: authHeaders,
-            });
-            const pollParsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
-              pollRes,
-              lang
-            );
-            if (!pollParsed.ok || !pollParsed.data?.job) {
-              continue;
-            }
-            const latest = pollParsed.data.job;
-            if (latest.status === 'completed' || latest.status === 'failed' || latest.status === 'offloaded') {
-              finishedJob = latest;
-              break;
-            }
-          }
-
-          if (finishedJob?.status === 'failed') {
-            throw new Error(
-              finishedJob.notes ||
-                (lang === 'id' ? 'Konversi cloud container gagal.' : 'Cloud container conversion failed.')
-            );
-          }
-
-          if (finishedJob?.status === 'completed') {
-            const dlRes = await fetch(
-              `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
-              { headers: authHeaders }
-            );
-            if (dlRes.ok) {
-              const outBlob = await dlRes.blob();
-              const baseStem = targetItem.file.name.replace(/\.[^/.]+$/, '') || 'converted';
-              const outputFileName = `${baseStem}.${targetItem.targetExt}`;
+        try {
+          const uploadOutcome = await uploadCloudJobWithProgressAndMultipart({
+            file: targetItem.file,
+            sourceExt: targetItem.sourceExt,
+            targetExt: targetItem.targetExt,
+            ocrEnabled: Boolean(targetItem.options.ocrEnabled),
+            ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
+            authBearerToken,
+            signal: abortController.signal,
+            onProgress: ({ uploadedBytes, totalBytes, percent, uploadId }) => {
               setQueue((prev) =>
                 prev.map((item) =>
                   item.id === id
                     ? {
                         ...item,
-                        status: 'completed',
-                        progress: 100,
-                        remoteJobId: createdJob.id,
-                        result: {
-                          blob: outBlob,
-                          outputFileName,
-                          outputMime: outBlob.type || 'application/octet-stream',
-                          outputBytes: outBlob.size,
-                          durationMs:
-                            finishedJob!.durationMs ?? Math.max(1, Math.round(performance.now() - startedCloudAt)),
-                          tier: finishedJob!.executionTier || tier,
-                        },
+                        status: 'converting',
+                        lifecyclePhase: 'uploading',
+                        uploadedBytes,
+                        totalUploadBytes: totalBytes,
+                        progress: Math.max(1, percent),
+                        uploadId: uploadId ?? item.uploadId,
                       }
                     : item
                 )
               );
-              await fetchJobs();
-              return;
-            }
-          }
+            },
+          });
+
+          uploadCompleted = true;
+          const createdJob = uploadOutcome.job;
+          const initialTelemetry = uploadOutcome.queueTelemetry;
+          const postUploadPhase =
+            createdJob.status === 'processing'
+              ? 'processing'
+              : createdJob.status === 'queued'
+                ? 'queued'
+                : 'completed';
 
           setQueue((prev) =>
             prev.map((item) =>
               item.id === id
-                ? { ...item, status: 'offloaded', progress: 100, remoteJobId: createdJob.id }
+                ? {
+                    ...item,
+                    status:
+                      createdJob.status === 'queued' || createdJob.status === 'processing'
+                        ? 'converting'
+                        : 'offloaded',
+                    lifecyclePhase: postUploadPhase,
+                    uploadedBytes: targetItem.file.size,
+                    totalUploadBytes: targetItem.file.size,
+                    progress: 100,
+                    remoteJobId: createdJob.id,
+                    queueTelemetry: initialTelemetry ?? item.queueTelemetry,
+                  }
                 : item
             )
           );
-          await fetchJobs();
+          await Promise.all([fetchJobs(), fetchQueueStatus([createdJob.id])]);
+
+          if (createdJob.status === 'queued' || createdJob.status === 'processing') {
+            const authHeaders: Record<string, string> = authBearerToken
+              ? { Authorization: `Bearer ${authBearerToken}` }
+              : {};
+            let finishedJob: ServerConversionJob | null = null;
+            for (let attempt = 0; attempt < 90; attempt++) {
+              if (abortController.signal.aborted) {
+                throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
+              }
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+              if (abortController.signal.aborted) {
+                throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
+              }
+              const pollRes = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}`, {
+                headers: authHeaders,
+                signal: abortController.signal,
+              });
+              const pollParsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
+                pollRes,
+                lang
+              );
+              if (!pollParsed.ok || !pollParsed.data?.job) {
+                continue;
+              }
+              const latest = pollParsed.data.job;
+              if (latest.status === 'processing' || latest.status === 'queued') {
+                setQueue((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          lifecyclePhase: latest.status === 'processing' ? 'processing' : 'queued',
+                        }
+                      : item
+                  )
+                );
+              }
+              if (latest.status === 'completed' || latest.status === 'failed' || latest.status === 'offloaded') {
+                finishedJob = latest;
+                break;
+              }
+            }
+
+            if (finishedJob?.status === 'failed') {
+              if (finishedJob.notes && /dibatalkan oleh pengguna|cancelled/i.test(finishedJob.notes)) {
+                throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
+              }
+              throw new Error(
+                lang === 'id'
+                  ? 'Berkas tidak dapat diproses. Pastikan berkas sumber tidak rusak dan coba kembali.'
+                  : 'File could not be processed. Please make sure the source file is valid and try again.'
+              );
+            }
+
+            if (finishedJob?.status === 'completed') {
+              const dlRes = await fetch(
+                `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
+                { headers: authHeaders, signal: abortController.signal }
+              );
+              if (dlRes.ok) {
+                const outBlob = await dlRes.blob();
+                const baseStem = targetItem.file.name.replace(/\.[^/.]+$/, '') || 'converted';
+                const outputFileName = `${baseStem}.${targetItem.targetExt}`;
+                setQueue((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          status: 'completed',
+                          lifecyclePhase: 'completed',
+                          progress: 100,
+                          remoteJobId: createdJob.id,
+                          result: {
+                            blob: outBlob,
+                            outputFileName,
+                            outputMime: outBlob.type || 'application/octet-stream',
+                            outputBytes: outBlob.size,
+                            durationMs:
+                              finishedJob!.durationMs ?? Math.max(1, Math.round(performance.now() - startedCloudAt)),
+                            tier: finishedJob!.executionTier || tier,
+                          },
+                        }
+                      : item
+                  )
+                );
+                await fetchJobs();
+                return;
+              }
+            }
+
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: 'offloaded',
+                      lifecyclePhase: 'queued',
+                      progress: 100,
+                      remoteJobId: createdJob.id,
+                    }
+                  : item
+              )
+            );
+            await fetchJobs();
+          }
+        } catch (err) {
+          if (isAbortError(err)) {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: 'ready',
+                      lifecyclePhase: 'cancelled',
+                      progress: 0,
+                      uploadedBytes: 0,
+                      error: undefined,
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+
+          const failurePhase = uploadCompleted ? 'process_failed' : 'upload_failed';
+          const fallbackMsg = uploadCompleted
+            ? lang === 'id'
+              ? 'Konversi berkas tidak berhasil.'
+              : 'File conversion failed.'
+            : lang === 'id'
+              ? 'Gagal mengunggah berkas.'
+              : 'Failed to upload file.';
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: 'error',
+                    lifecyclePhase: failurePhase,
+                    progress: 0,
+                    error: err instanceof Error ? err.message : fallbackMsg,
+                  }
+                : item
+            )
+          );
+        } finally {
+          if (activeUploadControllersRef.current.get(id) === abortController) {
+            activeUploadControllersRef.current.delete(id);
+          }
         }
       };
 
@@ -825,24 +1014,23 @@ export default function App() {
         !pwa.effectiveIsOffline &&
         (tier === 'azure_media_worker' || tier === 'cf_container' || tier === 'cf_niche_container')
       ) {
-        try {
-          await runCloudContainerUpload();
-        } catch (err) {
-          setQueue((prev) =>
-            prev.map((item) =>
-              item.id === id
-                ? {
-                    ...item,
-                    status: 'error',
-                    progress: 0,
-                    error: err instanceof Error ? err.message : 'Gagal mengirim job cloud.',
-                  }
-                : item
-            )
-          );
-        }
+        await runCloudContainerUpload();
         return;
       }
+
+      setQueue((prev) =>
+        prev.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                status: 'converting',
+                lifecyclePhase: 'processing',
+                progress: 35,
+                error: undefined,
+              }
+            : item
+        )
+      );
 
       try {
         const result = await executeClientConversion(
@@ -851,9 +1039,21 @@ export default function App() {
           targetItem.targetExt,
           targetItem.options
         );
+        if (abortController.signal.aborted) {
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'ready', lifecyclePhase: 'cancelled', progress: 0, error: undefined }
+                : item
+            )
+          );
+          return;
+        }
         setQueue((prev) =>
           prev.map((item) =>
-            item.id === id ? { ...item, status: 'completed', progress: 100, result } : item
+            item.id === id
+              ? { ...item, status: 'completed', lifecyclePhase: 'completed', progress: 100, result }
+              : item
           )
         );
         if (!pwa.effectiveIsOffline) {
@@ -869,24 +1069,8 @@ export default function App() {
       } catch (err) {
         // Zero-deadlock safety net: if local browser encoder declares cloud container is required and we are online, auto-route to Cloud Engine!
         if (err instanceof CloudContainerRequiredError && !pwa.effectiveIsOffline) {
-          try {
-            await runCloudContainerUpload();
-            return;
-          } catch (cloudErr) {
-            setQueue((prev) =>
-              prev.map((item) =>
-                item.id === id
-                  ? {
-                      ...item,
-                      status: 'error',
-                      progress: 0,
-                      error: cloudErr instanceof Error ? cloudErr.message : 'Gagal mengirim job cloud.',
-                    }
-                  : item
-              )
-            );
-            return;
-          }
+          await runCloudContainerUpload();
+          return;
         }
         setQueue((prev) =>
           prev.map((item) =>
@@ -894,15 +1078,20 @@ export default function App() {
               ? {
                   ...item,
                   status: 'error',
+                  lifecyclePhase: 'process_failed',
                   progress: 0,
                   error: err instanceof Error ? err.message : 'Konversi gagal dijalankan.',
                 }
               : item
           )
         );
+      } finally {
+        if (activeUploadControllersRef.current.get(id) === abortController) {
+          activeUploadControllersRef.current.delete(id);
+        }
       }
     },
-    [queue, authBearerToken, fetchJobs, recordClientConversionJob, pwa, lang]
+    [queue, authBearerToken, fetchJobs, fetchQueueStatus, recordClientConversionJob, pwa, lang]
   );
 
   const handleConvertAll = useCallback(async () => {
@@ -1011,6 +1200,9 @@ export default function App() {
       setShareModalLoading(true);
       setShareModalError(null);
       setShareModalRecord(null);
+      setQueue((prev) =>
+        prev.map((q) => (q.id === id ? { ...q, lifecyclePhase: 'uploading_cdn', error: undefined } : q))
+      );
 
       try {
         const res = await fetch('/api/v1/shares', {
@@ -1031,15 +1223,20 @@ export default function App() {
           error?: string;
         };
         if (!res.ok || !data.share) {
-          throw new Error(data.error || 'Gagal mengunggah berkas untuk tautan berbagi.');
+          throw new Error(data.error || 'Gagal mengunggah berkas ke CDN untuk tautan berbagi.');
         }
         setShareModalRecord(data.share);
         setQueue((prev) =>
-          prev.map((q) => (q.id === id ? { ...q, shareLink: data.share } : q))
+          prev.map((q) =>
+            q.id === id ? { ...q, lifecyclePhase: 'completed', shareLink: data.share, error: undefined } : q
+          )
         );
       } catch (err) {
-        setShareModalError(
-          err instanceof Error ? err.message : 'Gagal membuat tautan berbagi sementara.'
+        const errMsg =
+          err instanceof Error ? err.message : 'Gagal mengunggah berkas ke CDN untuk tautan berbagi.';
+        setShareModalError(errMsg);
+        setQueue((prev) =>
+          prev.map((q) => (q.id === id ? { ...q, lifecyclePhase: 'cdn_failed', error: errMsg } : q))
         );
       } finally {
         setShareModalLoading(false);
@@ -1234,6 +1431,7 @@ export default function App() {
                   onUpdateTarget={handleUpdateTarget}
                   onUpdateOptions={handleUpdateOptions}
                   onRemoveItem={handleRemoveItem}
+                  onCancelItem={handleCancelItem}
                   onConvertOne={handleConvertOne}
                   onConvertAll={handleConvertAll}
                   onClearCompleted={handleClearCompleted}

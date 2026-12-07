@@ -16,6 +16,7 @@ import type {
 } from '../types/converter';
 import {
   buildDocxBytes,
+  buildEpubBytes,
   buildOdtBytes,
   buildPdfFromMarkdown,
   buildSamplePptxBytes,
@@ -482,6 +483,41 @@ export async function executeClientConversion(
   if (srcSpec?.category === 'vz_native' || srcSpec?.category === 'archive') {
     const inspected = await inspectVzOrZipArchive(file.name, inputBytes);
 
+    if (inspected.extractedSvg && tgt === 'svg') {
+      const svgBytes = enc.encode(inspected.extractedSvg);
+      return {
+        blob: uint8ToBlob(svgBytes, 'image/svg+xml;charset=utf-8'),
+        outputFileName,
+        outputMime: 'image/svg+xml',
+        outputBytes: svgBytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        previewText: inspected.extractedSvg.slice(0, 2200),
+        sha256: await computeSha256Hex(svgBytes),
+        notes: `Vektor SVG diekstrak dari ${inspected.appName}.`,
+      };
+    }
+
+    if (inspected.extractedSvg && ['png', 'webp', 'jpg', 'jpeg', 'bmp', 'ico'].includes(tgt)) {
+      const svgBytes = enc.encode(inspected.extractedSvg);
+      const svgFile = new File([uint8ToBlob(svgBytes, 'image/svg+xml')], `${baseName}.svg`, {
+        type: 'image/svg+xml',
+      });
+      const imgRes = await convertImageInBrowser(svgFile, tgt, options);
+      const outArr = new Uint8Array(await imgRes.blob.arrayBuffer());
+      return {
+        blob: imgRes.blob,
+        outputFileName,
+        outputMime: imgRes.mimeType,
+        outputBytes: imgRes.blob.size,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        previewDataUrl: imgRes.previewDataUrl,
+        sha256: await computeSha256Hex(outArr),
+        notes: `Dirasterisasi dari kanvas ${inspected.appName}.`,
+      };
+    }
+
     if (inspected.extractedRows && ['xlsx', 'ods', 'csv', 'tsv', 'yaml', 'xml'].includes(tgt)) {
       const csvSeed = inspected.extractedRows
         .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))
@@ -516,6 +552,7 @@ export async function executeClientConversion(
           docTitle: inspected.docTitle,
           subdomain: inspected.subdomain,
           sha256: inspected.sha256,
+          contentSha256Verified: inspected.contentSha256Verified,
           entries: inspected.entries,
           manifest: inspected.manifestRaw,
         },
@@ -704,6 +741,25 @@ async function convertMarkdownToDocumentTarget(
       previewText: markdown.slice(0, 1800),
       sha256: pkg.sha256,
       notes: 'Dikemas sebagai VZ Open Package v2.0.0 (.vzdoc) siap buka di docs.vz.gay.',
+    };
+  }
+
+  if (targetExt === 'epub') {
+    const epubBytes = await buildEpubBytes(
+      markdown,
+      options.vzDocTitle || title,
+      options.vzAuthor || 'VZ Convert (convert.vz.gay)'
+    );
+    return {
+      blob: uint8ToBlob(epubBytes, 'application/epub+zip'),
+      outputFileName,
+      outputMime: 'application/epub+zip',
+      outputBytes: epubBytes.byteLength,
+      durationMs: Math.max(1, Math.round(performance.now() - started)),
+      tier,
+      previewText: markdown.slice(0, 1800),
+      sha256: await computeSha256Hex(epubBytes),
+      notes: 'Dikemas sebagai EPUB 3.0 standar terbuka siap baca di e-reader & library.vz.gay.',
     };
   }
 

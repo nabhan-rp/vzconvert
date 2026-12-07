@@ -611,3 +611,179 @@ test('Cloud job upload regression: confined R2 input key sanitizer, HTML-safe JS
   assert.ok(workerSource.includes('downloadJobMatch'));
   assert.ok(workerSource.includes('multipart/form-data'));
 });
+
+test('R2 Multipart Chunked Upload (20 MiB parts up to 768 MiB), HMAC internal R2 streaming URLs across all 4 containers (Cloudflare & Azure), and public lifecycle statuses', async () => {
+  const {
+    DEFAULT_MULTIPART_CHUNK_BYTES,
+    buildSignedContainerR2StreamUrls,
+    createSignedUploadSessionToken,
+    formatMegabytesTabular,
+    planMultipartChunks,
+    resolveQueueItemPublicLifecycle,
+    verifyInternalR2StreamParams,
+    verifySignedUploadSessionToken,
+  } = await import('./r2MultipartAndStream');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. 443.23 MB video file is planned into 23 chunks of 20 MiB (no single request > 100 MB)
+  const videoBytes = Math.round(443.23 * 1024 * 1024);
+  const chunks = planMultipartChunks(videoBytes, DEFAULT_MULTIPART_CHUNK_BYTES);
+  assert.equal(chunks.length, 23);
+  assert.equal(chunks[0].partNumber, 1);
+  assert.equal(chunks[0].startByte, 0);
+  assert.equal(chunks[0].sizeBytes, 20 * 1024 * 1024);
+  assert.equal(chunks[chunks.length - 1].partNumber, 23);
+  assert.equal(chunks[chunks.length - 1].endByte, videoBytes);
+
+  // 2. Signed upload session token validates and rejects tampering or expiry
+  const nowSec = 1_770_000_000;
+  const token = await createSignedUploadSessionToken({
+    jobId: 'vzc_vid443',
+    uploadId: 'r2_mpu_998877',
+    r2InputKey: 'temp/inputs/vzc_vid443/clip.mp4',
+    inputBytes: videoBytes,
+    expiresAtEpochSec: nowSec + 3600,
+    secret: 'test-secret-2026',
+  });
+  assert.equal(
+    await verifySignedUploadSessionToken({
+      token,
+      jobId: 'vzc_vid443',
+      uploadId: 'r2_mpu_998877',
+      r2InputKey: 'temp/inputs/vzc_vid443/clip.mp4',
+      inputBytes: videoBytes,
+      secret: 'test-secret-2026',
+      nowEpochSec: nowSec + 60,
+    }),
+    true
+  );
+  assert.equal(
+    await verifySignedUploadSessionToken({
+      token,
+      jobId: 'vzc_tampered',
+      uploadId: 'r2_mpu_998877',
+      r2InputKey: 'temp/inputs/vzc_vid443/clip.mp4',
+      inputBytes: videoBytes,
+      secret: 'test-secret-2026',
+      nowEpochSec: nowSec + 60,
+    }),
+    false
+  );
+
+  // 3. Signed internal R2 stream URLs work for both read (GET) and write (PUT/Multipart) modes
+  const streamUrls = await buildSignedContainerR2StreamUrls({
+    baseOrigin: 'https://convert.vz.gay',
+    jobId: 'vzc_vid443',
+    r2InputKey: 'temp/inputs/vzc_vid443/clip.mp4',
+    r2OutputKey: 'temp/vzc_vid443/clip.mp3',
+    secret: 'test-secret-2026',
+    nowEpochSec: nowSec,
+  });
+  const readUrl = new URL(streamUrls.inputStreamUrl);
+  const writeUrl = new URL(streamUrls.outputStreamUrl);
+  assert.equal(readUrl.pathname, '/api/v1/internal/r2-stream');
+  assert.equal(writeUrl.pathname, '/api/v1/internal/r2-stream');
+
+  assert.equal(
+    await verifyInternalR2StreamParams({
+      jobId: readUrl.searchParams.get('jobId') || '',
+      r2Key: readUrl.searchParams.get('key') || '',
+      mode: 'read',
+      expiresAtEpochSec: Number(readUrl.searchParams.get('exp')),
+      signature: readUrl.searchParams.get('sig') || '',
+      secret: 'test-secret-2026',
+      nowEpochSec: nowSec + 30,
+    }),
+    true
+  );
+  assert.equal(
+    await verifyInternalR2StreamParams({
+      jobId: writeUrl.searchParams.get('jobId') || '',
+      r2Key: writeUrl.searchParams.get('key') || '',
+      mode: 'write',
+      expiresAtEpochSec: Number(writeUrl.searchParams.get('exp')),
+      signature: writeUrl.searchParams.get('sig') || '',
+      secret: 'test-secret-2026',
+      nowEpochSec: nowSec + 30,
+    }),
+    true
+  );
+
+  // 4. Public queue lifecycle status formatter outputs clean MB/%, Cancel/Retry flags, and zero internal system jargon
+  assert.equal(formatMegabytesTabular(140 * 1024 * 1024), '140.00 MB');
+  const dummyFile = { size: 443 * 1024 * 1024 } as File;
+  const uploadingState = resolveQueueItemPublicLifecycle(
+    {
+      status: 'converting',
+      lifecyclePhase: 'uploading',
+      progress: 50,
+      uploadedBytes: 221.5 * 1024 * 1024,
+      totalUploadBytes: 443 * 1024 * 1024,
+      file: dummyFile,
+    },
+    undefined,
+    'id'
+  );
+  assert.equal(uploadingState.label, 'Sedang diunggah');
+  assert.equal(uploadingState.detail, '50% · 221.50 MB / 443.00 MB');
+  assert.equal(uploadingState.canCancel, true);
+  assert.equal(uploadingState.canRetry, false);
+
+  const phasesToCheck: Array<{
+    phase:
+      | 'ready'
+      | 'uploading'
+      | 'upload_failed'
+      | 'queued'
+      | 'processing'
+      | 'process_failed'
+      | 'uploading_cdn'
+      | 'cdn_failed'
+      | 'completed'
+      | 'cancelled';
+    expectedIdLabel: string;
+  }> = [
+    { phase: 'ready', expectedIdLabel: 'Siap dikonversi' },
+    { phase: 'uploading', expectedIdLabel: 'Sedang diunggah' },
+    { phase: 'upload_failed', expectedIdLabel: 'Gagal mengunggah' },
+    { phase: 'queued', expectedIdLabel: 'Dalam antrean' },
+    { phase: 'processing', expectedIdLabel: 'Sedang diproses' },
+    { phase: 'process_failed', expectedIdLabel: 'Gagal diproses' },
+    { phase: 'uploading_cdn', expectedIdLabel: 'Mengunggah ke CDN' },
+    { phase: 'cdn_failed', expectedIdLabel: 'Gagal unggah ke CDN' },
+    { phase: 'completed', expectedIdLabel: 'Berhasil' },
+    { phase: 'cancelled', expectedIdLabel: 'Dibatalkan' },
+  ];
+  for (const entry of phasesToCheck) {
+    const p = resolveQueueItemPublicLifecycle(
+      {
+        status: entry.phase === 'completed' ? 'completed' : entry.phase === 'ready' ? 'ready' : 'converting',
+        lifecyclePhase: entry.phase,
+        progress: 40,
+        uploadedBytes: 10 * 1024 * 1024,
+        totalUploadBytes: 25 * 1024 * 1024,
+        file: dummyFile,
+      },
+      undefined,
+      'id'
+    );
+    assert.equal(p.label, entry.expectedIdLabel);
+    assert.equal(/pool|standard-1|standard-2|standard-3|r2_input_key/i.test(`${p.label} ${p.detail || ''}`), false);
+  }
+
+  // 5. All 4 container Dockerfiles support streaming inputStreamUrl & outputStreamUrl (single PUT + multipart > 20 MiB)
+  const containerDockerfiles = [
+    'containers/motion-ffmpeg/Dockerfile',
+    'containers/office-pdf/Dockerfile',
+    'containers/media-raw-archive/Dockerfile',
+    'containers/niche-ebook-vector-cad/Dockerfile',
+  ];
+  for (const relPath of containerDockerfiles) {
+    const content = fs.readFileSync(path.resolve(relPath), 'utf8');
+    assert.ok(content.includes('/api/v1/internal/r2-stream'), `${relPath} missing /api/v1/internal/r2-stream`);
+    assert.ok(content.includes('downloadInputStreamToFile'), `${relPath} missing downloadInputStreamToFile`);
+    assert.ok(content.includes('uploadOutputFileToR2Stream'), `${relPath} missing uploadOutputFileToR2Stream`);
+  }
+});
+
