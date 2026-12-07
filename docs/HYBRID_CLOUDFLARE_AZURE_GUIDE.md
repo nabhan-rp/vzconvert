@@ -41,12 +41,14 @@ Semua 4 `Dockerfile` di folder `/containers/*` sudah mendukung kedua lingkungan 
 - **Cloudflare Containers**: menerima header internal `X-VZ-Internal-Container: 1` (otomatis `sleepAfter` scale-to-zero).
 - **Azure Container Apps**: jalankan dengan `ALLOW_CF_INTERNAL_CONTAINER=0` + verifikasi constant-time `Authorization: Bearer <MEDIA_WORKER_SECRET>` + `minReplicas: 0`.
 
-| Pool | Container App Azure | Strategi Default | Alasan Teknis & Biaya |
-| :--- | :--- | :--- | :--- |
-| **Media & FFmpeg** (`:8081`) | `vzconvert-media` (`2.0 vCPU / 4 GiB`) | **Smart Hybrid Rotasi CF ↔ Azure** | Transcoding video berat menyedot GiB-detik paling cepat; rotasi seimbang ke jatah 180k vCPU-s Azure menjaga jatah CF tetap awet untuk `vzforum`. |
-| **Niche (Calibre/CAD/Inkscape)** (`:8083`) | `vzconvert-niche` (`1.0 vCPU / 2 GiB`) | **Smart Hybrid Rotasi CF ↔ Azure** | Pekerjaan DWG/CDR/MOBI berat di RAM & CPU; dibagi adil antara CF `standard-1` dan Azure. |
-| **Office & OCR** (`:8080`) | `vzconvert-office` (`0.5 vCPU / 1 GiB`) | **CF Utama (4/4) + Auto-Overflow Azure** | Konversi PDF/DOCX/OCR cepat (1–4 dtk) & `$0` egress R2 di CF; jika 4/4 slot penuh atau CF mencapai soft-cap 85%, langsung overflow ke Azure tanpa antrean. |
-| **Asset, RAW & Arsip** (`:8082`) | `vzconvert-asset` (`0.25 vCPU / 0.5 GiB`) | **CF Utama (4/4) + Auto-Overflow Azure** | Container `lite` (256 MiB) di CF sangat murah & nol egress; Azure hanya aktif saat lonjakan >4 job paralel atau CF soft-cap. |
+| Pool | Container App Azure | Strategi Default (`cf_primary_*`) | Mode Uji 50:50 (`auto_rotate_hybrid`) | Endpoint & Fitur v0.8.0 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Media & FFmpeg** (`:8081`) | `vzconvert-media` (`2.0 vCPU / 4 GiB`) | **Smart Hybrid Rotasi CF ↔ Azure** | **50:50 Round-Robin + Failover** | `/transcode`, `/split` (ZIP), `/merge` lintas ekstensi, 144p/96p, `.f4v` |
+| **Niche (Calibre/CAD/Inkscape)** (`:8083`) | `vzconvert-niche` (`1.0 vCPU / 2 GiB`) | **Smart Hybrid Rotasi CF ↔ Azure** | **50:50 Round-Robin + Failover** | `/convert` 286 format termasuk Adobe (`indd/idml/ait/xd`) & Corel (`cdr/cdt/cmx/cpt/wpg`) |
+| **Office & 2-Mode OCR PDF** (`:8080`) | `vzconvert-office` (`0.5 vCPU / 1 GiB`) | **CF Utama (4/4) + Auto-Overflow Azure** | **50:50 Round-Robin + Failover** | `/convert` LibreOffice, OCR Ekstrak Teks + Searchable PDF (`dual_layer` & `reflowed_clean`) + `qpdf` Anti-Copy PIN |
+| **Asset, RAW & Arsip** (`:8082`) | `vzconvert-asset` (`0.25 vCPU / 0.5 GiB`) | **CF Utama (4/4) + Auto-Overflow Azure** | **50:50 Round-Robin + Failover** | `/convert`, `/merge-archive` (ZIP-in-ZIP / Flat), `.zst`/`.lz4`/`.br`, ekstrak `.rar` (input-only) |
+
+> **Mode Pengujian Azure 50:50 (`FFMPEG_ROUTING_MODE = "auto_rotate_hybrid"`):** Saat variabel ini aktif di `wrangler.toml`, seluruh 4 pool (`media`, `office`, `asset`, `niche`) termasuk endpoint `POST /api/v1/convert/batch-merge` akan bergantian 50:50 antara Cloudflare Containers dan Azure Container Apps (tetap mematuhi batas aman `85%` soft-cap kuota & egress).
 
 ---
 

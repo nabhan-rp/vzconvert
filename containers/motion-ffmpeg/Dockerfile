@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsox-fmt-all \
     fluidsynth \
     timgm6mb-soundfont \
+    zip \
     ca-certificates \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
@@ -285,11 +286,13 @@ const server = http.createServer(async (req, res) => {
         const LOSSLESS_AUDIO = new Set(['wav','flac','aiff','aif','alac','caf','wv']);
         const VCODEC_MAP = { h264: 'libx264', h265: 'libx265', mpeg4: 'mpeg4', mpeg2: 'mpeg2video', vp9: 'libvpx-vp9', vp8: 'libvpx', av1: 'libaom-av1', copy: 'copy' };
         const ACODEC_MAP = { aac: 'aac', mp3: 'libmp3lame', opus: 'libopus', flac: 'flac', pcm: 'pcm_s16le', ac3: 'ac3', vorbis: 'libvorbis', copy: 'copy' };
-        const RES_H = { '2160p': 2160, '1440p': 1440, '1080p': 1080, '720p': 720, '480p': 480, '360p': 360 };
+        const RES_H = { '2160p': 2160, '1440p': 1440, '1080p': 1080, '720p': 720, '480p': 480, '360p': 360, '240p': 240, '144p': 144, '96p': 96 };
+        const SCALE_FLAGS = new Set(['lanczos', 'bicubic', 'bilinear']);
         const AR_MAP = { '16:9': '16/9', '9:16': '9/16', '4:3': '4/3', '3:4': '3/4', '1:1': '1', '21:9': '21/9', '3:2': '3/2', '4:5': '4/5' };
         const ALLOWED_VBR = new Set(['500k','1000k','1500k','2500k','4000k','6000k','8000k','12000k','20000k']);
         const ALLOWED_ABR = new Set(['64k','96k','128k','160k','192k','256k','320k']);
-        const ALLOWED_FPS = new Set([12,15,24,25,30,48,50,60]);
+        const ALLOWED_FPS = new Set([12,15,24,25,30,48,50,60,120]);
+        const ALLOWED_SLOWMO = new Set(['0.75x','0.5x','0.25x']);
         const ALLOWED_SR = new Set([16000,22050,44100,48000,96000]);
         const cleanMeta = (v, max = 160) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max) : '';
 
@@ -324,6 +327,11 @@ const server = http.createServer(async (req, res) => {
           }
         } else {
           const filters = [];
+          const slowMo = typeof opts.videoSlowMotion === 'string' && ALLOWED_SLOWMO.has(opts.videoSlowMotion) ? opts.videoSlowMotion : null;
+          if (slowMo === '0.75x') filters.push('setpts=1.3333*PTS');
+          else if (slowMo === '0.5x') filters.push('setpts=2.0*PTS');
+          else if (slowMo === '0.25x') filters.push('setpts=4.0*PTS');
+
           const rot = Number(opts.rotate);
           if (rot === 90) filters.push('transpose=1');
           else if (rot === 180) filters.push('transpose=1,transpose=1');
@@ -333,10 +341,22 @@ const server = http.createServer(async (req, res) => {
             const ar = AR_MAP[opts.aspectRatio];
             filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
           }
-          if (typeof opts.resolution === 'string' && RES_H[opts.resolution]) {
-            filters.push(`scale=-2:'min(${RES_H[opts.resolution]},ih)'`);
+          const sFlag = typeof opts.videoScaleFilter === 'string' && SCALE_FLAGS.has(opts.videoScaleFilter) ? `:flags=${opts.videoScaleFilter}` : '';
+          if (opts.resolution === 'custom') {
+            const cw = Number(opts.videoCustomWidth);
+            const ch = Number(opts.videoCustomHeight);
+            const safeW = Number.isFinite(cw) && cw >= 64 && cw <= 7680 ? Math.max(64, Math.floor(cw / 2) * 2) : -2;
+            const safeH = Number.isFinite(ch) && ch >= 64 && ch <= 4320 ? Math.max(64, Math.floor(ch / 2) * 2) : -2;
+            if (safeW !== -2 || safeH !== -2) {
+              filters.push(`scale=${safeW}:${safeH}${sFlag}`);
+            }
+          } else if (typeof opts.resolution === 'string' && RES_H[opts.resolution]) {
+            filters.push(`scale=-2:'min(${RES_H[opts.resolution]},ih)'${sFlag}`);
           } else if (dstExt !== 'gif' && ['3gp','3g2','mp4','mov','mkv','m4v'].includes(dstExt)) {
             filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+          }
+          if (opts.videoSharpen === true) {
+            filters.push('unsharp=3:3:0.8:3:3:0.0');
           }
 
           if (dstExt === 'gif') {
@@ -354,7 +374,7 @@ const server = http.createServer(async (req, res) => {
             const fpsNum = Number(opts.videoFps);
             const hasFps = ALLOWED_FPS.has(fpsNum);
 
-            if (reqVc === 'copy' && filters.length === 0 && !hasFps && !hasVbr && !hasCrf) {
+            if (reqVc === 'copy' && !slowMo && filters.length === 0 && !hasFps && !hasVbr && !hasCrf) {
               ffArgs.push('-c:v', 'copy');
             } else {
               let vEnc = reqVc !== 'auto' && reqVc !== 'copy' ? VCODEC_MAP[reqVc] : null;
@@ -382,7 +402,7 @@ const server = http.createServer(async (req, res) => {
               if (hasFps) ffArgs.push('-r', String(fpsNum));
             }
 
-            const reqAc = typeof opts.audioCodec === 'string' && ACODEC_MAP[opts.audioCodec] ? ACODEC_MAP[opts.audioCodec] : null;
+            const reqAc = typeof opts.audioCodec === 'string' && ACODEC_MAP[opts.audioCodec] && !(slowMo && opts.audioCodec === 'copy') ? ACODEC_MAP[opts.audioCodec] : null;
             let aEnc = reqAc;
             if (!aEnc) {
               if (dstExt === 'webm') aEnc = 'libopus';
@@ -393,6 +413,9 @@ const server = http.createServer(async (req, res) => {
             }
             ffArgs.push('-c:a', aEnc);
             if (aEnc !== 'copy') {
+              if (slowMo === '0.75x') ffArgs.push('-af', 'atempo=0.75');
+              else if (slowMo === '0.5x') ffArgs.push('-af', 'atempo=0.5');
+              else if (slowMo === '0.25x') ffArgs.push('-af', 'atempo=0.5,atempo=0.5');
               if (typeof opts.audioBitrate === 'string' && ALLOWED_ABR.has(opts.audioBitrate)) ffArgs.push('-b:a', opts.audioBitrate);
               else if (dstExt === '3gp' || dstExt === '3g2') ffArgs.push('-b:a', '128k');
               const sr = Number(opts.sampleRate);
@@ -416,12 +439,20 @@ const server = http.createServer(async (req, res) => {
           const mYear = cleanMeta(opts.metaYear, 10);
           const mGenre = cleanMeta(opts.metaGenre, 80);
           const mComment = cleanMeta(opts.metaComment, 240);
+          const mTrack = cleanMeta(opts.metaTrack, 16);
+          const mCopyright = cleanMeta(opts.metaCopyright, 160);
+          const mComposer = cleanMeta(opts.metaComposer, 160);
+          const mLang = cleanMeta(opts.metaLanguage, 12).toLowerCase();
           if (mTitle) ffArgs.push('-metadata', `title=${mTitle}`);
           if (mArtist) ffArgs.push('-metadata', `artist=${mArtist}`);
           if (mAlbum) ffArgs.push('-metadata', `album=${mAlbum}`);
           if (mYear && /^\d{4}$/.test(mYear)) ffArgs.push('-metadata', `date=${mYear}`);
           if (mGenre) ffArgs.push('-metadata', `genre=${mGenre}`);
           if (mComment) ffArgs.push('-metadata', `comment=${mComment}`);
+          if (mTrack && /^\d{1,4}(?:\/\d{1,4})?$/.test(mTrack)) ffArgs.push('-metadata', `track=${mTrack}`);
+          if (mCopyright) ffArgs.push('-metadata', `copyright=${mCopyright}`);
+          if (mComposer) ffArgs.push('-metadata', `composer=${mComposer}`);
+          if (mLang && /^[a-z]{3}$/.test(mLang)) ffArgs.push('-metadata:s:a:0', `language=${mLang}`);
         }
 
         ffArgs.push(outputPath);
@@ -499,6 +530,160 @@ const server = http.createServer(async (req, res) => {
             error: err instanceof Error ? err.message : 'Media transcode error',
           })
         );
+      }
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && (req.url === '/split' || req.url === '/merge')) {
+    const auth = req.headers.authorization || '';
+    const isInternalCfContainer = ALLOW_CF_INTERNAL && req.headers['x-vz-internal-container'] === '1';
+    const hasValidBearer =
+      Boolean(WORKER_SECRET) && auth.startsWith('Bearer ') && timingSafeEqualStr(WORKER_SECRET, auth.slice(7).trim());
+    if (!isInternalCfContainer && !hasValidBearer) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized MEDIA_WORKER_SECRET' }));
+      return;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBodyWithLimit(req, MAX_BODY_BYTES));
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+      return;
+    }
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-media-op-'));
+    try {
+      const dstExt = String(payload.targetFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
+      let finalOutPath;
+      if (req.url === '/split') {
+        const srcExt = String(payload.sourceFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
+        const inputPath = assertConfinedPath(workDir, path.join(workDir, `in.${srcExt}`));
+        if (payload.inputStreamUrl) await downloadInputStreamToFile(payload.inputStreamUrl, inputPath);
+        else if (payload.base64Input) await fs.writeFile(inputPath, Buffer.from(payload.base64Input, 'base64'));
+        else throw new Error('Missing input media for /split');
+
+        const clipsDir = assertConfinedPath(workDir, path.join(workDir, 'clips'));
+        await fs.mkdir(clipsDir, { recursive: true });
+        let segments = Array.isArray(payload.segments) ? payload.segments.slice(0, 60) : [];
+        if (segments.length === 0 && payload.options && payload.options.mediaSplitEnabled) {
+          const opts = payload.options;
+          const mode = String(opts.mediaSplitMode || 'parts');
+          const probe = await runCmd('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inputPath]).catch(() => ({ stdout: '60' }));
+          const totalDur = Math.max(1, Number.parseFloat(String(probe.stdout || '60').trim()) || 60);
+          if (mode === 'ranges' && typeof opts.mediaSplitRanges === 'string' && opts.mediaSplitRanges.trim()) {
+            const parseTs = (raw) => {
+              const s = String(raw || '').trim();
+              if (!s) return 0;
+              const parts = s.split(':').map((p) => Number.parseFloat(p.replace(',', '.')));
+              if (parts.some((n) => !Number.isFinite(n))) return 0;
+              if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+              if (parts.length === 2) return parts[0] * 60 + parts[1];
+              return parts[0];
+            };
+            segments = opts.mediaSplitRanges
+              .split(/[\n,;]+/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .slice(0, 60)
+              .map((line) => {
+                const [a, b] = line.split('-');
+                const startSec = Math.max(0, parseTs(a));
+                const endSec = Math.min(totalDur, Math.max(startSec + 0.1, parseTs(b) || totalDur));
+                return { startSec, endSec };
+              });
+          } else if (mode === 'duration') {
+            const chunkSec = Math.max(1, Number(opts.mediaSplitDurationSec) || 30);
+            for (let t = 0; t < totalDur && segments.length < 60; t += chunkSec) {
+              segments.push({ startSec: t, endSec: Math.min(totalDur, t + chunkSec) });
+            }
+          } else {
+            const count = Math.min(30, Math.max(2, Number(opts.mediaSplitParts) || 2));
+            const step = totalDur / count;
+            for (let i = 0; i < count; i++) {
+              segments.push({ startSec: i * step, endSec: Math.min(totalDur, (i + 1) * step) });
+            }
+          }
+        }
+        if (segments.length === 0) throw new Error('Minimal satu segmen pemotongan wajib diisi.');
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i];
+          const startSec = Math.max(0, Number(seg.startSec) || 0);
+          const endSec = Math.max(startSec + 0.1, Number(seg.endSec) || startSec + 10);
+          const clipOut = assertConfinedPath(clipsDir, path.join(clipsDir, `clip-${String(i + 1).padStart(2, '0')}.${dstExt}`));
+          await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-ss', String(startSec), '-to', String(endSec), '-i', inputPath, '-c', 'copy', clipOut]);
+        }
+        finalOutPath = assertConfinedPath(workDir, path.join(workDir, 'split-clips.zip'));
+        const files = await fs.readdir(clipsDir);
+        await runCmd('zip', ['-j', '-q', finalOutPath, ...files.map((f) => path.join(clipsDir, f))]);
+      } else {
+        const inputs = Array.isArray(payload.inputs) ? payload.inputs.slice(0, 20) : [];
+        if (inputs.length < 2) throw new Error('Minimal 2 berkas media dibutuhkan untuk /merge.');
+        const normalizedPaths = [];
+        const isAudioOnly = ['mp3', 'wav', 'flac', 'm4a', 'aac', 'opus', 'oga'].includes(dstExt);
+        for (let i = 0; i < inputs.length; i++) {
+          const item = inputs[i];
+          const sExt = String(item.sourceFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
+          const rawIn = assertConfinedPath(workDir, path.join(workDir, `in-${i}.${sExt}`));
+          if (item.inputStreamUrl) await downloadInputStreamToFile(item.inputStreamUrl, rawIn);
+          else if (item.base64Input) await fs.writeFile(rawIn, Buffer.from(item.base64Input, 'base64'));
+          else throw new Error(`Missing input #${i + 1}`);
+          const normPath = assertConfinedPath(workDir, path.join(workDir, `norm-${i}.${isAudioOnly ? 'wav' : 'ts'}`));
+          if (isAudioOnly) {
+            await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-i', rawIn, '-vn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', normPath]);
+          } else {
+            await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-i', rawIn, '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-f', 'mpegts', normPath]);
+          }
+          normalizedPaths.push(normPath);
+        }
+        const concatList = assertConfinedPath(workDir, path.join(workDir, 'concat.txt'));
+        await fs.writeFile(concatList, normalizedPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'), 'utf8');
+        finalOutPath = assertConfinedPath(workDir, path.join(workDir, `merged.${dstExt}`));
+        await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', concatList, ...(isAudioOnly ? ['-vn'] : ['-movflags', '+faststart']), finalOutPath]);
+      }
+
+      const stat = await fs.stat(finalOutPath);
+      if (isInternalCfContainer && Boolean(payload.directStreamResponse)) {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(stat.size),
+          'X-VZ-Direct-Stream': '1',
+          'X-VZ-Output-Bytes': String(stat.size),
+        });
+        await pipeline(createReadStream(finalOutPath), res);
+        return;
+      }
+      const outputUrl = payload.outputStreamUrl || payload.presignedOutputUrl;
+      let uploadedToR2 = false;
+      if (outputUrl) {
+        await uploadOutputFileToR2Stream(outputUrl, finalOutPath, stat.size);
+        uploadedToR2 = true;
+      }
+      let outputBase64;
+      if (!uploadedToR2 || Boolean(payload.syncResponse)) {
+        if (!uploadedToR2 && stat.size <= 32 * 1024 * 1024) {
+          const outBuf = await fs.readFile(finalOutPath);
+          outputBase64 = outBuf.toString('base64');
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          uploadedToR2,
+          outputBytes: stat.size,
+          ...(outputBase64 ? { outputBase64 } : {}),
+        })
+      );
+    } catch (err) {
+      if (res.headersSent) {
+        res.destroy(err instanceof Error ? err : new Error('Media split/merge stream error'));
+      } else {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Media split/merge error' }));
       }
     } finally {
       await fs.rm(workDir, { recursive: true, force: true });

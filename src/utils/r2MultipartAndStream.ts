@@ -24,10 +24,119 @@ import { computeHmacSha256Hex, timingSafeStringEqual } from './auth0Verify';
 import { sanitizeConversionOptions } from './advancedOptionsMatrix';
 
 export const DEFAULT_MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB per part (>= 5 MiB R2 minimum, <= 100 MB CF cap)
+export const LOW_END_MULTIPART_CHUNK_BYTES = 5 * 1024 * 1024; // 5 MiB per part for RAM <= 4 GB (desktop & mobile) or mobile viewports
 export const MIN_R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024; // 5 MiB R2 minimum part size (except last part)
 export const DIRECT_STREAM_PART_BYTES = 8 * 1024 * 1024; // 8 MiB streaming chunk for CF Container -> Worker -> R2 (keeps Worker RAM constant << 128 MB)
-export const MAX_SINGLE_PART_UPLOAD_BYTES = 20 * 1024 * 1024; // Switch to multipart when file > 20 MiB
+export const MAX_SINGLE_PART_UPLOAD_BYTES = 20 * 1024 * 1024; // Desktop default switch to multipart when file > 20 MiB
+export const LOW_END_SINGLE_PART_UPLOAD_BYTES = 5 * 1024 * 1024; // Low-end/mobile switch to zero-copy sliced multipart at > 5 MiB
+export const LARGE_VIDEO_THUMBNAIL_DEFER_BYTES = 48 * 1024 * 1024; // Defer auto-thumbnail on video > 48 MB for low-end/mobile devices
 export const MAX_CONTAINER_INLINE_BASE64_BYTES = 16 * 1024 * 1024; // Only inline base64 for files <= 16 MiB
+
+export interface AdaptiveUploadProfile {
+  isLowEndOrMobile: boolean;
+  reason: 'low_memory' | 'mobile_viewport' | 'mobile_low_cpu' | 'desktop_standard';
+  chunkSizeBytes: number;
+  singlePartMaxBytes: number;
+  deferLargeVideoThumbnail: boolean;
+}
+
+export interface AdaptiveDeviceHints {
+  deviceMemoryGb?: number | null;
+  hardwareConcurrency?: number | null;
+  viewportWidth?: number | null;
+  userAgent?: string | null;
+}
+
+/**
+ * Resolves the memory-safe upload chunk profile for BOTH desktop and mobile browsers:
+ * - Any device (desktop/laptop OR mobile) with `deviceMemory <= 4 GB` -> 5 MiB zero-copy slices.
+ * - Mobile viewport (`< 768px`) or mobile UA with low CPU cores (`<= 4`) -> 5 MiB zero-copy slices.
+ * - Standard desktop (`> 4 GB RAM` and desktop viewport) -> 20 MiB slices for maximum throughput.
+ */
+export function resolveAdaptiveUploadProfile(hints?: AdaptiveDeviceHints): AdaptiveUploadProfile {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : undefined;
+  const win = typeof window !== 'undefined' ? window : undefined;
+
+  const deviceMemoryGb =
+    hints && 'deviceMemoryGb' in hints
+      ? hints.deviceMemoryGb
+      : typeof nav?.deviceMemory === 'number'
+        ? nav.deviceMemory
+        : null;
+  const hardwareConcurrency =
+    hints && 'hardwareConcurrency' in hints
+      ? hints.hardwareConcurrency
+      : typeof nav?.hardwareConcurrency === 'number'
+        ? nav.hardwareConcurrency
+        : null;
+  const viewportWidth =
+    hints && 'viewportWidth' in hints
+      ? hints.viewportWidth
+      : typeof win?.innerWidth === 'number'
+        ? win.innerWidth
+        : null;
+  const userAgent =
+    hints && 'userAgent' in hints
+      ? hints.userAgent || ''
+      : typeof nav?.userAgent === 'string'
+        ? nav.userAgent
+        : '';
+
+  const isMobileUa = /Android|iPhone|iPad|iPod|Mobile|webOS/i.test(userAgent);
+
+  if (typeof deviceMemoryGb === 'number' && Number.isFinite(deviceMemoryGb) && deviceMemoryGb <= 4) {
+    return {
+      isLowEndOrMobile: true,
+      reason: 'low_memory',
+      chunkSizeBytes: LOW_END_MULTIPART_CHUNK_BYTES,
+      singlePartMaxBytes: LOW_END_SINGLE_PART_UPLOAD_BYTES,
+      deferLargeVideoThumbnail: true,
+    };
+  }
+
+  if (typeof viewportWidth === 'number' && Number.isFinite(viewportWidth) && viewportWidth > 0 && viewportWidth < 768) {
+    return {
+      isLowEndOrMobile: true,
+      reason: 'mobile_viewport',
+      chunkSizeBytes: LOW_END_MULTIPART_CHUNK_BYTES,
+      singlePartMaxBytes: LOW_END_SINGLE_PART_UPLOAD_BYTES,
+      deferLargeVideoThumbnail: true,
+    };
+  }
+
+  if (
+    isMobileUa &&
+    (hardwareConcurrency == null || (Number.isFinite(hardwareConcurrency) && hardwareConcurrency <= 4))
+  ) {
+    return {
+      isLowEndOrMobile: true,
+      reason: 'mobile_low_cpu',
+      chunkSizeBytes: LOW_END_MULTIPART_CHUNK_BYTES,
+      singlePartMaxBytes: LOW_END_SINGLE_PART_UPLOAD_BYTES,
+      deferLargeVideoThumbnail: true,
+    };
+  }
+
+  return {
+    isLowEndOrMobile: false,
+    reason: 'desktop_standard',
+    chunkSizeBytes: DEFAULT_MULTIPART_CHUNK_BYTES,
+    singlePartMaxBytes: MAX_SINGLE_PART_UPLOAD_BYTES,
+    deferLargeVideoThumbnail: false,
+  };
+}
+
+/**
+ * Clamps client-requested multipart chunk size on Cloudflare Worker to [5 MiB, 20 MiB].
+ */
+export function clampRequestedMultipartChunkBytes(rawBytes: unknown): number {
+  const n = typeof rawBytes === 'number' ? rawBytes : Number(rawBytes);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MULTIPART_CHUNK_BYTES;
+  return Math.max(MIN_R2_MULTIPART_PART_BYTES, Math.min(DEFAULT_MULTIPART_CHUNK_BYTES, Math.floor(n)));
+}
 
 export interface R2StreamMultipartHandle {
   uploadId: string;
@@ -349,6 +458,60 @@ export function resolveQueueItemPublicLifecycle(
         canRetry: false,
       };
     }
+    case 'extracting':
+      return {
+        phase,
+        label: isId ? 'Mengekstrak arsip' : 'Extracting archive',
+        detail: isId ? 'Membongkar isi arsip dengan aman...' : 'Safely unpacking archive contents...',
+        tone: 'blue',
+        canCancel: true,
+        canRetry: false,
+      };
+    case 'splitting':
+      return {
+        phase,
+        label: isId ? 'Memotong media' : 'Splitting media',
+        detail: isId ? 'Memisahkan segmen sesuai rentang waktu...' : 'Splitting segments per time ranges...',
+        tone: 'blue',
+        canCancel: true,
+        canRetry: false,
+      };
+    case 'merging':
+      return {
+        phase,
+        label: isId ? 'Menggabungkan berkas' : 'Merging files',
+        detail: isId ? 'Menyatukan beberapa berkas ke format tujuan...' : 'Joining selected files into target format...',
+        tone: 'blue',
+        canCancel: true,
+        canRetry: false,
+      };
+    case 'packing_zip':
+      return {
+        phase,
+        label: isId ? 'Mengemas arsip ZIP' : 'Packing ZIP bundle',
+        detail: isId ? 'Menyusun arsip unduhan siap pakai...' : 'Building downloadable ZIP archive...',
+        tone: 'blue',
+        canCancel: false,
+        canRetry: false,
+      };
+    case 'translating':
+      return {
+        phase,
+        label: isId ? 'Menerjemahkan dokumen' : 'Translating document',
+        detail: isId ? 'Memproses terjemahan teks & menyusun ulang dokumen...' : 'Translating text & rebuilding document...',
+        tone: 'blue',
+        canCancel: true,
+        canRetry: false,
+      };
+    case 'repairing':
+      return {
+        phase,
+        label: isId ? 'Memperbaiki struktur PDF' : 'Repairing PDF structure',
+        detail: isId ? 'Memulihkan tabel objek & halaman PDF...' : 'Recovering PDF object table & pages...',
+        tone: 'blue',
+        canCancel: false,
+        canRetry: false,
+      };
     case 'processing':
       return {
         phase,
@@ -614,8 +777,10 @@ export async function uploadCloudJobWithProgressAndMultipart(
 
   params.onProgress({ uploadedBytes: 0, totalBytes, percent: 0, speedBps: 0, etaSeconds: null });
 
-  // Path A: Small/Medium files (<= 20 MiB) -> Single XHR with real byte progress
-  if (totalBytes <= MAX_SINGLE_PART_UPLOAD_BYTES) {
+  const adaptiveProfile = resolveAdaptiveUploadProfile();
+
+  // Path A: Small files (<= 5 MiB on low-end/mobile, <= 20 MiB on standard desktop) -> Single XHR with real byte progress
+  if (totalBytes <= adaptiveProfile.singlePartMaxBytes) {
     const form = new FormData();
     form.append('file', params.file, params.file.name);
     form.append('sourceApp', 'portal');
@@ -655,7 +820,8 @@ export async function uploadCloudJobWithProgressAndMultipart(
     return { job: parsed.job, queueTelemetry: parsed.queueTelemetry };
   }
 
-  // Path B: Large files (> 20 MiB up to 768 MiB) -> R2 Multipart Chunked Upload
+  // Path B: Large files (> 5 MiB low-end/mobile or > 20 MiB desktop, up to 768 MiB)
+  // Streams directly from File handle via zero-copy `file.slice(start, end)` without loading full file into RAM
   const initRes = await fetch('/api/v1/upload/multipart/init', {
     method: 'POST',
     headers: {
@@ -668,6 +834,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
       sourceFormat: params.sourceExt,
       targetFormat: params.targetExt,
       inputBytes: totalBytes,
+      chunkSizeBytes: adaptiveProfile.chunkSizeBytes,
       mimeType: params.file.type || 'application/octet-stream',
       ocrEnabled: Boolean(params.ocrEnabled),
       ocrLanguage: params.ocrLanguage || 'ind+eng',
@@ -689,7 +856,9 @@ export async function uploadCloudJobWithProgressAndMultipart(
   }
 
   const { jobId, uploadId, r2InputKey, uploadToken } = initJson;
-  const chunkSizeBytes = initJson.chunkSizeBytes || DEFAULT_MULTIPART_CHUNK_BYTES;
+  const chunkSizeBytes = clampRequestedMultipartChunkBytes(
+    initJson.chunkSizeBytes || adaptiveProfile.chunkSizeBytes
+  );
   const chunks = planMultipartChunks(totalBytes, chunkSizeBytes);
   const completedParts: UploadedMultipartPart[] = [];
 

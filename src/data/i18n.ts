@@ -1,6 +1,6 @@
 import type { Language } from '../types/converter';
 
-export const APP_VERSION = 'v0.6.0-dev';
+export const APP_VERSION = 'v0.8.0-dev';
 
 export const ECOSYSTEM_LINKS = [
   { label: 'vz.gay', desc: { id: 'Portal Utama', en: 'Main Portal' }, url: 'https://vz.gay' },
@@ -110,15 +110,15 @@ export const COPY: Record<Language, CopyDict> = {
       portalLink: 'Portal vz.gay',
     },
     hero: {
-      kicker: 'convert.vz.gay · 245 Format · 12 Kategori · OCR Opsional · Retensi Server 3 Jam',
-      title: 'Konversi dokumen, slide, RAW, media & paket .vz* tanpa instalasi',
+      kicker: 'convert.vz.gay · 286 Format · 12 Kategori · OCR 2-Mode & PDF Studio · Retensi Server 3 Jam',
+      title: 'Konversi dokumen, Adobe/Corel, RAW, media & paket .vz* tanpa instalasi',
       subtitle:
-        'Mendukung katalog lengkap 245 format lintas 12 kategori (Dokumen, Gambar/RAW, Video, Audio, Spreadsheet, Slide, E-book, Arsip, Vektor, CAD, Fon & Paket VZ) dengan toggle OCR untuk PDF/PPT/gambar pindaian.',
-      privacyNote: 'Pemrosesan lokal browser · Auto-hapus server ketat 3 jam · Terintegrasi dengan ekosistem vz.gay',
+        'Mendukung katalog lengkap 286 format lintas 12 kategori (Dokumen, Adobe & Corel Suite, Gambar/RAW, Video, Audio, Spreadsheet, Slide, E-book, Arsip .zst/.rar, Vektor, CAD, Fon & Paket VZ) dengan OCR 2-Mode (Ekstrak Teks & Searchable PDF + PIN Anti-Copy).',
+      privacyNote: 'Pemrosesan lokal browser · Auto-hapus server ketat 3 jam · Hybrid 4-Pool Cloudflare ↔ Azure',
     },
     dropzone: {
       title: 'Tarik & lepas berkas di sini, atau pilih dari perangkat',
-      subtitle: 'DOCX, PDF, PPTX, XLSX, EPUB, HEIC, CR3, MP4, FLAC, RAR, 7Z, TAR.GZ, SVG, DWG, WOFF2, serta 20 paket .vz* & .vzbk',
+      subtitle: 'DOCX, PDF, INDD/IDML, AI/XD/ASE, CDR/CDT/CPT/WPG, HEIC, CR3, MP4, FLAC, RAR, ZST, 7Z, SVG, DWG, WOFF2, serta 20 paket .vz* & .vzbk',
       browseBtn: 'Pilih Berkas',
       sampleLabel: 'Atau uji instan dengan berkas contoh:',
     },
@@ -143,7 +143,7 @@ export const COPY: Record<Language, CopyDict> = {
     },
     footer: {
       tagline:
-        'Layanan SaaS konversi 245+ format berkas multi-ekstensi, ekstraksi OCR, dan REST API v1 dalam ekosistem layanan vz.gay.',
+        'Layanan SaaS konversi 286 format berkas multi-ekstensi (termasuk Adobe & Corel), PDF Studio & OCR 2-Mode, dan REST API v1 dalam ekosistem layanan vz.gay.',
       operator: 'Dioperasikan oleh PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia',
       ecosystemHeading: 'Ekosistem vz.gay',
       legalHeading: 'Legal & Pengembang',
@@ -176,15 +176,15 @@ export const COPY: Record<Language, CopyDict> = {
       portalLink: 'vz.gay Portal',
     },
     hero: {
-      kicker: 'convert.vz.gay · 245 Formats · 12 Categories · Toggleable OCR · 3-Hour Retention',
-      title: 'Convert documents, slides, RAW, media & .vz* packages with zero installs',
+      kicker: 'convert.vz.gay · 286 Formats · 12 Categories · 2-Mode OCR & PDF Studio · 3-Hour Retention',
+      title: 'Convert documents, Adobe/Corel, RAW, media & .vz* packages with zero installs',
       subtitle:
-        'Covers 245 formats across 12 categories (Documents, Images/RAW, Video, Audio, Spreadsheets, Slides, E-books, Archives, Vector, CAD, Fonts & VZ Native) with toggleable OCR for PDFs, presentations, and scans.',
-      privacyNote: 'Local browser processing · Strict 3-hour server auto-deletion · Integrated across the vz.gay ecosystem',
+        'Covers 286 formats across 12 categories (Documents, Adobe & Corel Suites, Images/RAW, Video, Audio, Spreadsheets, Slides, E-books, .zst/.rar Archives, Vector, CAD, Fonts & VZ Native) with 2-Mode OCR (Text Extract & Searchable PDF + Anti-Copy PIN).',
+      privacyNote: 'Local browser processing · Strict 3-hour server auto-deletion · 4-Pool Hybrid Cloudflare ↔ Azure',
     },
     dropzone: {
       title: 'Drag & drop files here, or browse from your device',
-      subtitle: 'DOCX, PDF, PPTX, XLSX, EPUB, HEIC, CR3, MP4, FLAC, RAR, 7Z, TAR.GZ, SVG, DWG, WOFF2, plus 20 .vz* & .vzbk formats',
+      subtitle: 'DOCX, PDF, INDD/IDML, AI/XD/ASE, CDR/CDT/CPT/WPG, HEIC, CR3, MP4, FLAC, RAR, ZST, 7Z, SVG, DWG, WOFF2, plus 20 .vz* & .vzbk formats',
       browseBtn: 'Choose Files',
       sampleLabel: 'Or test immediately with a sample file:',
     },
@@ -209,7 +209,7 @@ export const COPY: Record<Language, CopyDict> = {
     },
     footer: {
       tagline:
-        'Multi-extension 245+ format file conversion SaaS, OCR text extraction, and REST API v1 within the vz.gay ecosystem.',
+        'Multi-extension 286-format file conversion SaaS (including Adobe & Corel suites), PDF Studio & 2-Mode OCR, and REST API v1 within the vz.gay ecosystem.',
       operator: 'Operated by PT Galeri Langkah Bahagia Yuwana ("galbay") · Republic of Indonesia',
       ecosystemHeading: 'vz.gay Ecosystem',
       legalHeading: 'Legal & Developers',
@@ -232,6 +232,60 @@ export interface ChangelogReleaseEntry {
 }
 
 export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
+  {
+    version: 'v0.8.0-dev',
+    date: '2026-12-07',
+    channel: 'dev',
+    tags: ['formats', 'architecture', 'security', 'seo'],
+    summaryMetrics: {
+      id: '286 Format (+32 Adobe & Corel) · OCR 2-Mode Searchable PDF + PIN Anti-Copy · 50:50 Hybrid 4-Pool CF ↔ Azure',
+      en: '286 Formats (+32 Adobe & Corel) · 2-Mode OCR Searchable PDF + Anti-Copy PIN · 50:50 4-Pool CF ↔ Azure Hybrid',
+    },
+    title: {
+      id: 'Ekspansi 32 Format Adobe & Corel (286 Total), OCR Searchable PDF 2-Mode + PIN Anti-Copy & Sinkronisasi Penuh 4 Pool Azure 50:50',
+      en: '32 New Adobe & Corel Formats (286 Total), 2-Mode OCR Searchable PDF + Anti-Copy PIN & Full 50:50 4-Pool Azure Parity',
+    },
+    highlights: {
+      id: [
+        'Memperluas katalog menjadi 286 format lintas 12 kategori dengan penambahan 32 ekstensi keluarga Adobe & Corel: Publishing & Form (INDD, IDML, INDT, FM, MIF, XMP, XFDF, FDF, PRPROJ, AEPX), Vektor & UI (AIT, XD, FXG, CDT, CMX, CSL, WPG, CCX, DES), Aset & Raster (ASE, ACO, ACT, GRD, ABR, CUBE, CPT, PSP, PSPIMAGE, RIF), Office Corel (QPW, SHW), serta video F4V — lengkap dengan parser lokal browser berkecepatan instan untuk 16 format berbasis XML/ZIP/palet.',
+        'Menghadirkan OCR PDF 2-Mode di PDF Studio & Opsi Lanjutan: Opsi 1 OCR Ekstrak Teks (.txt/.md) yang sudah ada tetap dipertahankan, ditambah Opsi 2 OCR Searchable Text PDF rapi tanpa teks tumpang-tindih dengan pilihan sub-mode Dual-Layer Sandwiched (lapisan teks transparan terkalibrasi) dan Reflowed Clean PDF (dokumen A4 bersih), plus opsi Kunci Salin Teks (Anti-Copy PIN via qpdf --extract=n).',
+        'Menyinkronkan penuh keempat pool Azure Container Apps (Media /split & /merge, Office 2-Mode OCR + qpdf, Asset /merge-archive + zstd/rar, Niche Adobe/Corel + Inkscape/LibreOffice) dengan streaming outputStreamUrl R2, serta mengaktifkan perutean 50:50 Round-Robin (auto_rotate_hybrid) lintas seluruh 4 pool dan endpoint /api/v1/convert/batch-merge dengan failover otomatis.',
+        'Memperbarui seluruh manifest SEO, Schema.org JSON-LD, OpenGraph dinamis (/api/og), sitemap.xml, humans.txt, serta 7 varian AI crawler (/llms.txt, /llms-full.txt, /llvm.txt, dll.) ke 286 format & v0.8.0-dev.',
+      ],
+      en: [
+        'Expanded the catalog to 286 formats across 12 categories by adding 32 Adobe & Corel extensions: Publishing & Forms (INDD, IDML, INDT, FM, MIF, XMP, XFDF, FDF, PRPROJ, AEPX), Vector & UI (AIT, XD, FXG, CDT, CMX, CSL, WPG, CCX, DES), Assets & Raster (ASE, ACO, ACT, GRD, ABR, CUBE, CPT, PSP, PSPIMAGE, RIF), Corel Office (QPW, SHW), and F4V video — including instant browser-local parsers for 16 XML/ZIP/palette formats.',
+        'Launched 2-Mode PDF OCR in PDF Studio and Advanced Options: preserving Option 1 Text Extraction (.txt/.md) alongside Option 2 Searchable Text PDF with zero overlapping text in both Dual-Layer Sandwiched and Reflowed Clean A4 sub-modes, plus an optional Anti-Copy PIN lock (qpdf --extract=n).',
+        'Achieved full parity across all 4 Azure Container Apps pools (Media /split & /merge, Office 2-Mode OCR + qpdf, Asset /merge-archive + zstd/rar, Niche Adobe/Corel + Inkscape/LibreOffice) with R2 outputStreamUrl streaming and 50:50 Round-Robin (auto_rotate_hybrid) routing across all 4 pools and /api/v1/convert/batch-merge.',
+        'Synchronized SEO metadata, Schema.org JSON-LD, dynamic OpenGraph cards (/api/og), sitemap.xml, humans.txt, and all 7 AI crawler manifests (/llms.txt, /llms-full.txt, /llvm.txt, etc.) to 286 formats & v0.8.0-dev.',
+      ],
+    },
+  },
+  {
+    version: 'v0.7.0-dev',
+    date: '2026-12-07',
+    channel: 'dev',
+    tags: ['formats', 'architecture', 'security'],
+    summaryMetrics: {
+      id: 'Perbaikan SSO ?code= · PDF Studio Lengkap + VZ Forms · Split/Merge Media & Arsip · .zst/.lz4/.br & Ekstrak .rar',
+      en: 'SSO ?code= Fix · Complete PDF Studio + VZ Forms · Split/Merge Media & Archives · .zst/.lz4/.br & .rar Extract',
+    },
+    title: {
+      id: 'Perbaikan Callback Galbay SSO, PDF Studio Lengkap + Integrasi VZ Forms, Split/Merge Media & Arsip serta Dukungan .zst/.rar',
+      en: 'Galbay SSO Callback Fix, Complete PDF Studio + VZ Forms Integration, Media/Archive Split & Merge, and .zst/.rar Support',
+    },
+    highlights: {
+      id: [
+        'Memperbaiki bug callback Galbay SSO yang sebelumnya terjebak dengan parameter ?code= di URL, mengoptimalkan bottom-sheet akun mobile + bottom navbar bergaya ekosistem vz.gay, serta menambahkan unggahan chunk adaptif 5 MiB (mobile/low-end) / 20 MiB (desktop).',
+        'Menghadirkan PDF Studio Lengkap ala iLovePDF & Smallpdf: Atur Halaman drag-and-drop (Organize), Kompres, Edit/Tanda Tangan/Anotasi/Nomor Halaman, Crop, Redact Sensor, Flatten Form, Deteksi & Isi Formulir PDF + Ekspor skema .vzform ke VZ Forms (forms.vz.gay), Bandingkan 2 PDF (Compare), Repair PDF, PDF/A ISO, serta Translate Dokumen 2-Mode (Gratis & BYOK API dengan SSRF guard).',
+        'Menambahkan Split & Merge Video/Audio (rentang waktu detik/menit+frame, bagi rata N bagian, atau per durasi tetap) dengan unduhan ZIP / ZIP-in-ZIP, preset resolusi hingga 144p/96p + custom & FPS slow-motion, penggabungan arsip lintas ekstensi, dukungan .zst/.lz4/.br/.m4r/.mka/.heics, serta ekstrak .rar (input-only).',
+      ],
+      en: [
+        'Fixed the Galbay SSO callback stuck ?code= URL issue, optimized the mobile account bottom-sheet and vz.gay-style bottom navbar, and added adaptive chunked uploads (5 MiB mobile/low-end, 20 MiB desktop).',
+        'Built a comprehensive PDF Studio inspired by iLovePDF & Smallpdf: visual drag-and-drop Organize Pages, Compress, Sign/Annotate/Page Numbers, Crop, Redact, Flatten, Interactive PDF Forms + .vzform export to VZ Forms (forms.vz.gay), Side-by-side Compare, Repair, PDF/A ISO, and 2-Mode Document Translate (Free & BYOK API with SSRF protection).',
+        'Added Video/Audio Split & Merge (time ranges with frames, N equal parts, or fixed duration) with ZIP / ZIP-in-ZIP downloads, video resolutions down to 144p/96p + custom & slow-motion FPS, cross-extension archive merging, .zst/.lz4/.br/.m4r/.mka/.heics support, and input-only .rar extraction.',
+      ],
+    },
+  },
   {
     version: 'v0.6.0-dev',
     date: '2026-12-07',

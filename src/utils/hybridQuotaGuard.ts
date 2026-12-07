@@ -448,7 +448,7 @@ export class SmartQuotaEgressGuard {
       };
     }
 
-    // 4. Explicit dual-cloud primary override from Admin Panel (when neither is soft-capped)
+    // 4. Explicit dual-cloud primary override from Admin Panel / wrangler.toml (when neither is soft-capped)
     if (params.modeOverride === 'azure_primary_cf_fallback') {
       return {
         primary: 'azure_worker',
@@ -456,6 +456,23 @@ export class SmartQuotaEgressGuard {
         decisionKind: 'manual_override',
         reason: 'Mode azure_primary_cf_fallback aktif (dalam batas kuota aman).',
       };
+    }
+    if (params.modeOverride === 'auto_rotate_hybrid') {
+      const counter = Math.max(0, Math.floor(params.rotationCounter ?? 0));
+      const useCfThisTurn = counter % 2 === 0;
+      return useCfThisTurn
+        ? {
+            primary: 'cf_container',
+            fallback: 'azure_worker',
+            decisionKind: 'smart_rotation',
+            reason: `Mode 50:50 Round-Robin (auto_rotate_hybrid) memilih Cloudflare Containers untuk pool ${params.poolKey} (turn #${counter}).`,
+          }
+        : {
+            primary: 'azure_worker',
+            fallback: 'cf_container',
+            decisionKind: 'smart_rotation',
+            reason: `Mode 50:50 Round-Robin (auto_rotate_hybrid) memilih Azure Container Apps untuk pool ${params.poolKey} (turn #${counter}).`,
+          };
     }
 
     const profile = POOL_RESOURCE_PROFILES[params.poolKey];
@@ -520,10 +537,8 @@ export class SmartQuotaEgressGuard {
     }
 
     // Near-equal usage % (e.g., start of month): 3:1 Azure-weighted rotation matching 4.4x GiB-s free ratio
-    // (or 50:50 if admin explicitly selected auto_rotate_hybrid)
     const counter = Math.max(0, Math.floor(params.rotationCounter ?? 0));
-    const useCfThisTurn =
-      params.modeOverride === 'auto_rotate_hybrid' ? counter % 2 === 0 : counter % 4 === 0;
+    const useCfThisTurn = counter % 4 === 0;
     return useCfThisTurn
       ? {
           primary: 'cf_container',

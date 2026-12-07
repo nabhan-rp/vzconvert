@@ -59,22 +59,56 @@ export function hasAuth0CallbackParams(search: string): {
   hasError: boolean;
   errorDescription: string | null;
   hasCodeAndState: boolean;
+  hasOrphanCode: boolean;
+  hasAnyCallbackParam: boolean;
 } {
   const query = search.startsWith('?') ? search.slice(1) : search;
   const params = new URLSearchParams(query);
   const error = params.get('error');
   const errorDesc = params.get('error_description');
+  const code = params.get('code');
+  const state = params.get('state');
   const hasError = Boolean(error);
-  const hasCodeAndState = Boolean(params.get('code') && params.get('state'));
+  const hasCodeAndState = Boolean(code && state);
+  const hasOrphanCode = Boolean((code && !state) || (!code && state));
 
   return {
     hasError,
     errorDescription: hasError ? errorDesc || error || 'Gagal memproses callback Auth0.' : null,
     hasCodeAndState,
+    hasOrphanCode,
+    hasAnyCallbackParam: hasError || hasCodeAndState || hasOrphanCode,
   };
 }
 
+/**
+ * Pure helper that strips Auth0 OAuth callback parameters (`code`, `state`, `error`,
+ * `error_description`, `session_state`) from a URL while preserving unrelated query params and hash.
+ */
+export function stripAuth0CallbackParamsFromUrl(
+  pathname: string,
+  search: string,
+  hash = ''
+): string {
+  const query = search.startsWith('?') ? search.slice(1) : search;
+  const params = new URLSearchParams(query);
+  for (const key of ['code', 'state', 'error', 'error_description', 'session_state']) {
+    params.delete(key);
+  }
+  const remaining = params.toString();
+  const cleanPath = pathname || '/';
+  return `${cleanPath}${remaining ? `?${remaining}` : ''}${hash || ''}`;
+}
+
 let auth0ClientSingleton: Auth0Client | null = null;
+let inFlightInitPromise: Promise<Auth0InitResult> | null = null;
+let lastConsumedCallbackKey: string | null = null;
+
+export function resetAuth0InitForTest(): void {
+  auth0ClientSingleton = null;
+  inFlightInitPromise = null;
+  lastConsumedCallbackKey = null;
+}
 
 async function getOrCreateAuth0Client(): Promise<Auth0Client | null> {
   if (typeof window === 'undefined') {
@@ -87,6 +121,7 @@ async function getOrCreateAuth0Client(): Promise<Auth0Client | null> {
   auth0ClientSingleton = await createAuth0Client({
     domain: cfg.domain,
     clientId: cfg.clientId,
+    cacheLocation: 'memory',
     authorizationParams: {
       redirect_uri: window.location.origin,
     },
@@ -99,67 +134,191 @@ export interface Auth0InitResult {
   user: User | null;
   accessToken: string | null;
   error: string | null;
+  /**
+   * True ONLY when the current URL explicitly carried an OAuth redirect callback error
+   * (`?error=...` or failed `code`/`state` exchange). Background init failures (e.g. offline PWA,
+   * restricted storage, insecure local preview) set this to false so the login modal NEVER pops up
+   * unprompted on initial page load.
+   */
+  isCallbackError: boolean;
+  cleanedUrl?: string | null;
+}
+
+export interface Auth0InitRuntimeDeps {
+  getClient?: () => Promise<{
+    handleRedirectCallback: () => Promise<unknown>;
+    isAuthenticated: () => Promise<boolean>;
+    getUser: () => Promise<User | undefined>;
+    getTokenSilently: () => Promise<string>;
+  } | null>;
+  getLocation?: () => { pathname: string; search: string; hash: string; origin: string };
+  replaceUrl?: (nextUrl: string) => void;
+}
+
+export function shouldAutoOpenAuthModal(result: Pick<Auth0InitResult, 'error' | 'isCallbackError'>): boolean {
+  return Boolean(result.error && result.isCallbackError);
 }
 
 /**
  * Initializes the Auth0 SPA client on the browser, processes `error=` or `code=` & `state=`
- * redirect callbacks, cleans the URL via `window.history.replaceState`, and returns session status.
+ * redirect callbacks with a single-flight lock (React StrictMode safe), ALWAYS cleans callback
+ * parameters from the URL via `history.replaceState` in a `finally` block (both success & error),
+ * and returns session status.
+ * Never performs silent cross-subdomain auto-login (`getTokenSilently`/`checkSession`) when unauthenticated.
  */
-export async function initVzAuth0Client(): Promise<Auth0InitResult> {
-  if (typeof window === 'undefined') {
-    return { isAuthenticated: false, user: null, accessToken: null, error: null };
+export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Auth0InitResult> {
+  if (!deps && typeof window === 'undefined') {
+    return { isAuthenticated: false, user: null, accessToken: null, error: null, isCallbackError: false };
   }
 
-  try {
-    const client = await getOrCreateAuth0Client();
-    if (!client) {
-      return { isAuthenticated: false, user: null, accessToken: null, error: null };
-    }
+  if (inFlightInitPromise && !deps) {
+    return inFlightInitPromise;
+  }
 
-    const cb = hasAuth0CallbackParams(window.location.search);
-    if (cb.hasError) {
-      window.history.replaceState({}, document.title, window.location.pathname);
+  const run = async (): Promise<Auth0InitResult> => {
+    const loc = deps?.getLocation
+      ? deps.getLocation()
+      : {
+          pathname: window.location.pathname,
+          search: window.location.search,
+          hash: window.location.hash,
+          origin: window.location.origin,
+        };
+
+    const replaceUrl =
+      deps?.replaceUrl ||
+      ((nextUrl: string) => {
+        if (typeof window !== 'undefined' && window.history?.replaceState) {
+          window.history.replaceState({}, document.title, nextUrl);
+        }
+      });
+
+    const cb = hasAuth0CallbackParams(loc.search);
+    const cleanedUrl = cb.hasAnyCallbackParam
+      ? stripAuth0CallbackParamsFromUrl(loc.pathname, loc.search, loc.hash)
+      : null;
+
+    let handlingExplicitCallback = false;
+    let urlCleaned = false;
+    const ensureUrlCleaned = () => {
+      if (cleanedUrl && !urlCleaned) {
+        urlCleaned = true;
+        try {
+          replaceUrl(cleanedUrl);
+        } catch {
+          // Ignore restricted history API contexts
+        }
+      }
+    };
+
+    try {
+      // Immediately scrub ?error= or orphaned ?code= without waiting for network
+      if (cb.hasError) {
+        ensureUrlCleaned();
+        return {
+          isAuthenticated: false,
+          user: null,
+          accessToken: null,
+          error: cb.errorDescription,
+          isCallbackError: true,
+          cleanedUrl,
+        };
+      }
+
+      if (cb.hasOrphanCode) {
+        // Stale or truncated ?code= without state: scrub cleanly without popping an error modal
+        ensureUrlCleaned();
+      }
+
+      const client = deps?.getClient ? await deps.getClient() : await getOrCreateAuth0Client();
+      if (!client) {
+        return {
+          isAuthenticated: false,
+          user: null,
+          accessToken: null,
+          error: null,
+          isCallbackError: false,
+          cleanedUrl: urlCleaned ? cleanedUrl : null,
+        };
+      }
+
+      if (cb.hasCodeAndState) {
+        const callbackKey = `${loc.pathname}${loc.search}`;
+        if (lastConsumedCallbackKey !== callbackKey) {
+          lastConsumedCallbackKey = callbackKey;
+          handlingExplicitCallback = true;
+          try {
+            await client.handleRedirectCallback();
+          } finally {
+            // CRITICAL: Always strip ?code=&state= even if handleRedirectCallback throws
+            // so the user never gets stuck in an infinite ?code= loop on reload.
+            ensureUrlCleaned();
+          }
+          handlingExplicitCallback = false;
+        } else {
+          ensureUrlCleaned();
+        }
+      }
+
+      const isAuthenticated = await client.isAuthenticated();
+      if (!isAuthenticated) {
+        return {
+          isAuthenticated: false,
+          user: null,
+          accessToken: null,
+          error: null,
+          isCallbackError: false,
+          cleanedUrl: urlCleaned ? cleanedUrl : null,
+        };
+      }
+
+      const user = (await client.getUser()) || null;
+      let accessToken: string | null = null;
+      try {
+        const token = await client.getTokenSilently();
+        accessToken = token || null;
+      } catch {
+        accessToken = null;
+      }
+
+      return {
+        isAuthenticated: true,
+        user,
+        accessToken,
+        error: null,
+        isCallbackError: false,
+        cleanedUrl: urlCleaned ? cleanedUrl : null,
+      };
+    } catch (err) {
+      ensureUrlCleaned();
+      // If callback exchange failed (e.g. expired code or stale state), double-check whether
+      // the SDK still has a valid active session before surfacing an error.
+      const rawMsg = err instanceof Error ? err.message : 'Gagal menginisialisasi sesi Auth0.';
+      const friendlyMsg =
+        /invalid state|missing transaction/i.test(rawMsg)
+          ? 'Sesi callback Galbay SSO sudah kedaluwarsa atau terbuka di tab lain. Silakan klik Masuk kembali.'
+          : rawMsg;
       return {
         isAuthenticated: false,
         user: null,
         accessToken: null,
-        error: cb.errorDescription,
+        error: friendlyMsg,
+        isCallbackError: handlingExplicitCallback,
+        cleanedUrl: urlCleaned ? cleanedUrl : null,
       };
+    } finally {
+      ensureUrlCleaned();
     }
+  };
 
-    if (cb.hasCodeAndState) {
-      await client.handleRedirectCallback();
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
-
-    const isAuthenticated = await client.isAuthenticated();
-    if (!isAuthenticated) {
-      return { isAuthenticated: false, user: null, accessToken: null, error: null };
-    }
-
-    const user = (await client.getUser()) || null;
-    let accessToken: string | null = null;
-    try {
-      const token = await client.getTokenSilently();
-      accessToken = token || null;
-    } catch {
-      accessToken = null;
-    }
-
-    return {
-      isAuthenticated: true,
-      user,
-      accessToken,
-      error: null,
-    };
-  } catch (err) {
-    return {
-      isAuthenticated: false,
-      user: null,
-      accessToken: null,
-      error: err instanceof Error ? err.message : 'Gagal menginisialisasi sesi Auth0.',
-    };
+  if (deps) {
+    return run();
   }
+
+  inFlightInitPromise = run().finally(() => {
+    inFlightInitPromise = null;
+  });
+  return inFlightInitPromise;
 }
 
 export async function loginWithAuth0Redirect(options?: {
@@ -167,7 +326,9 @@ export async function loginWithAuth0Redirect(options?: {
 }): Promise<void> {
   if (typeof window === 'undefined') return;
   const client = await getOrCreateAuth0Client();
-  if (!client) return;
+  if (!client) {
+    throw new Error('Klien Galbay SSO tidak tersedia di browser ini.');
+  }
 
   await client.loginWithRedirect({
     authorizationParams: {

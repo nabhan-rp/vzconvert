@@ -232,8 +232,10 @@ test('VZ Open Package v2.0.0 (.vzdoc & .vzsheet) builder, inspector, and Zip-Sli
   assert.equal(inspectedSheet.extractedRows?.[1][0], 'Workers Paid');
 });
 
-test('exhaustive 245-format N->M routing has zero local-vs-cloud deadlocks (including docx->epub and archive->zip)', async () => {
+test('exhaustive 286-format N->M routing has zero local-vs-cloud deadlocks (including Adobe/Corel, docx->epub and archive->zip)', async () => {
   const {
+    LOCAL_BROWSER_ADOBE_ASSET_INPUTS,
+    LOCAL_BROWSER_ADOBE_ASSET_OUTPUTS,
     LOCAL_BROWSER_AUDIO_INPUTS,
     LOCAL_BROWSER_DATA_INPUTS,
     LOCAL_BROWSER_DATA_OUTPUTS,
@@ -260,8 +262,14 @@ test('exhaustive 245-format N->M routing has zero local-vs-cloud deadlocks (incl
   assert.equal(resolveExecutionTier('rar', 'zip', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('7z', 'zip', 14100), 'cf_container');
   assert.equal(resolveExecutionTier('tar.gz', 'zip', 14100), 'cf_container');
+  assert.equal(resolveExecutionTier('idml', 'md', 14100), 'browser_edge');
+  assert.equal(resolveExecutionTier('ase', 'json', 14100), 'browser_edge');
+  assert.equal(resolveExecutionTier('indd', 'pdf', 14100), 'cf_niche_container');
+  assert.equal(resolveExecutionTier('cdt', 'svg', 14100), 'cf_niche_container');
 
-  // Exhaustive matrix check across ALL 245 formats x all supported targets
+  const { isLocalAdobeCorelFormat } = await import('./adobeCorelEngine');
+
+  // Exhaustive matrix check across ALL 286 formats x all supported targets
   let checkedPairs = 0;
   const deadlocks: string[] = [];
   for (const fmt of ALL_FORMATS) {
@@ -273,6 +281,10 @@ test('exhaustive 245-format N->M routing has zero local-vs-cloud deadlocks (incl
       if (tier === 'browser_edge' || tier === 'cf_worker') {
         const isProvablySupportedLocally =
           (tgt === 'zip' && srcSpec?.category !== 'archive') ||
+          (src === 'pdf' && tgt === 'vzform') ||
+          (isLocalAdobeCorelFormat(src) &&
+            (LOCAL_BROWSER_ADOBE_ASSET_OUTPUTS.has(tgt) || LOCAL_BROWSER_DOC_OUTPUTS.has(tgt) || tgt === 'vzform')) ||
+          (LOCAL_BROWSER_ADOBE_ASSET_INPUTS.has(src) && LOCAL_BROWSER_ADOBE_ASSET_OUTPUTS.has(tgt)) ||
           (LOCAL_BROWSER_VZ_SHEET_INPUTS.has(src) && LOCAL_BROWSER_VZ_SHEET_OUTPUTS.has(tgt)) ||
           (srcSpec?.category === 'vz_native' && LOCAL_BROWSER_VZ_DOC_OUTPUTS.has(tgt)) ||
           ((src === 'pptx' || src === 'epub') && LOCAL_BROWSER_DOC_OUTPUTS.has(tgt)) ||

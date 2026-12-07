@@ -267,6 +267,28 @@ const server = http.createServer(async (req, res) => {
           await downloadInputStreamToFile(resolvedInputUrl, inputPath);
         }
 
+        const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
+        const cleanArgStr = (v, max = 180) =>
+          typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
+        const buildPandocMetaArgs = () => {
+          const mArgs = [];
+          const pTitle = cleanArgStr(opts.ebookTitle || opts.docTitle || opts.pdfTitle);
+          const pAuthor = cleanArgStr(opts.ebookAuthor || opts.docAuthor || opts.pdfAuthor);
+          const pSubject = cleanArgStr(opts.docSubject || opts.pdfSubject, 200);
+          const pKeywords = cleanArgStr(opts.docKeywords || opts.pdfKeywords, 240);
+          const pLang = cleanArgStr(opts.ebookLanguage, 16);
+          const pPub = cleanArgStr(opts.ebookPublisher, 160);
+          const pDesc = cleanArgStr(opts.ebookDescription || opts.docDescription, 320);
+          if (pTitle) mArgs.push('-M', `title=${pTitle}`);
+          if (pAuthor) mArgs.push('-M', `author=${pAuthor}`);
+          if (pSubject) mArgs.push('-M', `subject=${pSubject}`);
+          if (pKeywords) mArgs.push('-M', `keywords=${pKeywords}`);
+          if (pLang && /^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$/.test(pLang)) mArgs.push('-M', `lang=${pLang}`);
+          if (pPub) mArgs.push('-M', `publisher=${pPub}`);
+          if (pDesc) mArgs.push('-M', `description=${pDesc}`);
+          return mArgs;
+        };
+
         if (srcExt === 'djvu') {
           if (dstExt === 'txt') {
             expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.txt`);
@@ -279,18 +301,30 @@ const server = http.createServer(async (req, res) => {
           (PANDOC_EXTS.has(srcExt) && PANDOC_TARGETS.has(dstExt)) ||
           (PANDOC_OFFICE_TO_EBOOK_INPUTS.has(srcExt) && PANDOC_ONLY_TARGETS.has(dstExt))
         ) {
-          await runCmd('pandoc', [inputPath, '-o', expectedOutputPath]);
+          await runCmd('pandoc', [inputPath, ...buildPandocMetaArgs(), '-o', expectedOutputPath]);
         } else if (PANDOC_EXTS.has(srcExt) && dstExt === 'pdf') {
           const tmpHtml = assertConfinedPath(workDir, `${outputBase}.html`);
-          await runCmd('pandoc', [inputPath, '-o', tmpHtml]);
+          await runCmd('pandoc', [inputPath, ...buildPandocMetaArgs(), '-o', tmpHtml]);
           await runCmd('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', workDir, tmpHtml]);
           expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
         } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'pdf') {
           expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.pdf`);
-          await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, expectedOutputPath]);
-        } else if (ocrEnabled && srcExt === 'pdf' && dstExt === 'txt') {
+          const ocrSubMode = opts.ocrPdfSubMode === 'reflowed_clean' ? 'reflowed_clean' : 'dual_layer';
+          if (ocrSubMode === 'reflowed_clean') {
+            const tmpOcrPdf = assertConfinedPath(workDir, path.join(workDir, 'ocr-dual-temp.pdf'));
+            const tmpTxt = assertConfinedPath(workDir, path.join(workDir, 'ocr-reflow.txt'));
+            const tmpHtml = assertConfinedPath(workDir, path.join(workDir, 'ocr-reflow.html'));
+            await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', '--deskew', inputPath, tmpOcrPdf]);
+            await runCmd('pdftotext', ['-layout', tmpOcrPdf, tmpTxt]);
+            await runCmd('pandoc', [tmpTxt, '-f', 'plain', '-t', 'html5', '--standalone', ...buildPandocMetaArgs(), '-o', tmpHtml]);
+            await runCmd('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', workDir, tmpHtml]);
+            expectedOutputPath = assertConfinedPath(workDir, path.join(workDir, 'ocr-reflow.pdf'));
+          } else {
+            await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', '--deskew', '--output-type', 'pdf', inputPath, expectedOutputPath]);
+          }
+        } else if (ocrEnabled && srcExt === 'pdf' && (dstExt === 'txt' || dstExt === 'md')) {
           const ocrPdf = assertConfinedPath(workDir, path.join(workDir, 'ocr-temp.pdf'));
-          expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.txt`);
+          expectedOutputPath = assertConfinedPath(workDir, `${outputBase}.${dstExt}`);
           await runCmd('ocrmypdf', ['-l', ocrLang, '--skip-text', inputPath, ocrPdf]);
           await runCmd('pdftotext', [ocrPdf, expectedOutputPath]);
         } else if (srcExt === 'pdf' && dstExt === 'pdf') {
@@ -303,10 +337,23 @@ const server = http.createServer(async (req, res) => {
         }
 
         // Apply allowlisted PDF post-processing (Unlock, Ghostscript Compression/Resize/Metadata, qpdf Lock/Permissions)
-        const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
         if (dstExt === 'pdf') {
           const cleanPdfStr = (v, max = 180) =>
             typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f()\\]/g, ' ').trim().slice(0, max) : '';
+
+          // 0. Repair PDF XRef/Catalog if requested
+          if (opts.pdfRepair === true) {
+            const repairedPath = assertConfinedPath(workDir, path.join(workDir, 'repaired.pdf'));
+            try {
+              await runCmd('qpdf', ['--warning-exit-0', expectedOutputPath, repairedPath]);
+              expectedOutputPath = repairedPath;
+            } catch {
+              // Fallback to Ghostscript rewrite if qpdf fails on severely broken PDF
+              const gsRepaired = assertConfinedPath(workDir, path.join(workDir, 'gs-repaired.pdf'));
+              await runCmd('gs', ['-o', gsRepaired, '-sDEVICE=pdfwrite', '-dPDFSETTINGS=/prepress', expectedOutputPath]);
+              expectedOutputPath = gsRepaired;
+            }
+          }
 
           // 1. Unlock PDF if unlock password provided
           const unlockPw = typeof opts.pdfUnlockPassword === 'string' ? opts.pdfUnlockPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
@@ -316,7 +363,7 @@ const server = http.createServer(async (req, res) => {
             expectedOutputPath = decryptedPath;
           }
 
-          // 2. Ghostscript compression / page size / classic PDF metadata pdfmark
+          // 2. Ghostscript compression / standard or custom page size (mm/cm/in/ft) / classic PDF metadata pdfmark / PDF/A-2b
           const ALLOWED_COMP = new Set(['screen', 'ebook', 'printer', 'prepress']);
           const PAGE_PT = {
             A4: [595, 842],
@@ -327,21 +374,35 @@ const server = http.createServer(async (req, res) => {
             F4: [612, 936],
           };
           const compPreset = typeof opts.pdfCompression === 'string' && ALLOWED_COMP.has(opts.pdfCompression) ? opts.pdfCompression : null;
-          const pageDim = typeof opts.pageSize === 'string' && PAGE_PT[opts.pageSize] ? PAGE_PT[opts.pageSize] : null;
+          let pageDim = typeof opts.pageSize === 'string' && PAGE_PT[opts.pageSize] ? PAGE_PT[opts.pageSize] : null;
+          if (opts.pageSize === 'custom') {
+            const cw = Number(opts.pdfCustomWidth);
+            const ch = Number(opts.pdfCustomHeight);
+            const u = opts.pdfCustomUnit;
+            const factor = u === 'cm' ? 72 / 2.54 : u === 'in' ? 72 : u === 'ft' ? 864 : 72 / 25.4;
+            if (Number.isFinite(cw) && cw > 0 && Number.isFinite(ch) && ch > 0) {
+              const wPt = Math.max(36, Math.min(14400, Math.round(cw * factor)));
+              const hPt = Math.max(36, Math.min(14400, Math.round(ch * factor)));
+              pageDim = [wPt, hPt];
+            }
+          }
           const pdfMetaPairs = [
             ['Title', cleanPdfStr(opts.pdfTitle || opts.docTitle)],
-            ['Author', cleanPdfStr(opts.pdfAuthor)],
-            ['Subject', cleanPdfStr(opts.pdfSubject, 200)],
-            ['Keywords', cleanPdfStr(opts.pdfKeywords, 240)],
+            ['Author', cleanPdfStr(opts.pdfAuthor || opts.docAuthor)],
+            ['Subject', cleanPdfStr(opts.pdfSubject || opts.docSubject, 200)],
+            ['Keywords', cleanPdfStr(opts.pdfKeywords || opts.docKeywords, 240)],
             ['Creator', cleanPdfStr(opts.pdfCreator, 120)],
             ['Producer', cleanPdfStr(opts.pdfProducer, 120)],
           ].filter(([, val]) => Boolean(val));
+          const isPdfA2b = opts.pdfConformance === 'pdfa-2b';
 
-          if (compPreset || pageDim || pdfMetaPairs.length > 0) {
+          if (compPreset || pageDim || pdfMetaPairs.length > 0 || isPdfA2b) {
             const gsOut = assertConfinedPath(workDir, path.join(workDir, 'gs-processed.pdf'));
             const gsArgs = [
               '-sDEVICE=pdfwrite',
-              '-dCompatibilityLevel=1.5',
+              ...(isPdfA2b
+                ? ['-dPDFA=2', '-sColorConversionStrategy=RGB', '-dPDFACompatibilityPolicy=1']
+                : ['-dCompatibilityLevel=1.5']),
               '-dNOPAUSE',
               '-dQUIET',
               '-dBATCH',
@@ -350,8 +411,11 @@ const server = http.createServer(async (req, res) => {
             if (compPreset) gsArgs.push(`-dPDFSETTINGS=/${compPreset}`);
             if (pageDim) {
               const isLandscape = opts.pageOrientation === 'landscape';
-              const w = isLandscape ? pageDim[1] : pageDim[0];
-              const h = isLandscape ? pageDim[0] : pageDim[1];
+              const isPortrait = opts.pageOrientation === 'portrait';
+              let w = pageDim[0];
+              let h = pageDim[1];
+              if (isLandscape && w < h) [w, h] = [h, w];
+              else if (isPortrait && w > h) [w, h] = [h, w];
               gsArgs.push('-dFIXEDMEDIA', '-dPDFFitPage', `-dDEVICEWIDTHPOINTS=${w}`, `-dDEVICEHEIGHTPOINTS=${h}`);
             }
             gsArgs.push(expectedOutputPath);
@@ -365,17 +429,19 @@ const server = http.createServer(async (req, res) => {
             expectedOutputPath = gsOut;
           }
 
-          // 3. qpdf AES-256 Encryption & Permission Locks (Open/Owner Password, Print/Modify/Copy/Lock All)
+          // 3. qpdf AES-256 Encryption & Permission Locks (Open/Owner Password, Print/Modify/Copy/Lock All, OCR Copy-Protection PIN)
           const userPw = typeof opts.pdfUserPassword === 'string' ? opts.pdfUserPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
-          const ownerPw = typeof opts.pdfOwnerPassword === 'string' ? opts.pdfOwnerPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
-          const hasLockFlags = opts.pdfLockAll === true || opts.pdfAllowPrint === false || opts.pdfAllowModify === false || opts.pdfAllowCopy === false;
+          const ocrCopyPin = typeof opts.ocrCopyProtectionPin === 'string' ? opts.ocrCopyProtectionPin.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '';
+          const ownerPw = (typeof opts.pdfOwnerPassword === 'string' ? opts.pdfOwnerPassword.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64) : '') || ocrCopyPin;
+          const denyCopy = opts.pdfAllowCopy === false || Boolean(ocrCopyPin);
+          const hasLockFlags = opts.pdfLockAll === true || opts.pdfAllowPrint === false || opts.pdfAllowModify === false || denyCopy;
           if (userPw || ownerPw || hasLockFlags) {
             const encOut = assertConfinedPath(workDir, path.join(workDir, 'protected.pdf'));
             const effectiveOwner = ownerPw || userPw || crypto.randomBytes(12).toString('hex');
             const lockAll = opts.pdfLockAll === true;
             const allowPrint = lockAll ? 'none' : (opts.pdfAllowPrint === false ? 'none' : 'full');
             const allowModify = lockAll ? 'none' : (opts.pdfAllowModify === false ? 'none' : 'all');
-            const allowExtract = lockAll ? 'n' : (opts.pdfAllowCopy === false ? 'n' : 'y');
+            const allowExtract = lockAll || denyCopy ? 'n' : 'y';
             await runCmd('qpdf', [
               '--encrypt', userPw, effectiveOwner, '256',
               `--print=${allowPrint}`,

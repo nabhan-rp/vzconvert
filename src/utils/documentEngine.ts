@@ -6,7 +6,44 @@
 import JSZip from 'jszip';
 import { marked } from 'marked';
 import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
+import {
+  resolvePdfDimensionsPt,
+  type PdfCustomUnit,
+} from './advancedOptionsMatrix';
 import { escapeXml, unescapeXml } from './tabularEngine';
+
+export interface OfficeDocMetadata {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  company?: string;
+  description?: string;
+}
+
+export interface EpubBookMetadata {
+  title?: string;
+  author?: string;
+  language?: string;
+  publisher?: string;
+  isbn?: string;
+  description?: string;
+}
+
+export interface PdfBuildMetadataOptions {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  producer?: string;
+  pageSize?: PdfPaperSize;
+  pdfCustomWidth?: number;
+  pdfCustomHeight?: number;
+  pdfCustomUnit?: PdfCustomUnit;
+  pageOrientation?: 'auto' | 'portrait' | 'landscape';
+  watermark?: string;
+}
 
 const MAX_ARCHIVE_ENTRIES = 250;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024; // 64 MB cap
@@ -173,9 +210,18 @@ export async function parseDocxToMarkdown(bytes: Uint8Array): Promise<string> {
 }
 
 /**
- * Builds a valid Microsoft Word (.docx) OOXML package from Markdown/plain text.
+ * Builds a valid Microsoft Word (.docx) OOXML package from Markdown/plain text with full Core & App metadata.
  */
-export async function buildDocxBytes(markdown: string, title = 'VZ Convert Document'): Promise<Uint8Array> {
+export async function buildDocxBytes(
+  markdown: string,
+  titleOrMeta: string | OfficeDocMetadata = 'VZ Convert Document'
+): Promise<Uint8Array> {
+  const meta: OfficeDocMetadata =
+    typeof titleOrMeta === 'string' ? { title: titleOrMeta } : titleOrMeta || {};
+  const title = meta.title?.trim() || 'VZ Convert Document';
+  const author = meta.author?.trim() || 'VZ Convert (convert.vz.gay)';
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
   const zip = new JSZip();
 
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -183,11 +229,15 @@ export async function buildDocxBytes(markdown: string, title = 'VZ Convert Docum
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
 </Types>`;
 
   const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
 </Relationships>`;
 
   const lines = markdown.split(/\r?\n/);
@@ -217,10 +267,28 @@ export async function buildDocxBytes(markdown: string, title = 'VZ Convert Docum
   </w:body>
 </w:document>`;
 
+  const coreXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>${escapeXml(title)}</dc:title>
+  <dc:creator>${escapeXml(author)}</dc:creator>
+  ${meta.subject ? `<dc:subject>${escapeXml(meta.subject)}</dc:subject>` : ''}
+  ${meta.keywords ? `<cp:keywords>${escapeXml(meta.keywords)}</cp:keywords>` : ''}
+  ${meta.description ? `<dc:description>${escapeXml(meta.description)}</dc:description>` : ''}
+  <dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified>
+</cp:coreProperties>`;
+
+  const appXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Application>VZ Convert (convert.vz.gay)</Application>
+  ${meta.company ? `<Company>${escapeXml(meta.company)}</Company>` : ''}
+</Properties>`;
+
   zip.file('[Content_Types].xml', contentTypes);
   zip.file('_rels/.rels', rels);
   zip.file('word/document.xml', documentXml);
-  zip.file('docProps/core.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${escapeXml(title)}</dc:title><dc:creator>VZ Convert (convert.vz.gay)</dc:creator></cp:coreProperties>`);
+  zip.file('docProps/core.xml', coreXml);
+  zip.file('docProps/app.xml', appXml);
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
@@ -254,9 +322,19 @@ export async function parseOdtToMarkdown(bytes: Uint8Array): Promise<string> {
 }
 
 /**
- * Builds an OpenDocument Text (.odt) file compatible with LibreOffice Writer & VZ Docs.
+ * Builds an OpenDocument Text (.odt) file compatible with LibreOffice Writer & VZ Docs,
+ * including a standards-compliant `meta.xml` registered in `META-INF/manifest.xml`.
  */
-export async function buildOdtBytes(markdown: string, title = 'VZ Convert Document'): Promise<Uint8Array> {
+export async function buildOdtBytes(
+  markdown: string,
+  titleOrMeta: string | OfficeDocMetadata = 'VZ Convert Document'
+): Promise<Uint8Array> {
+  const meta: OfficeDocMetadata =
+    typeof titleOrMeta === 'string' ? { title: titleOrMeta } : titleOrMeta || {};
+  const title = meta.title?.trim() || 'VZ Convert Document';
+  const author = meta.author?.trim() || 'VZ Convert (convert.vz.gay)';
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
   const zip = new JSZip();
   zip.file('mimetype', 'application/vnd.oasis.opendocument.text', { compression: 'STORE' });
 
@@ -264,6 +342,7 @@ export async function buildOdtBytes(markdown: string, title = 'VZ Convert Docume
 <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
   <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>
   <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+  <manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
 </manifest:manifest>`;
 
   const lines = markdown.split(/\r?\n/);
@@ -285,9 +364,31 @@ export async function buildOdtBytes(markdown: string, title = 'VZ Convert Docume
     })
     .join('\n      ');
 
+  const keywordsXml = (meta.keywords || '')
+    .split(/[,;]+/)
+    .map((k) => k.trim())
+    .filter(Boolean)
+    .map((k) => `<meta:keyword>${escapeXml(k)}</meta:keyword>`)
+    .join('\n    ');
+
+  const metaXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" office:version="1.2">
+  <office:meta>
+    <meta:generator>VZ Convert (convert.vz.gay)</meta:generator>
+    <dc:title>${escapeXml(title)}</dc:title>
+    <meta:initial-creator>${escapeXml(author)}</meta:initial-creator>
+    <dc:creator>${escapeXml(author)}</dc:creator>
+    ${meta.subject ? `<dc:subject>${escapeXml(meta.subject)}</dc:subject>` : ''}
+    ${meta.description ? `<dc:description>${escapeXml(meta.description)}</dc:description>` : ''}
+    ${keywordsXml}
+    ${meta.company ? `<meta:user-defined meta:name="Company">${escapeXml(meta.company)}</meta:user-defined>` : ''}
+    <meta:creation-date>${nowIso}</meta:creation-date>
+    <dc:date>${nowIso}</dc:date>
+  </office:meta>
+</office:document-meta>`;
+
   const contentXml = `<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.2">
-  <office:meta><dc:title>${escapeXml(title)}</dc:title></office:meta>
   <office:body>
     <office:text>
       ${nodesXml}
@@ -296,6 +397,7 @@ export async function buildOdtBytes(markdown: string, title = 'VZ Convert Docume
 </office:document-content>`;
 
   zip.file('META-INF/manifest.xml', manifest);
+  zip.file('meta.xml', metaXml);
   zip.file('content.xml', contentXml);
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
@@ -314,26 +416,41 @@ function sanitizePdfWinAnsi(input: string): string {
 }
 
 /**
- * Generates a real, multi-page A4/Letter PDF document from Markdown/Text using pdf-lib.
+ * Generates a real, multi-page PDF document from Markdown/Text using pdf-lib,
+ * supporting standard & custom dimensions (mm/cm/in/ft), orientation, and all 6 PDF Info Dictionary tags.
  */
 export async function buildPdfFromMarkdown(
   markdown: string,
-  options?: { title?: string; pageSize?: PdfPaperSize; watermark?: string }
+  options?: PdfBuildMetadataOptions
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(sanitizePdfWinAnsi(options?.title || 'VZ Convert Document'));
-  pdfDoc.setCreator('VZ Convert — convert.vz.gay');
-  pdfDoc.setProducer('pdf-lib (vz.gay ecosystem)');
+  if (options?.author) pdfDoc.setAuthor(sanitizePdfWinAnsi(options.author));
+  if (options?.subject) pdfDoc.setSubject(sanitizePdfWinAnsi(options.subject));
+  if (options?.keywords) {
+    const kwList = options.keywords
+      .split(/[,;]+/)
+      .map((k) => sanitizePdfWinAnsi(k.trim()))
+      .filter(Boolean);
+    if (kwList.length > 0) pdfDoc.setKeywords(kwList);
+  }
+  pdfDoc.setCreator(sanitizePdfWinAnsi(options?.creator || 'VZ Convert — convert.vz.gay'));
+  pdfDoc.setProducer(sanitizePdfWinAnsi(options?.producer || 'pdf-lib (vz.gay ecosystem)'));
 
   const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-  const [pageWidth, pageHeight] =
-    (options?.pageSize && PDF_PAPER_DIMENSIONS_PT[options.pageSize]) || PDF_PAPER_DIMENSIONS_PT.A4;
-  const marginX = 52;
-  const marginTop = 56;
-  const marginBottom = 52;
-  const maxLineWidth = pageWidth - marginX * 2;
+  const [pageWidth, pageHeight] = resolvePdfDimensionsPt({
+    pageSize: options?.pageSize || 'A4',
+    customWidth: options?.pdfCustomWidth,
+    customHeight: options?.pdfCustomHeight,
+    customUnit: options?.pdfCustomUnit,
+    orientation: options?.pageOrientation,
+  });
+  const marginX = Math.min(52, Math.max(16, pageWidth * 0.08));
+  const marginTop = Math.min(56, Math.max(20, pageHeight * 0.07));
+  const marginBottom = Math.min(52, Math.max(20, pageHeight * 0.06));
+  const maxLineWidth = Math.max(40, pageWidth - marginX * 2);
 
   let page = pdfDoc.addPage([pageWidth, pageHeight]);
   let cursorY = pageHeight - marginTop;
@@ -435,6 +552,48 @@ export async function buildPdfFromMarkdown(
   return pdfDoc.save();
 }
 
+function decodePdfHexLiteral(hex: string): string {
+  const clean = hex.replace(/\s+/g, '');
+  const out: number[] = [];
+  for (let i = 0; i + 1 < clean.length; i += 2) {
+    const code = parseInt(clean.slice(i, i + 2), 16);
+    if (Number.isFinite(code) && code >= 32 && code <= 126) {
+      out.push(code);
+    } else if (code === 9 || code === 10 || code === 13) {
+      out.push(32);
+    }
+  }
+  return String.fromCharCode(...out).trim();
+}
+
+async function tryInflateFlateStream(rawBytes: Uint8Array): Promise<string | null> {
+  if (typeof DecompressionStream === 'undefined') return null;
+  try {
+    const ds = new DecompressionStream('deflate');
+    const blob = new Blob([rawBytes as unknown as BlobPart]);
+    const decompressedStream = blob.stream().pipeThrough(ds);
+    const ab = await new Response(decompressedStream).arrayBuffer();
+    return new TextDecoder('latin1').decode(new Uint8Array(ab));
+  } catch {
+    return null;
+  }
+}
+
+function collectPdfTextOperators(streamText: string, bucket: string[]): void {
+  const regex = /(?:\(([\x20-\x7E\\]{2,220})\)|<([0-9A-Fa-f\s]{4,440})>)\s*Tj/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(streamText)) !== null) {
+    if (match[1]) {
+      const lit = match[1].replace(/\\([()\\])/g, '$1').trim();
+      if (lit) bucket.push(lit);
+    } else if (match[2]) {
+      const hexDecoded = decodePdfHexLiteral(match[2]);
+      if (hexDecoded) bucket.push(hexDecoded);
+    }
+    if (bucket.length >= 160) break;
+  }
+}
+
 /**
  * Lightweight PDF text metadata & content string extractor for browser/edge preview.
  */
@@ -449,11 +608,30 @@ export async function extractPdfSummary(bytes: Uint8Array): Promise<{
   const author = pdfDoc.getAuthor() || 'Unknown';
   const pageCount = pdfDoc.getPageCount();
 
-  // Best-effort lightweight ASCII literal extraction from uncompressed streams
+  const literalMatches: string[] = [];
+
+  // 1. Best-effort lightweight ASCII & Hex literal extraction from uncompressed streams
   const rawLatin = new TextDecoder('latin1').decode(bytes);
-  const literalMatches = Array.from(rawLatin.matchAll(/\(([\x20-\x7E]{3,140})\)\s*Tj/g))
-    .map((m) => m[1].replace(/\\([()\\])/g, '$1'))
-    .slice(0, 120);
+  collectPdfTextOperators(rawLatin, literalMatches);
+
+  // 2. Also inspect FlateDecode streams inside pdfDoc context (e.g. pdf-lib generated PDFs)
+  if (literalMatches.length === 0) {
+    try {
+      const entries = pdfDoc.context.enumerateIndirectObjects();
+      for (const [, obj] of entries) {
+        const anyObj = obj as { contents?: Uint8Array; dict?: { entries?: () => Iterable<[unknown, unknown]> } };
+        if (anyObj && anyObj.contents instanceof Uint8Array && anyObj.contents.byteLength > 0) {
+          const inflated = await tryInflateFlateStream(anyObj.contents);
+          if (inflated) {
+            collectPdfTextOperators(inflated, literalMatches);
+            if (literalMatches.length >= 160) break;
+          }
+        }
+      }
+    } catch {
+      // Fallback gracefully if stream enumeration or decompression is unavailable
+    }
+  }
 
   const extractedText =
     literalMatches.length > 0
@@ -562,25 +740,47 @@ export async function transformPdfDocument(
 }
 
 /**
- * PDF Studio / Converter: Embed one or more PNG/JPG images into an A4 PDF document.
+ * PDF Studio / Converter: Embed one or more PNG/JPG images into a PDF document with custom page size & full Info metadata.
  */
 export async function imagesToPdfDocument(
-  images: Array<{ bytes: Uint8Array; format: 'png' | 'jpg'; name: string }>
+  images: Array<{ bytes: Uint8Array; format: 'png' | 'jpg'; name: string }>,
+  options?: PdfBuildMetadataOptions
 ): Promise<{ bytes: Uint8Array; pageCount: number }> {
   if (images.length === 0) throw new Error('Minimal 1 gambar diperlukan untuk membuat PDF.');
   const pdfDoc = await PDFDocument.create();
-  pdfDoc.setCreator('VZ Convert — convert.vz.gay');
+  if (options?.title) pdfDoc.setTitle(sanitizePdfWinAnsi(options.title));
+  if (options?.author) pdfDoc.setAuthor(sanitizePdfWinAnsi(options.author));
+  if (options?.subject) pdfDoc.setSubject(sanitizePdfWinAnsi(options.subject));
+  if (options?.keywords) {
+    const kwList = options.keywords
+      .split(/[,;]+/)
+      .map((k) => sanitizePdfWinAnsi(k.trim()))
+      .filter(Boolean);
+    if (kwList.length > 0) pdfDoc.setKeywords(kwList);
+  }
+  pdfDoc.setCreator(sanitizePdfWinAnsi(options?.creator || 'VZ Convert — convert.vz.gay'));
+  pdfDoc.setProducer(sanitizePdfWinAnsi(options?.producer || 'pdf-lib (vz.gay ecosystem)'));
+
+  const [baseW, baseH] = resolvePdfDimensionsPt({
+    pageSize: options?.pageSize || 'A4',
+    customWidth: options?.pdfCustomWidth,
+    customHeight: options?.pdfCustomHeight,
+    customUnit: options?.pdfCustomUnit,
+    orientation: options?.pageOrientation,
+  });
 
   for (const img of images) {
     const embedded =
       img.format === 'png'
         ? await pdfDoc.embedPng(img.bytes)
         : await pdfDoc.embedJpg(img.bytes);
-    const pageWidth = 595.28;
-    const pageHeight = 841.89;
-    const margin = 36;
-    const maxW = pageWidth - margin * 2;
-    const maxH = pageHeight - margin * 2;
+    const autoLandscape =
+      options?.pageOrientation === 'auto' && embedded.width > embedded.height && baseW < baseH;
+    const pageWidth = autoLandscape ? baseH : baseW;
+    const pageHeight = autoLandscape ? baseW : baseH;
+    const margin = Math.min(36, Math.min(pageWidth, pageHeight) * 0.08);
+    const maxW = Math.max(20, pageWidth - margin * 2);
+    const maxH = Math.max(20, pageHeight - margin * 2);
     const scale = Math.min(maxW / embedded.width, maxH / embedded.height, 1);
     const drawW = embedded.width * scale;
     const drawH = embedded.height * scale;
@@ -749,13 +949,25 @@ export async function parseEpubToMarkdown(bytes: Uint8Array): Promise<string> {
 }
 
 /**
- * Builds a valid EPUB 3.0 archive (.epub) from Markdown text, ready for e-readers and VZ Library.
+ * Builds a valid EPUB 3.0 archive (.epub) from Markdown text with full Dublin Core metadata,
+ * ready for e-readers and VZ Library.
  */
 export async function buildEpubBytes(
   markdown: string,
-  title = 'VZ Convert Document',
-  author = 'VZ Convert (convert.vz.gay)'
+  titleOrMeta: string | EpubBookMetadata = 'VZ Convert Document',
+  legacyAuthor = 'VZ Convert (convert.vz.gay)'
 ): Promise<Uint8Array> {
+  const meta: EpubBookMetadata =
+    typeof titleOrMeta === 'string'
+      ? { title: titleOrMeta, author: legacyAuthor }
+      : titleOrMeta || {};
+  const title = meta.title?.trim() || 'VZ Convert Document';
+  const author = meta.author?.trim() || 'VZ Convert (convert.vz.gay)';
+  const language = (meta.language || 'id').trim();
+  const publisher = meta.publisher?.trim();
+  const isbn = meta.isbn?.trim();
+  const description = meta.description?.trim();
+
   const zip = new JSZip();
   zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
 
@@ -775,8 +987,9 @@ export async function buildEpubBytes(
 
   const safeTitle = escapeXml(title);
   const safeAuthor = escapeXml(author);
+  const safeLang = escapeXml(language);
   const modifiedIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const bookId = `urn:vzconvert:${Date.now()}`;
+  const bookId = isbn ? `urn:isbn:${isbn.replace(/\s+/g, '')}` : `urn:vzconvert:${Date.now()}`;
 
   zip.file(
     'OEBPS/content.opf',
@@ -786,7 +999,9 @@ export async function buildEpubBytes(
     <dc:identifier id="bookid">${escapeXml(bookId)}</dc:identifier>
     <dc:title>${safeTitle}</dc:title>
     <dc:creator>${safeAuthor}</dc:creator>
-    <dc:language>id</dc:language>
+    <dc:language>${safeLang}</dc:language>
+    ${publisher ? `<dc:publisher>${escapeXml(publisher)}</dc:publisher>` : ''}
+    ${description ? `<dc:description>${escapeXml(description)}</dc:description>` : ''}
     <meta property="dcterms:modified">${modifiedIso}</meta>
   </metadata>
   <manifest>
@@ -803,7 +1018,7 @@ export async function buildEpubBytes(
     'OEBPS/nav.xhtml',
     `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="id">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="${safeLang}">
 <head><meta charset="utf-8" /><title>${safeTitle}</title></head>
 <body>
   <nav epub:type="toc" id="toc">
@@ -818,7 +1033,7 @@ export async function buildEpubBytes(
     'OEBPS/chapter1.xhtml',
     `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" lang="id">
+<html xmlns="http://www.w3.org/1999/xhtml" lang="${safeLang}">
 <head>
   <meta charset="utf-8" />
   <title>${safeTitle}</title>
@@ -849,9 +1064,9 @@ export interface ClassicPdfMetadata {
   pageCount: number;
 }
 
-export type PdfPaperSize = 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | 'F4';
+export type PdfPaperSize = 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | 'F4' | 'custom';
 
-export const PDF_PAPER_DIMENSIONS_PT: Record<PdfPaperSize, [number, number]> = {
+export const PDF_PAPER_DIMENSIONS_PT: Record<Exclude<PdfPaperSize, 'custom'>, [number, number]> = {
   A4: [595.28, 841.89],
   Letter: [612, 792],
   Legal: [612, 1008],
@@ -903,16 +1118,23 @@ export async function editPdfMetadata(
 }
 
 /**
- * Resizes and centers every page of a PDF onto a standard paper size (A4, Letter, Legal, A3, A5, F4).
+ * Resizes and centers every page of a PDF onto a standard or custom paper size (A4..F4 or custom mm/cm/in/ft).
  */
 export async function resizePdfPages(
   pdfBytes: Uint8Array,
   pageSize: PdfPaperSize = 'A4',
-  orientation: 'auto' | 'portrait' | 'landscape' = 'auto'
+  orientation: 'auto' | 'portrait' | 'landscape' = 'auto',
+  customDims?: { width?: number; height?: number; unit?: PdfCustomUnit }
 ): Promise<{ bytes: Uint8Array; pageCount: number }> {
   const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const dstDoc = await PDFDocument.create();
-  const [baseW, baseH] = PDF_PAPER_DIMENSIONS_PT[pageSize] || PDF_PAPER_DIMENSIONS_PT.A4;
+  const [baseW, baseH] = resolvePdfDimensionsPt({
+    pageSize,
+    customWidth: customDims?.width,
+    customHeight: customDims?.height,
+    customUnit: customDims?.unit,
+    orientation: 'auto',
+  });
   const pageIndices = srcDoc.getPageIndices();
   const embeddedPages = await dstDoc.embedPages(srcDoc.getPages());
 
@@ -920,9 +1142,9 @@ export async function resizePdfPages(
     const emb = embeddedPages[i];
     const srcIsLandscape = emb.width > emb.height;
     const useLandscape =
-      orientation === 'landscape' || (orientation === 'auto' && srcIsLandscape);
-    const targetW = useLandscape ? baseH : baseW;
-    const targetH = useLandscape ? baseW : baseH;
+      orientation === 'landscape' || (orientation === 'auto' && pageSize !== 'custom' && srcIsLandscape);
+    const targetW = useLandscape && baseW < baseH ? baseH : orientation === 'portrait' && baseW > baseH ? baseH : baseW;
+    const targetH = useLandscape && baseW < baseH ? baseW : orientation === 'portrait' && baseW > baseH ? baseW : baseH;
     const page = dstDoc.addPage([targetW, targetH]);
     const scale = Math.min(targetW / Math.max(1, emb.width), targetH / Math.max(1, emb.height));
     const drawW = emb.width * scale;

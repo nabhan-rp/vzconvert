@@ -45,6 +45,68 @@ import {
   inspectVzOrZipArchive,
   packFilesIntoZip,
 } from './vzPackageEngine';
+import {
+  appendWavInfoMetadata,
+  hasAnyImageMetadata,
+  injectJpegExifMetadata,
+  injectPngTextMetadata,
+  injectWebpExifMetadata,
+  readJpegExifMetadata,
+  readPngTextMetadata,
+  readWebpExifMetadata,
+  type ImageBinaryMetadata,
+} from './binaryMetadataEngine';
+import {
+  buildSearchableOcrPdfLocally,
+  buildVzFormPackage,
+  convertPdfFormToVzFormPackage,
+  convertVzFormToInteractivePdf,
+} from './pdfAdvancedStudioEngine';
+import {
+  isLocalAdobeCorelFormat,
+  parseAdobeCorelFile,
+} from './adobeCorelEngine';
+
+const LOCAL_DOC_TARGETS = new Set(['md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'vzform', 'epub', 'pdf', 'json', 'csv']);
+const LOCAL_IMAGE_TARGETS = new Set(['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'ico', 'svg', 'pdf', 'txt', 'docx', 'md', 'json', 'csv', 'html']);
+const LOCAL_TABULAR_TARGETS = new Set(['csv', 'tsv', 'json', 'yaml', 'yml', 'xml', 'md', 'html', 'xlsx', 'ods', 'vzsheet', 'pdf']);
+
+/**
+ * Checks whether a conversion pair can safely execute locally in browser RAM BEFORE calling `file.arrayBuffer()`.
+ * Prevents loading multi-hundred-MB cloud videos/archives/RAW files into browser memory or temp storage.
+ */
+export function canExecutePairLocallyInBrowser(
+  sourceExtRaw: string,
+  targetExtRaw: string,
+  fileSizeBytes: number
+): boolean {
+  const src = normalizeExtension(sourceExtRaw);
+  const tgt = normalizeExtension(targetExtRaw);
+  const tier = resolveExecutionTier(src, tgt, fileSizeBytes);
+  if (tier !== 'browser_edge') return false;
+  if (tgt === 'zip') return fileSizeBytes <= 32 * 1024 * 1024;
+  if (isLocalAdobeCorelFormat(src)) {
+    return fileSizeBytes <= 24 * 1024 * 1024 && (LOCAL_DOC_TARGETS.has(tgt) || LOCAL_IMAGE_TARGETS.has(tgt));
+  }
+  const srcSpec = getFormatSpec(src);
+  if (!srcSpec) return false;
+  if (srcSpec.category === 'video' || srcSpec.category === 'cad' || srcSpec.category === 'font') {
+    return false;
+  }
+  if (srcSpec.category === 'audio') {
+    return tgt === 'wav';
+  }
+  if (srcSpec.category === 'image' || srcSpec.category === 'vector') {
+    return LOCAL_IMAGE_TARGETS.has(tgt);
+  }
+  if (srcSpec.category === 'spreadsheet') {
+    return LOCAL_TABULAR_TARGETS.has(tgt);
+  }
+  if (srcSpec.category === 'vz_native' || srcSpec.category === 'archive') {
+    return true;
+  }
+  return LOCAL_DOC_TARGETS.has(tgt);
+}
 
 export class CloudContainerRequiredError extends Error {
   readonly targetExt: string;
@@ -204,7 +266,7 @@ async function convertImageInBrowser(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Kanvas 2D browser tidak tersedia.');
 
-  if (targetExt === 'jpg' || targetExt === 'bmp') {
+  if (targetExt === 'jpg' || targetExt === 'jpeg' || targetExt === 'bmp') {
     ctx.fillStyle = options.backgroundHex || '#FFFFFF';
     ctx.fillRect(0, 0, targetW, targetH);
   }
@@ -265,17 +327,32 @@ async function convertImageInBrowser(
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Gagal merender gambar untuk PDF'))), 'image/png')
     );
     const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
-    const pdfRes = await imagesToPdfDocument([{ bytes: pngBytes, format: 'png', name: file.name }]);
+    const pdfRes = await imagesToPdfDocument(
+      [{ bytes: pngBytes, format: 'png', name: file.name }],
+      {
+        title: options.pdfTitle || options.docTitle || file.name,
+        author: options.pdfAuthor,
+        subject: options.pdfSubject,
+        keywords: options.pdfKeywords,
+        creator: options.pdfCreator,
+        producer: options.pdfProducer,
+        pageSize: options.pageSize || 'A4',
+        pdfCustomWidth: options.pdfCustomWidth,
+        pdfCustomHeight: options.pdfCustomHeight,
+        pdfCustomUnit: options.pdfCustomUnit,
+        pageOrientation: options.pageOrientation,
+      }
+    );
     return {
       blob: uint8ToBlob(pdfRes.bytes, 'application/pdf'),
       mimeType: 'application/pdf',
       previewDataUrl: canvas.toDataURL('image/png'),
-      notes: `Gambar disematkan ke halaman PDF A4 (${targetW}×${targetH} px).`,
+      notes: `Gambar disematkan ke halaman PDF (${options.pageSize || 'A4'} · ${targetW}×${targetH} px).`,
     };
   }
 
   const targetMime =
-    targetExt === 'jpg'
+    targetExt === 'jpg' || targetExt === 'jpeg'
       ? 'image/jpeg'
       : targetExt === 'webp'
         ? 'image/webp'
@@ -283,35 +360,109 @@ async function convertImageInBrowser(
           ? 'image/avif'
           : 'image/png';
 
-  const encodedBlob = await new Promise<Blob | null>((resolve) =>
+  let encodedBlob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob((b) => resolve(b), targetMime, quality)
   );
+  let fallbackNote: string | undefined;
 
   if (!encodedBlob || (targetExt === 'avif' && encodedBlob.type !== 'image/avif')) {
     // Graceful fallback to WebP if browser doesn't have native AVIF canvas encoder
-    const fallbackBlob = await new Promise<Blob>((resolve, reject) =>
+    encodedBlob = await new Promise<Blob>((resolve, reject) =>
       canvas.toBlob(
         (b) => (b ? resolve(b) : reject(new Error('Gagal mengonversi gambar.'))),
         'image/webp',
         quality
       )
     );
-    return {
-      blob: fallbackBlob,
-      mimeType: 'image/webp',
-      previewDataUrl: canvas.toDataURL('image/webp', quality),
-      notes:
-        targetExt === 'avif'
-          ? 'Browser ini belum memiliki encoder AVIF lokal; otomatis menggunakan WebP efisien (AVIF penuh tersedia di Cloudflare Worker WASM @jsquash/avif).'
-          : undefined,
-    };
+    if (targetExt === 'avif') {
+      fallbackNote =
+        'Browser ini belum memiliki encoder AVIF lokal; otomatis menggunakan WebP efisien (AVIF penuh tersedia di Cloudflare Worker WASM @jsquash/avif).';
+    }
+  }
+
+  const finalMime = encodedBlob.type || targetMime;
+
+  // Read non-destructive source EXIF when user wants to preserve EXIF (or strip GPS only)
+  let sourceExif: ImageBinaryMetadata = {};
+  if (!options.stripMetadata) {
+    try {
+      const srcBytes = new Uint8Array(await file.arrayBuffer());
+      if (srcBytes.length >= 4 && srcBytes[0] === 0xff && srcBytes[1] === 0xd8) {
+        sourceExif = readJpegExifMetadata(srcBytes);
+      } else if (srcBytes.length >= 8 && srcBytes[0] === 0x89 && srcBytes[1] === 0x50) {
+        const pngTags = readPngTextMetadata(srcBytes);
+        sourceExif = {
+          artist: pngTags['Author'],
+          copyright: pngTags['Copyright'],
+          description: pngTags['Description'],
+          software: pngTags['Software'],
+          dateTime: pngTags['Creation Time'],
+          locationName: pngTags['Location'],
+        };
+      } else if (srcBytes.length >= 20 && srcBytes[0] === 0x52 && srcBytes[8] === 0x57) {
+        sourceExif = readWebpExifMetadata(srcBytes);
+      }
+    } catch {
+      sourceExif = {};
+    }
+  }
+
+  const imgMeta: ImageBinaryMetadata = options.stripGpsOnly
+    ? {
+        artist: options.exifArtist || sourceExif.artist,
+        copyright: options.exifCopyright || sourceExif.copyright,
+        description: options.exifDescription || sourceExif.description,
+        software: options.exifSoftware || sourceExif.software,
+        dateTime: options.exifDateTime || sourceExif.dateTime,
+        // GPS & location intentionally stripped while preserving camera/author EXIF
+      }
+    : {
+        artist: options.exifArtist || sourceExif.artist,
+        copyright: options.exifCopyright || sourceExif.copyright,
+        description: options.exifDescription || sourceExif.description,
+        software: options.exifSoftware || sourceExif.software,
+        dateTime: options.exifDateTime || sourceExif.dateTime,
+        gpsLat: options.exifGpsLat !== undefined ? options.exifGpsLat : sourceExif.gpsLat,
+        gpsLng: options.exifGpsLng !== undefined ? options.exifGpsLng : sourceExif.gpsLng,
+        locationName: options.exifLocationName || sourceExif.locationName,
+      };
+
+  let finalBlob = encodedBlob;
+  let metadataNote = options.stripMetadata
+    ? 'EXIF & GPS dihapus bersih'
+    : options.stripGpsOnly
+      ? 'Lokasi GPS EXIF dihapus (EXIF lain dipertahankan)'
+      : 'Kanvas bersih (EXIF dipertahankan bila ada)';
+
+  if (!options.stripMetadata && hasAnyImageMetadata(imgMeta)) {
+    const rawBytes = new Uint8Array(await encodedBlob.arrayBuffer());
+    let patchedBytes: Uint8Array = rawBytes;
+    if (finalMime === 'image/jpeg') {
+      patchedBytes = injectJpegExifMetadata(rawBytes, imgMeta);
+      metadataNote = options.stripGpsOnly
+        ? 'GPS EXIF dihapus · EXIF non-GPS ditulis ke JPEG'
+        : 'EXIF APP1 ditulis ke JPEG';
+    } else if (finalMime === 'image/png') {
+      patchedBytes = injectPngTextMetadata(rawBytes, imgMeta);
+      metadataNote = options.stripGpsOnly
+        ? 'GPS dihapus · Metadata tEXt ditulis ke PNG'
+        : 'Metadata tEXt ditulis ke PNG';
+    } else if (finalMime === 'image/webp') {
+      patchedBytes = injectWebpExifMetadata(rawBytes, imgMeta, targetW, targetH);
+      metadataNote = options.stripGpsOnly
+        ? 'GPS dihapus · EXIF RIFF ditulis ke WebP'
+        : 'EXIF RIFF ditulis ke WebP';
+    }
+    if (patchedBytes !== rawBytes) {
+      finalBlob = uint8ToBlob(patchedBytes, finalMime);
+    }
   }
 
   return {
-    blob: encodedBlob,
-    mimeType: encodedBlob.type || targetMime,
-    previewDataUrl: canvas.toDataURL(targetMime === 'image/png' ? 'image/png' : 'image/webp', 0.8),
-    notes: `${targetW}×${targetH} px · EXIF dihapus otomatis`,
+    blob: finalBlob,
+    mimeType: finalMime,
+    previewDataUrl: canvas.toDataURL(finalMime === 'image/png' ? 'image/png' : 'image/webp', 0.8),
+    notes: fallbackNote || `${targetW}×${targetH} px · ${metadataNote}`,
   };
 }
 
@@ -362,9 +513,30 @@ async function convertAudioToWavInBrowser(
       }
     }
 
+    let wavBytes: Uint8Array = new Uint8Array(buffer);
+    let wavMetaTagged = false;
+    if (!options.stripMetadata) {
+      const tagged = appendWavInfoMetadata(wavBytes, {
+        title: options.metaTitle,
+        artist: options.metaArtist,
+        album: options.metaAlbum,
+        year: options.metaYear,
+        genre: options.metaGenre,
+        comment: options.metaComment,
+        copyright: options.metaCopyright,
+        track: options.metaTrack,
+        composer: options.metaComposer,
+        language: options.metaLanguage,
+      });
+      if (tagged.byteLength > wavBytes.byteLength) {
+        wavBytes = tagged;
+        wavMetaTagged = true;
+      }
+    }
+
     return {
-      blob: new Blob([buffer], { type: 'audio/wav' }),
-      notes: `PCM 16-bit · ${sampleRate} Hz · ${numChannels === 1 ? 'Mono' : 'Stereo'} · ${decoded.duration.toFixed(1)}s`,
+      blob: uint8ToBlob(wavBytes, 'audio/wav'),
+      notes: `PCM 16-bit · ${sampleRate} Hz · ${numChannels === 1 ? 'Mono' : 'Stereo'} · ${decoded.duration.toFixed(1)}s${wavMetaTagged ? ' · RIFF INFO ditulis' : ''}`,
     };
   } finally {
     void ctx.close();
@@ -374,6 +546,9 @@ async function convertAudioToWavInBrowser(
 /**
  * Executes a real client-side (Tier 1 Browser/Edge) conversion for supported document,
  * tabular, image, archive, audio-to-WAV, and native VZ Open Package v2 files.
+ *
+ * Memory safety: Checks local eligibility BEFORE reading `file.arrayBuffer()`, so large
+ * cloud-bound video/media/archive files are NEVER copied into browser RAM or temp buffers.
  */
 export async function executeClientConversion(
   file: File,
@@ -385,14 +560,19 @@ export async function executeClientConversion(
   const src = normalizeExtension(sourceExtRaw);
   const tgt = normalizeExtension(targetExtRaw);
   const tier: ExecutionTier = resolveExecutionTier(src, tgt, file.size);
+
+  if (!canExecutePairLocallyInBrowser(src, tgt, file.size)) {
+    throw new CloudContainerRequiredError(tgt);
+  }
+
   const baseName = file.name.replace(/\.jsonl\.txt$/i, '').replace(/\.[^/.]+$/, '') || 'converted';
   const outputFileName = replaceExtension(file.name, tgt);
-  const inputBytes = new Uint8Array(await file.arrayBuffer());
   const srcSpec = getFormatSpec(src);
   const enc = new TextEncoder();
 
   // Universal ZIP packing target
   if (tgt === 'zip') {
+    const inputBytes = new Uint8Array(await file.arrayBuffer());
     const zipBytes = await packFilesIntoZip([{ name: file.name, bytes: inputBytes }]);
     const sha256 = await computeSha256Hex(zipBytes);
     return {
@@ -457,6 +637,87 @@ export async function executeClientConversion(
     };
   }
 
+  // From here onward we need raw bytes for local tabular, archive, Adobe/Corel, or document parsing
+  const inputBytes = new Uint8Array(await file.arrayBuffer());
+
+  // Local Adobe & Corel open/XML/ZIP/binary-swatch formats (.idml, .xd, .mif, .xmp, .xfdf, .fdf, .prproj, .aepx, .fxg, .ase, .aco, .act, .grd, .abr, .cube, .csl)
+  if (isLocalAdobeCorelFormat(src)) {
+    const artifact = await parseAdobeCorelFile(inputBytes, src, file.name);
+    const enc = new TextEncoder();
+
+    if (tgt === 'vzform' && (src === 'xfdf' || src === 'fdf')) {
+      const pkg = await buildVzFormPackage({
+        title: options.vzDocTitle || artifact.title,
+        description: `Diekspor dari berkas formulir Adobe .${src.toUpperCase()} (convert.vz.gay → forms.vz.gay).`,
+        fields: (artifact.vzFormFields || []).map((f) => ({
+          id: f.id,
+          label: f.label,
+          type: 'short_text',
+          defaultValue: f.value,
+        })),
+      });
+      return {
+        blob: uint8ToBlob(pkg.bytes, 'application/vnd.vzdesk.form+zip'),
+        outputFileName,
+        outputMime: 'application/vnd.vzdesk.form+zip',
+        outputBytes: pkg.bytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        sha256: pkg.sha256,
+        previewText: artifact.markdown.slice(0, 1800),
+        notes: `Diekspor dari .${src.toUpperCase()} ke VZ Forms (.vzform · ${pkg.fieldCount} kolom) siap buka di forms.vz.gay.`,
+      };
+    }
+
+    if (tgt === 'svg' && artifact.svgOutput) {
+      const outBytes = enc.encode(artifact.svgOutput);
+      return {
+        blob: uint8ToBlob(outBytes, 'image/svg+xml'),
+        outputFileName,
+        outputMime: 'image/svg+xml',
+        outputBytes: outBytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        previewText: artifact.markdown.slice(0, 1800),
+        sha256: await computeSha256Hex(outBytes),
+      };
+    }
+
+    if (tgt === 'json') {
+      const jsonOut = JSON.stringify(artifact.jsonPayload, null, 2);
+      const outBytes = enc.encode(jsonOut);
+      return {
+        blob: uint8ToBlob(outBytes, 'application/json'),
+        outputFileName,
+        outputMime: 'application/json',
+        outputBytes: outBytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        previewText: jsonOut.slice(0, 2200),
+        sha256: await computeSha256Hex(outBytes),
+      };
+    }
+
+    if (tgt === 'csv' && artifact.csvRows) {
+      const csvOut = artifact.csvRows
+        .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+        .join('\n');
+      const outBytes = enc.encode(csvOut);
+      return {
+        blob: uint8ToBlob(outBytes, 'text/csv;charset=utf-8'),
+        outputFileName,
+        outputMime: 'text/csv',
+        outputBytes: outBytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        previewText: csvOut.slice(0, 2200),
+        sha256: await computeSha256Hex(outBytes),
+      };
+    }
+
+    return convertMarkdownToDocumentTarget(artifact.markdown, tgt, artifact.title, outputFileName, options, started);
+  }
+
   // Tabular & Spreadsheet conversions
   if (srcSpec?.category === 'spreadsheet') {
     if (tgt === 'vzsheet') {
@@ -483,8 +744,17 @@ export async function executeClientConversion(
       const { matrix } = await parseStructuredDataToMatrix(src, inputBytes, options.delimiter || ',');
       const md = `# ${baseName}\n\n${matrixToMarkdownTable(matrix)}`;
       const pdfBytes = await buildPdfFromMarkdown(md, {
-        title: options.pdfTitle || baseName,
+        title: options.pdfTitle || options.docTitle || baseName,
+        author: options.pdfAuthor || options.docAuthor,
+        subject: options.pdfSubject || options.docSubject,
+        keywords: options.pdfKeywords || options.docKeywords,
+        creator: options.pdfCreator,
+        producer: options.pdfProducer,
         pageSize: options.pageSize || 'A4',
+        pdfCustomWidth: options.pdfCustomWidth,
+        pdfCustomHeight: options.pdfCustomHeight,
+        pdfCustomUnit: options.pdfCustomUnit,
+        pageOrientation: options.pageOrientation,
         watermark: options.pdfWatermark,
       });
       const sha256 = await computeSha256Hex(pdfBytes);
@@ -508,6 +778,14 @@ export async function executeClientConversion(
       delimiter: options.delimiter,
       prettyJson: options.prettyJson,
       sheetName: options.sheetName,
+      metadata: {
+        title: options.docTitle || baseName,
+        author: options.docAuthor,
+        subject: options.docSubject,
+        keywords: options.docKeywords,
+        company: options.docCompany,
+        description: options.docDescription,
+      },
     });
     const sha256 = await computeSha256Hex(tabRes.bytes);
     return {
@@ -615,6 +893,21 @@ export async function executeClientConversion(
       };
     }
 
+    if (src === 'vzform' && tgt === 'pdf') {
+      const formPdf = await convertVzFormToInteractivePdf(inputBytes, inspected.docTitle);
+      return {
+        blob: uint8ToBlob(formPdf.bytes, 'application/pdf'),
+        outputFileName,
+        outputMime: 'application/pdf',
+        outputBytes: formPdf.bytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        previewText: inspected.extractedMarkdown.slice(0, 1800),
+        sha256: await computeSha256Hex(formPdf.bytes),
+        notes: `VZ Forms (${formPdf.fieldCount} kolom) dikonversi ke PDF AcroForm interaktif (${formPdf.pageCount} halaman).`,
+      };
+    }
+
     // Fall through into document targets using extractedMarkdown
     const md = inspected.extractedMarkdown;
     return convertMarkdownToDocumentTarget(md, tgt, inspected.docTitle, outputFileName, options, started);
@@ -635,6 +928,40 @@ export async function executeClientConversion(
   } else if (src === 'odt') {
     sourceMarkdown = await parseOdtToMarkdown(inputBytes);
   } else if (src === 'pdf') {
+    if (tgt === 'vzform') {
+      const pkg = await convertPdfFormToVzFormPackage(inputBytes, options.vzDocTitle || options.pdfTitle || baseName);
+      return {
+        blob: uint8ToBlob(pkg.bytes, 'application/vnd.vzdesk.form+zip'),
+        outputFileName,
+        outputMime: 'application/vnd.vzdesk.form+zip',
+        outputBytes: pkg.bytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        sha256: pkg.sha256,
+        notes: `Diekspor ke VZ Open Package v2 (.vzform · ${pkg.fieldCount} kolom) siap buka di forms.vz.gay.`,
+      };
+    }
+    if (tgt === 'pdf' && options.ocrEnabled && options.ocrMode === 'searchable_pdf') {
+      const ocrRes = await buildSearchableOcrPdfLocally(inputBytes, {
+        subMode: options.ocrPdfSubMode || 'dual_layer',
+        ocrLanguage: options.ocrLanguage || 'ind+eng',
+        title: options.pdfTitle || baseName,
+        allowCopy: options.pdfAllowCopy !== false && !options.ocrCopyProtectionPin,
+        copyProtectionPin: options.ocrCopyProtectionPin || options.pdfOwnerPassword,
+      });
+      return {
+        blob: uint8ToBlob(ocrRes.bytes, 'application/pdf'),
+        outputFileName,
+        outputMime: 'application/pdf',
+        outputBytes: ocrRes.bytes.byteLength,
+        durationMs: Math.max(1, Math.round(performance.now() - started)),
+        tier: 'browser_edge',
+        ocrApplied: true,
+        previewText: ocrRes.extractedText.slice(0, 2000),
+        sha256: await computeSha256Hex(ocrRes.bytes),
+        notes: ocrRes.notes,
+      };
+    }
     const pdfSummary = await extractPdfSummary(inputBytes);
     const ocrBanner = options.ocrEnabled
       ? `> **OCR Aktif (${options.ocrLanguage || 'ind+eng'})** · Mode: ${options.ocrMode || 'extract_text'} · Ekstraksi lapisan teks lokal selesai (halaman pindaian bitmap diproses penuh oleh Tesseract OCR di Tier 2 Container).\n\n`
@@ -738,7 +1065,14 @@ async function convertMarkdownToDocumentTarget(
   }
 
   if (targetExt === 'docx') {
-    const docxBytes = await buildDocxBytes(markdown, title);
+    const docxBytes = await buildDocxBytes(markdown, {
+      title: options.docTitle || title,
+      author: options.docAuthor,
+      subject: options.docSubject,
+      keywords: options.docKeywords,
+      company: options.docCompany,
+      description: options.docDescription,
+    });
     return {
       blob: uint8ToBlob(
         docxBytes,
@@ -755,7 +1089,14 @@ async function convertMarkdownToDocumentTarget(
   }
 
   if (targetExt === 'odt') {
-    const odtBytes = await buildOdtBytes(markdown, title);
+    const odtBytes = await buildOdtBytes(markdown, {
+      title: options.docTitle || title,
+      author: options.docAuthor,
+      subject: options.docSubject,
+      keywords: options.docKeywords,
+      company: options.docCompany,
+      description: options.docDescription,
+    });
     return {
       blob: uint8ToBlob(odtBytes, 'application/vnd.oasis.opendocument.text'),
       outputFileName,
@@ -770,9 +1111,9 @@ async function convertMarkdownToDocumentTarget(
 
   if (targetExt === 'vzdoc') {
     const pkg = await buildVzDocPackage({
-      title: options.vzDocTitle || title,
+      title: options.vzDocTitle || options.docTitle || title,
       markdown,
-      author: options.vzAuthor,
+      author: options.vzAuthor || options.docAuthor,
     });
     return {
       blob: uint8ToBlob(pkg.bytes, 'application/vnd.vzdesk.doc+zip'),
@@ -788,11 +1129,14 @@ async function convertMarkdownToDocumentTarget(
   }
 
   if (targetExt === 'epub') {
-    const epubBytes = await buildEpubBytes(
-      markdown,
-      options.vzDocTitle || title,
-      options.vzAuthor || 'VZ Convert (convert.vz.gay)'
-    );
+    const epubBytes = await buildEpubBytes(markdown, {
+      title: options.ebookTitle || options.docTitle || options.vzDocTitle || title,
+      author: options.ebookAuthor || options.docAuthor || options.vzAuthor || 'VZ Convert (convert.vz.gay)',
+      language: options.ebookLanguage || 'id',
+      publisher: options.ebookPublisher,
+      isbn: options.ebookIsbn,
+      description: options.ebookDescription,
+    });
     return {
       blob: uint8ToBlob(epubBytes, 'application/epub+zip'),
       outputFileName,
@@ -808,8 +1152,17 @@ async function convertMarkdownToDocumentTarget(
 
   if (targetExt === 'pdf') {
     const pdfBytes = await buildPdfFromMarkdown(markdown, {
-      title,
+      title: options.pdfTitle || options.docTitle || title,
+      author: options.pdfAuthor || options.docAuthor,
+      subject: options.pdfSubject || options.docSubject,
+      keywords: options.pdfKeywords || options.docKeywords,
+      creator: options.pdfCreator,
+      producer: options.pdfProducer,
       pageSize: options.pageSize || 'A4',
+      pdfCustomWidth: options.pdfCustomWidth,
+      pdfCustomHeight: options.pdfCustomHeight,
+      pdfCustomUnit: options.pdfCustomUnit,
+      pageOrientation: options.pageOrientation,
       watermark: options.pdfWatermark,
     });
     return {
@@ -838,7 +1191,7 @@ export async function createSampleFile(kind: SampleFileKind): Promise<File> {
       {
         heading: 'Slide 1: VZ Convert (convert.vz.gay)',
         bullets: [
-          'Katalog 245 format lintas 12 kategori (Dokumen, Gambar RAW, Video, Audio, Slide, E-book, Arsip, CAD, Fon & Paket VZ)',
+          'Katalog 286 format lintas 12 kategori (Dokumen, Adobe & Corel, Gambar RAW, Video, Audio, Slide, E-book, Arsip, CAD, Fon & Paket VZ)',
           'Toggle OCR aktif/nonaktif untuk ekstraksi teks PDF, PPTX, DjVu, dan gambar pindaian',
         ],
       },

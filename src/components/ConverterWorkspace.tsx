@@ -60,6 +60,7 @@ import {
   getMaxFileMbForExtension,
   resolveQuotaPolicy,
 } from '../utils/quotaConfig';
+import { classifyBatchMergeSelection } from '../utils/mediaSplitMergeEngine';
 
 interface ConverterWorkspaceProps {
   lang: Language;
@@ -74,7 +75,13 @@ interface ConverterWorkspaceProps {
   onConvertOne: (id: string) => Promise<void>;
   onConvertAll: () => Promise<void>;
   onClearCompleted: () => void;
-  onDownloadAllZip: () => Promise<void>;
+  onDownloadAllZip: (nestedZip?: boolean) => Promise<void>;
+  onMergeSelected?: (params: {
+    ids: string[];
+    targetExt: string;
+    archiveMergeMode: 'extract_repack' | 'nested_zip';
+  }) => Promise<void>;
+  mergeRunning?: boolean;
   onShareItem: (id: string) => Promise<void>;
   zipBundling: boolean;
   authUser: AuthSessionUser;
@@ -100,6 +107,7 @@ const UNIVERSAL_DEFAULT_TARGETS = [
   'webp',
   'png',
   'jpg',
+  'jpeg',
   'avif',
   'svg',
   'xlsx',
@@ -115,11 +123,14 @@ const UNIVERSAL_DEFAULT_TARGETS = [
   'flac',
   'zip',
   '7z',
+  'tar.zst',
+  'zst',
   'tar.gz',
   'woff2',
   'dxf',
   'vzdoc',
   'vzsheet',
+  'vzform',
 ];
 
 export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
@@ -136,6 +147,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   onConvertAll,
   onClearCompleted,
   onDownloadAllZip,
+  onMergeSelected,
+  mergeRunning = false,
   onShareItem,
   zipBundling,
   authUser,
@@ -158,7 +171,43 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   const [activeCategory, setActiveCategory] = useState<FormatCategory>('document');
   const [selectedCatalogExt, setSelectedCatalogExt] = useState<string>('pdf');
   const [formatQuery, setFormatQuery] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [mergeTargetExt, setMergeTargetExt] = useState<string>('');
+  const [archiveMergeMode, setArchiveMergeMode] = useState<'extract_repack' | 'nested_zip'>('extract_repack');
+  const [nestedBatchZip, setNestedBatchZip] = useState(false);
   const dragDepth = useRef(0);
+
+  const activeSelectedIds = useMemo(
+    () => selectedIds.filter((id) => queue.some((q) => q.id === id)),
+    [selectedIds, queue]
+  );
+
+  const selectedItems = useMemo(
+    () => queue.filter((q) => activeSelectedIds.includes(q.id)),
+    [queue, activeSelectedIds]
+  );
+
+  const mergePlan = useMemo(
+    () => classifyBatchMergeSelection(selectedItems.map((i) => ({ id: i.id, sourceExt: i.sourceExt }))),
+    [selectedItems]
+  );
+
+  const effectiveMergeTarget = useMemo(() => {
+    if (mergePlan.allowedTargets.includes(mergeTargetExt)) return mergeTargetExt;
+    return mergePlan.defaultTarget;
+  }, [mergePlan, mergeTargetExt]);
+
+  const toggleSelectItem = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAll = () => {
+    if (activeSelectedIds.length === queue.length && queue.length > 0) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(queue.map((q) => q.id));
+    }
+  };
 
   const quotaPolicy = useMemo(() => resolveQuotaPolicy(), []);
   const maxBatchFiles = useMemo(
@@ -401,18 +450,18 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 {lang === 'id' ? 'Konversi Silang (N → M):' : 'Cross-Convert (N → M):'}
               </span>
 
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
-                <span>{lang === 'id' ? 'Dari' : 'From'}</span>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 max-w-full min-w-0 w-full sm:w-auto">
+                <span className="shrink-0">{lang === 'id' ? 'Dari' : 'From'}</span>
                 <select
                   aria-label="Pilih format sumber konversi"
                   value={preferredSourceExt}
                   onChange={(e) => onChangePreferredSourceExt(e.target.value)}
-                  className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40"
+                  className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40 min-w-0 flex-1 sm:flex-initial max-w-full"
                 >
                   <option value="auto">
                     {lang === 'id'
-                      ? 'Deteksi Otomatis (Semua 245 Format)'
-                      : 'Auto-Detect (All 245 Formats)'}
+                      ? `Deteksi Otomatis (Semua ${ALL_FORMATS.length} Format)`
+                      : `Auto-Detect (All ${ALL_FORMATS.length} Formats)`}
                   </option>
                   {FORMAT_CATEGORIES.map((cat) => {
                     const list = formatsByCategory.get(cat.id) || [];
@@ -485,8 +534,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                   ? `.${activeSourceSpec.ext.toUpperCase()} → ${activeDropzoneTargets.length} format tujuan tersedia · Maks ${getMaxFileMbForExtension(activeSourceSpec.ext, authUser.isAuthenticated, quotaPolicy)} MB/berkas`
                   : `.${activeSourceSpec.ext.toUpperCase()} → ${activeDropzoneTargets.length} target formats · Max ${getMaxFileMbForExtension(activeSourceSpec.ext, authUser.isAuthenticated, quotaPolicy)} MB/file`
                 : lang === 'id'
-                  ? `245 format input (12 kategori) → konversi silang N ke M penuh`
-                  : `245 input formats (12 categories) → full N-to-M cross-conversion`}
+                  ? `${ALL_FORMATS.length} format input (12 kategori) → konversi silang N ke M penuh`
+                  : `${ALL_FORMATS.length} input formats (12 categories) → full N-to-M cross-conversion`}
             </div>
           </div>
 
@@ -554,8 +603,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
               </h2>
               <p className="mt-1.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
                 {lang === 'id'
-                  ? 'Menerima seluruh 245 ekstensi input lintas 12 kategori dengan konversi silang N ke M penuh (pilih kategori di bawah untuk melihat rincian input → output):'
-                  : 'Accepts all 245 input extensions across 12 categories with full N-to-M cross-conversion (select a category below to inspect input → output pairs):'}
+                  ? `Menerima seluruh ${ALL_FORMATS.length} ekstensi input lintas 12 kategori dengan konversi silang N ke M penuh (termasuk ekstrak .RAR & .ZST/.TAR.ZST):`
+                  : `Accepts all ${ALL_FORMATS.length} input extensions across 12 categories with full N-to-M cross-conversion (including .RAR extract & .ZST/.TAR.ZST):`}
               </p>
 
               {/* All 12 Categories Quick-Select Matrix Chips inside Dropzone */}
@@ -694,6 +743,15 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
       <section className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#232732] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
+            {queue.length > 0 ? (
+              <input
+                type="checkbox"
+                aria-label={lang === 'id' ? 'Pilih semua berkas di antrean' : 'Select all queued files'}
+                checked={queue.length > 0 && activeSelectedIds.length === queue.length}
+                onChange={toggleSelectAll}
+                className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-[#2563EB] cursor-pointer"
+              />
+            ) : null}
             <h2 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-slate-100">
               {t.queue.title}
             </h2>
@@ -703,11 +761,22 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {completedLocalCount >= 2 ? (
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer px-2 py-1 rounded border border-slate-200 dark:border-[#2A303E]">
+                <input
+                  type="checkbox"
+                  checked={nestedBatchZip}
+                  onChange={(e) => setNestedBatchZip(e.target.checked)}
+                  className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                />
+                <span>{lang === 'id' ? 'ZIP dalam ZIP' : 'ZIP-in-ZIP'}</span>
+              </label>
+            ) : null}
             {completedLocalCount > 0 ? (
               <button
                 type="button"
                 disabled={zipBundling}
-                onClick={onDownloadAllZip}
+                onClick={() => onDownloadAllZip(nestedBatchZip)}
                 className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
               >
                 {zipBundling ? (
@@ -745,6 +814,87 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
             ) : null}
           </div>
         </div>
+
+        {/* Contextual Cross-Extension Merge Toolbar when >= 2 queue items are checked */}
+        {activeSelectedIds.length >= 2 && onMergeSelected ? (
+          <div
+            data-testid="batch-merge-toolbar"
+            className="px-5 py-3 bg-blue-50/80 dark:bg-blue-500/10 border-b border-blue-200 dark:border-blue-500/30 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Layers className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {lang === 'id'
+                  ? `${activeSelectedIds.length} berkas dipilih untuk Gabung (Merge) Lintas Ekstensi`
+                  : `${activeSelectedIds.length} files selected for Cross-Extension Merge`}
+              </span>
+              {!mergePlan.canMerge ? (
+                <span className="text-amber-700 dark:text-amber-300">
+                  — {lang === 'id' ? mergePlan.reasonId : mergePlan.reasonEn}
+                </span>
+              ) : null}
+            </div>
+
+            {mergePlan.canMerge ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {mergePlan.family === 'archive' ? (
+                  <select
+                    aria-label={lang === 'id' ? 'Mode penggabungan arsip' : 'Archive merge mode'}
+                    value={archiveMergeMode}
+                    onChange={(e) =>
+                      setArchiveMergeMode(e.target.value as 'extract_repack' | 'nested_zip')
+                    }
+                    className="h-8 px-2.5 rounded-lg border border-blue-300 dark:border-blue-500/40 bg-white dark:bg-[#161A22] text-xs text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="extract_repack">
+                      {lang === 'id' ? 'Mode 1: Ekstrak Dulu & Bungkus Ulang' : 'Mode 1: Extract & Repack'}
+                    </option>
+                    <option value="nested_zip">
+                      {lang === 'id' ? 'Mode 2: Arsip Bersarang (ZIP dalam ZIP)' : 'Mode 2: Nested Archive (ZIP-in-ZIP)'}
+                    </option>
+                  </select>
+                ) : null}
+
+                <select
+                  aria-label={lang === 'id' ? 'Format hasil gabungan' : 'Merged output format'}
+                  value={effectiveMergeTarget}
+                  onChange={(e) => setMergeTargetExt(e.target.value)}
+                  className="h-8 px-2.5 rounded-lg border border-blue-300 dark:border-blue-500/40 bg-white dark:bg-[#161A22] font-mono text-xs uppercase font-semibold text-[#2563EB] dark:text-blue-400"
+                >
+                  {mergePlan.allowedTargets.map((ext) => (
+                    <option key={ext} value={ext}>
+                      → .{ext.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  disabled={mergeRunning}
+                  onClick={() =>
+                    onMergeSelected({
+                      ids: activeSelectedIds,
+                      targetExt: effectiveMergeTarget,
+                      archiveMergeMode,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {mergeRunning ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Layers className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {lang === 'id'
+                      ? `Gabung (${activeSelectedIds.length}) ke .${effectiveMergeTarget.toUpperCase()}`
+                      : `Merge (${activeSelectedIds.length}) to .${effectiveMergeTarget.toUpperCase()}`}
+                  </span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {queue.length === 0 ? (
           <div className="px-6 py-10 text-center space-y-1.5">
@@ -786,13 +936,21 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
               return (
                 <div key={item.id} className="p-4 sm:px-5 space-y-3">
                   <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                    {/* File Info */}
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-medium text-sm text-slate-900 dark:text-slate-100 truncate">
-                          {item.file.name}
-                        </span>
-                      </div>
+                    {/* File Info + Multi-Select Checkbox */}
+                    <div className="min-w-0 flex-1 flex items-start gap-2.5">
+                      <input
+                        type="checkbox"
+                        aria-label={lang === 'id' ? `Pilih ${item.file.name} untuk digabung` : `Select ${item.file.name} for merge`}
+                        checked={activeSelectedIds.includes(item.id)}
+                        onChange={() => toggleSelectItem(item.id)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-[#2563EB] cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-medium text-sm text-slate-900 dark:text-slate-100 truncate">
+                            {item.file.name}
+                          </span>
+                        </div>
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                         <span className="uppercase font-semibold text-slate-700 dark:text-slate-300">
                           .{item.sourceExt}
@@ -836,6 +994,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                             </span>
                           </>
                         ) : null}
+                      </div>
                       </div>
                     </div>
 
@@ -1129,7 +1288,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
             type="search"
             value={formatQuery}
             onChange={(e) => setFormatQuery(e.target.value)}
-            placeholder={lang === 'id' ? 'Cari 245 format (heic, tar.gz, dwg)...' : 'Search 245 formats (heic, tar.gz, dwg)...'}
+            placeholder={lang === 'id' ? `Cari ${ALL_FORMATS.length} format (heic, tar.zst, rar, dwg)...` : `Search ${ALL_FORMATS.length} formats (heic, tar.zst, rar, dwg)...`}
             className="h-9 w-full md:w-72 shrink-0 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0F1218] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40"
           />
         </div>

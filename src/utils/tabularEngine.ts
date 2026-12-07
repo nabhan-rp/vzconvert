@@ -8,6 +8,15 @@ import * as yaml from 'js-yaml';
 
 export type TabularMatrix = string[][];
 
+export interface WorkbookMetadata {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  company?: string;
+  description?: string;
+}
+
 export function escapeXml(str: string): string {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -284,13 +293,15 @@ function columnLettersToIndex(letters: string): number {
 }
 
 /**
- * Generates a valid, standards-compliant OOXML Excel (.xlsx) workbook using JSZip.
+ * Generates a valid, standards-compliant OOXML Excel (.xlsx) workbook using JSZip with Core & App metadata.
  */
 export async function buildXlsxBytes(
   matrix: TabularMatrix,
-  sheetName = 'Sheet1'
+  sheetName = 'Sheet1',
+  meta?: WorkbookMetadata
 ): Promise<Uint8Array> {
   const safeSheet = sheetName.replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Sheet1';
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const zip = new JSZip();
 
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -300,11 +311,15 @@ export async function buildXlsxBytes(
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
 </Types>`;
 
   const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
 </Relationships>`;
 
   const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -352,12 +367,31 @@ export async function buildXlsxBytes(
   <sheetData>${rowsXml}</sheetData>
 </worksheet>`;
 
+  const coreXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>${escapeXml(meta?.title?.trim() || safeSheet)}</dc:title>
+  <dc:creator>${escapeXml(meta?.author?.trim() || 'VZ Convert (convert.vz.gay)')}</dc:creator>
+  ${meta?.subject ? `<dc:subject>${escapeXml(meta.subject)}</dc:subject>` : ''}
+  ${meta?.keywords ? `<cp:keywords>${escapeXml(meta.keywords)}</cp:keywords>` : ''}
+  ${meta?.description ? `<dc:description>${escapeXml(meta.description)}</dc:description>` : ''}
+  <dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified>
+</cp:coreProperties>`;
+
+  const appXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Application>VZ Convert (convert.vz.gay)</Application>
+  ${meta?.company ? `<Company>${escapeXml(meta.company)}</Company>` : ''}
+</Properties>`;
+
   zip.file('[Content_Types].xml', contentTypes);
   zip.file('_rels/.rels', rels);
   zip.file('xl/workbook.xml', workbook);
   zip.file('xl/_rels/workbook.xml.rels', wbRels);
   zip.file('xl/styles.xml', styles);
   zip.file('xl/worksheets/sheet1.xml', sheetXml);
+  zip.file('docProps/core.xml', coreXml);
+  zip.file('docProps/app.xml', appXml);
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
@@ -429,12 +463,15 @@ export async function parseXlsxBytes(bytes: Uint8Array): Promise<TabularMatrix> 
 }
 
 /**
- * Generates an OpenDocument Spreadsheet (.ods) file compatible with LibreOffice Calc & VZ Sheets.
+ * Generates an OpenDocument Spreadsheet (.ods) file compatible with LibreOffice Calc & VZ Sheets,
+ * including standard `meta.xml`.
  */
 export async function buildOdsBytes(
   matrix: TabularMatrix,
-  sheetName = 'Sheet1'
+  sheetName = 'Sheet1',
+  meta?: WorkbookMetadata
 ): Promise<Uint8Array> {
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const zip = new JSZip();
   zip.file('mimetype', 'application/vnd.oasis.opendocument.spreadsheet', { compression: 'STORE' });
 
@@ -442,6 +479,7 @@ export async function buildOdsBytes(
 <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
   <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
   <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+  <manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
 </manifest:manifest>`;
 
   const rowsXml = matrix
@@ -459,6 +497,27 @@ export async function buildOdsBytes(
     })
     .join('');
 
+  const keywordsXml = (meta?.keywords || '')
+    .split(/[,;]+/)
+    .map((k) => k.trim())
+    .filter(Boolean)
+    .map((k) => `<meta:keyword>${escapeXml(k)}</meta:keyword>`)
+    .join('\n    ');
+
+  const metaXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" office:version="1.2">
+  <office:meta>
+    <meta:generator>VZ Convert (convert.vz.gay)</meta:generator>
+    <dc:title>${escapeXml(meta?.title?.trim() || sheetName)}</dc:title>
+    <dc:creator>${escapeXml(meta?.author?.trim() || 'VZ Convert (convert.vz.gay)')}</dc:creator>
+    ${meta?.subject ? `<dc:subject>${escapeXml(meta.subject)}</dc:subject>` : ''}
+    ${meta?.description ? `<dc:description>${escapeXml(meta.description)}</dc:description>` : ''}
+    ${keywordsXml}
+    ${meta?.company ? `<meta:user-defined meta:name="Company">${escapeXml(meta.company)}</meta:user-defined>` : ''}
+    <meta:creation-date>${nowIso}</meta:creation-date>
+  </office:meta>
+</office:document-meta>`;
+
   const contentXml = `<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">
   <office:body>
@@ -471,6 +530,7 @@ export async function buildOdsBytes(
 </office:document-content>`;
 
   zip.file('META-INF/manifest.xml', manifest);
+  zip.file('meta.xml', metaXml);
   zip.file('content.xml', contentXml);
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
@@ -569,6 +629,7 @@ export async function convertTabularData(params: {
   delimiter?: ',' | ';' | '\t';
   prettyJson?: boolean;
   sheetName?: string;
+  metadata?: WorkbookMetadata;
 }): Promise<{ bytes: Uint8Array; mimeType: string; previewText: string }> {
   const { matrix, rawObject } = await parseStructuredDataToMatrix(
     params.sourceExt,
@@ -610,11 +671,11 @@ export async function convertTabularData(params: {
     return { bytes: enc.encode(out), mimeType: 'text/markdown;charset=utf-8', previewText: out };
   }
   if (target === 'html') {
-    const out = matrixToHtmlTable(matrix, params.baseName);
+    const out = matrixToHtmlTable(matrix, params.metadata?.title || params.baseName);
     return { bytes: enc.encode(out), mimeType: 'text/html;charset=utf-8', previewText: out };
   }
   if (target === 'xlsx') {
-    const outBytes = await buildXlsxBytes(matrix, params.sheetName || params.baseName || 'Sheet1');
+    const outBytes = await buildXlsxBytes(matrix, params.sheetName || params.baseName || 'Sheet1', params.metadata);
     return {
       bytes: outBytes,
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -622,7 +683,7 @@ export async function convertTabularData(params: {
     };
   }
   if (target === 'ods') {
-    const outBytes = await buildOdsBytes(matrix, params.sheetName || params.baseName || 'Sheet1');
+    const outBytes = await buildOdsBytes(matrix, params.sheetName || params.baseName || 'Sheet1', params.metadata);
     return {
       bytes: outBytes,
       mimeType: 'application/vnd.oasis.opendocument.spreadsheet',

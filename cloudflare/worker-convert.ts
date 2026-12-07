@@ -64,6 +64,7 @@ import {
   renderAdaptiveMonogramSvg,
   renderDynamicOgCardSvg,
 } from '../src/utils/seoAndCrawlerAssets';
+import { handleDocumentTranslateRequest } from '../src/utils/serverTranslateHandler';
 import {
   resolveQuotaPolicy,
   validateFileAgainstQuota,
@@ -107,8 +108,8 @@ import {
 } from '../src/utils/hybridQuotaGuard';
 import {
   buildSignedContainerR2StreamUrls,
+  clampRequestedMultipartChunkBytes,
   createSignedUploadSessionToken,
-  DEFAULT_MULTIPART_CHUNK_BYTES,
   DIRECT_STREAM_PART_BYTES,
   MAX_CONTAINER_INLINE_BASE64_BYTES,
   streamReadableToR2Multipart,
@@ -324,7 +325,7 @@ function resolveInternalHmacSecret(env: CfConvertEnv): string {
 
 async function invokeAzurePoolEndpoint(params: {
   endpointUrl: URL;
-  path: '/convert' | '/transcode';
+  path: '/convert' | '/transcode' | '/split' | '/merge' | '/merge-archive';
   secret: string;
   job: QueueJobMessage;
   base64Input?: string;
@@ -2075,11 +2076,14 @@ async function handleWorkerFetch(
         secret: resolveInternalHmacSecret(env),
       });
 
+      const negotiatedChunkSizeBytes = clampRequestedMultipartChunkBytes(body.chunkSizeBytes);
+
       console.info('[VZObservability] R2 Multipart upload initialized', {
         jobId,
         uploadId,
         r2InputKey,
         inputBytes,
+        chunkSizeBytes: negotiatedChunkSizeBytes,
         actor: session.email || 'guest',
       });
 
@@ -2090,7 +2094,7 @@ async function handleWorkerFetch(
           uploadId,
           r2InputKey,
           uploadToken,
-          chunkSizeBytes: DEFAULT_MULTIPART_CHUNK_BYTES,
+          chunkSizeBytes: negotiatedChunkSizeBytes,
         },
         200,
         origin
@@ -2964,6 +2968,193 @@ async function handleWorkerFetch(
       return jsonResponse({ deleted: true, token }, 200, origin);
     }
 
+    // ── 2-Mode Document / PDF Text Translate (Free No-Key & BYOK HTTPS Anti-SSRF) ──
+    if (url.pathname === '/api/v1/translate' && request.method === 'POST') {
+      const clientIp = getClientIp(request);
+      const allowed = await checkKvRateLimit(env.CONVERT_KV, `translate:${clientIp}`, 40, 60);
+      if (!allowed) {
+        return jsonResponse({ error: 'Terlalu banyak permintaan terjemahan. Silakan tunggu sebentar.' }, 429, origin);
+      }
+      const parsed = await readJsonBody<Record<string, unknown>>(request, 65_536);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const outcome = await handleDocumentTranslateRequest(parsed.data);
+      if (!outcome.ok) {
+        return jsonResponse({ error: outcome.error }, outcome.status, origin);
+      }
+      return jsonResponse(
+        {
+          ok: true,
+          translatedText: outcome.translatedText,
+          engine: outcome.engine,
+        },
+        200,
+        origin
+      );
+    }
+
+    // ── Cross-Extension Batch Merge (Video / Audio / Archive -> CF Containers) ──
+    if (url.pathname === '/api/v1/convert/batch-merge' && request.method === 'POST') {
+      const clientIp = getClientIp(request);
+      const allowed = await checkKvRateLimit(env.CONVERT_KV, `batch_merge:${clientIp}`, 20, 60);
+      if (!allowed) {
+        return jsonResponse({ error: 'Batas antrean penggabungan tercapai. Silakan tunggu sebentar.' }, 429, origin);
+      }
+      const formData = await request.formData().catch(() => null);
+      if (!formData) {
+        return jsonResponse({ error: 'Format multipart/form-data wajib digunakan untuk penggabungan berkas.' }, 400, origin);
+      }
+      const kind = String(formData.get('kind') || 'video');
+      const targetFormat = normalizeExtension(String(formData.get('targetFormat') || ''));
+      const archiveMergeMode = String(formData.get('archiveMergeMode') || 'nested_zip');
+      if (targetFormat === 'rar' || targetFormat === 'cbr') {
+        return jsonResponse(
+          { error: 'Format .rar hanya didukung untuk ekstrak (input), bukan format keluaran (lisensi WinRAR).' },
+          400,
+          origin
+        );
+      }
+      const uploadedFiles = formData.getAll('files').filter((v): v is File => typeof v === 'object' && v !== null && 'arrayBuffer' in v);
+      if (uploadedFiles.length < 2) {
+        return jsonResponse({ error: 'Minimal 2 berkas dibutuhkan untuk penggabungan.' }, 400, origin);
+      }
+
+      const inputsPayload = await Promise.all(
+        uploadedFiles.slice(0, 20).map(async (f) => {
+          const buf = new Uint8Array(await f.arrayBuffer());
+          let bin = '';
+          for (let i = 0; i < buf.length; i += 0x8000) {
+            bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+          }
+          const ext = normalizeExtension(f.name.split('.').pop() || '');
+          return {
+            inputFileName: f.name,
+            sourceFormat: ext,
+            base64Input: btoa(bin),
+          };
+        })
+      );
+
+      const isArchive = kind === 'archive';
+      const targetNs = isArchive ? env.ASSET_CONTAINER : env.MEDIA_CONTAINER;
+      const azurePools = resolveAzurePoolUrls(env);
+      const mergePoolKey: ContainerPoolKey = isArchive ? 'asset' : 'media';
+      const azureMergeUrl = azurePools.urls[mergePoolKey];
+      const azureMergeConfigured = Boolean(
+        azurePools.configured[mergePoolKey] && azureMergeUrl && env.MEDIA_WORKER_SECRET
+      );
+      if (!targetNs && !azureMergeConfigured) {
+        return jsonResponse(
+          { error: 'Container penggabungan (Cloudflare & Azure) belum terikat pada environment Worker ini.' },
+          503,
+          origin
+        );
+      }
+
+      await Promise.all([hydrateWorkerFfmpegStateFromKv(env), hydrateHybridQuotaFromKv(env)]);
+      const activeMergeMode = workerFfmpegState.overrideMode ?? parseFfmpegRoutingMode(env.FFMPEG_ROUTING_MODE);
+      const mergeDecision = workerHybridQuotaGuard.selectHybridProvider({
+        poolKey: mergePoolKey,
+        cfConfigured: Boolean(targetNs),
+        azureConfigured: azureMergeConfigured,
+        cfHealthy: workerFfmpegState.engines.cf_container.openUntilMs <= Date.now(),
+        azureHealthy: workerFfmpegState.engines.azure_worker.openUntilMs <= Date.now(),
+        rotationCounter: workerFfmpegState.rotationCounter,
+        modeOverride: activeMergeMode,
+      });
+      workerFfmpegState.rotationCounter += 1;
+
+      const endpointPath = isArchive ? '/merge-archive' : '/merge';
+      const callCfMerge = async (): Promise<Response> => {
+        if (!targetNs) throw new Error('Cloudflare Container binding tidak tersedia.');
+        const stub = targetNs.get(targetNs.idFromName(isArchive ? 'asset-lite-pool-1' : 'media-standard2-pool-1'));
+        const containerRes = await stub.fetch(`http://container${endpointPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-VZ-Internal-Container': '1',
+          },
+          body: JSON.stringify({
+            targetFormat,
+            archiveMergeMode,
+            inputs: inputsPayload,
+            directStreamResponse: true,
+          }),
+        });
+        if (!containerRes.ok) {
+          const errJson = (await containerRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `CF Container penggabungan HTTP ${containerRes.status}`);
+        }
+        const outHeaders = buildSecurityHeaders(origin, true);
+        outHeaders.set('Content-Type', 'application/octet-stream');
+        outHeaders.set('Content-Disposition', `attachment; filename="vz-merged.${targetFormat || 'bin'}"`);
+        outHeaders.set('X-VZ-Hybrid-Provider', 'cf_container');
+        return new Response(containerRes.body, { status: 200, headers: outHeaders });
+      };
+
+      const callAzureMerge = async (): Promise<Response> => {
+        if (!azureMergeUrl || !env.MEDIA_WORKER_SECRET) {
+          throw new Error('Azure Container Apps URL/Secret penggabungan belum terkonfigurasi.');
+        }
+        const target = new URL(endpointPath, azureMergeUrl);
+        const azRes = await fetch(target.toString(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${env.MEDIA_WORKER_SECRET}`,
+          },
+          body: JSON.stringify({
+            targetFormat,
+            archiveMergeMode,
+            inputs: inputsPayload,
+            syncResponse: true,
+          }),
+          signal: AbortSignal.timeout(180_000),
+        });
+        if (!azRes.ok) {
+          const errJson = (await azRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Azure Container Apps penggabungan HTTP ${azRes.status}`);
+        }
+        const azJson = (await azRes.json().catch(() => ({}))) as { outputBase64?: string };
+        if (!azJson.outputBase64) {
+          throw new Error('Azure Container Apps tidak mengembalikan outputBase64.');
+        }
+        const bytes = base64ToBytes(azJson.outputBase64);
+        const outHeaders = buildSecurityHeaders(origin, true);
+        outHeaders.set('Content-Type', 'application/octet-stream');
+        outHeaders.set('Content-Disposition', `attachment; filename="vz-merged.${targetFormat || 'bin'}"`);
+        outHeaders.set('X-VZ-Hybrid-Provider', 'azure_worker');
+        return new Response(bytes.buffer as ArrayBuffer, { status: 200, headers: outHeaders });
+      };
+
+      const primaryCall = mergeDecision.primary === 'azure_worker' ? callAzureMerge : callCfMerge;
+      const fallbackCall =
+        mergeDecision.fallback === 'azure_worker'
+          ? callAzureMerge
+          : mergeDecision.fallback === 'cf_container'
+            ? callCfMerge
+            : null;
+      try {
+        const res = await primaryCall();
+        await persistWorkerCircuitToKv(env, DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC);
+        return res;
+      } catch (primaryErr) {
+        if (fallbackCall) {
+          try {
+            const res = await fallbackCall();
+            await persistWorkerCircuitToKv(env, DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC);
+            return res;
+          } catch (fallbackErr) {
+            const msg = fallbackErr instanceof Error ? fallbackErr.message : 'Failover merge gagal';
+            return jsonResponse({ error: msg }, 502, origin);
+          }
+        }
+        const msg = primaryErr instanceof Error ? primaryErr.message : 'Penggabungan cloud gagal';
+        return jsonResponse({ error: msg }, 502, origin);
+      }
+    }
+
     // Serve Vite SPA assets & apply Cloudflare HTMLRewriter for dynamic format-pair SEO (`/<src>-ke-<tgt>`)
     // Also enforce true HTTP 404 status on `/s/<token>` when a share link is expired or deleted!
     const sharePathToken = extractShareTokenFromPath(url.pathname);
@@ -3189,7 +3380,13 @@ export default {
           const cfHealthy = workerFfmpegState.engines.cf_container.openUntilMs <= nowMs;
           const azHealthy = workerFfmpegState.engines.azure_worker.openUntilMs <= nowMs;
 
+          const effectivePoolMode: FfmpegRoutingMode =
+            job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
+              ? job.ffmpegModeOverride
+              : workerFfmpegState.overrideMode ?? defaultMode;
+
           // Pre-check Smart Hybrid Quota Guard before acquiring a Cloudflare Container slot:
+          // - Honors 50:50 Round-Robin (`auto_rotate_hybrid`) across ALL 4 pools (media, office, asset, niche)
           // - If CF is soft-capped (>=85% of VZ Convert's shared-account allowance) and Azure is configured & under cap,
           //   offload straight to Azure without consuming a CF slot!
           const preDecision = poolKey
@@ -3202,15 +3399,13 @@ export default {
                 cfPoolFull: false,
                 estimatedOutputBytes: job.inputBytes ?? 0,
                 rotationCounter: workerFfmpegState.rotationCounter,
-                modeOverride:
-                  poolKey === 'media'
-                    ? (job.ffmpegModeOverride && isValidFfmpegRoutingMode(job.ffmpegModeOverride)
-                        ? job.ffmpegModeOverride
-                        : workerFfmpegState.overrideMode ?? defaultMode)
-                    : null,
+                modeOverride: effectivePoolMode,
                 nowMs,
               })
             : null;
+          if (poolKey && poolKey !== 'media' && effectivePoolMode === 'auto_rotate_hybrid' && poolAzureConfigured) {
+            workerFfmpegState.rotationCounter += 1;
+          }
 
           const skipCfLeaseForAzure = Boolean(
             preDecision &&
@@ -3363,13 +3558,15 @@ export default {
               azureConfigured,
               cooldownSeconds: cooldownSec,
               executor: async (engine) => {
+                const mediaActionPath: '/transcode' | '/split' =
+                  job.options?.mediaSplitEnabled === true ? '/split' : '/transcode';
                 if (engine === 'azure_worker') {
                   if (!mediaUrl || !env.MEDIA_WORKER_SECRET) {
                     throw new Error('Azure MEDIA_WORKER_URL atau MEDIA_WORKER_SECRET belum terkonfigurasi.');
                   }
                   const azJson = await invokeAzurePoolEndpoint({
                     endpointUrl: mediaUrl,
-                    path: '/transcode',
+                    path: mediaActionPath,
                     secret: env.MEDIA_WORKER_SECRET,
                     job,
                     base64Input,
@@ -3397,7 +3594,7 @@ export default {
                 }
                 const mediaPoolName = leasedPoolName || 'media-ffmpeg-pool-1';
                 const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName(mediaPoolName));
-                const cfRes = await mediaStub.fetch('http://container/transcode', {
+                const cfRes = await mediaStub.fetch(`http://container${mediaActionPath}`, {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -3777,7 +3974,10 @@ export default {
     );
 
     if (quotaDirty) {
-      await persistHybridQuotaToKv(env);
+      await Promise.all([
+        persistHybridQuotaToKv(env),
+        persistWorkerCircuitToKv(env, cooldownSec),
+      ]);
     }
   },
 

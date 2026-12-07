@@ -143,7 +143,7 @@ test('Dynamic quota policy enforces SSO tier limits (128/64/256/768 MB, 50 files
 test('N-to-M cross-conversion matrix provides expanded cross-category targets across all 12 categories', async () => {
   const { getSupportedTargets, getGroupedSupportedTargets, ALL_FORMATS } = await import('../data/formats');
 
-  assert.equal(ALL_FORMATS.length, 245);
+  assert.equal(ALL_FORMATS.length, 286);
 
 
   const docxTargets = getSupportedTargets('docx');
@@ -406,16 +406,19 @@ test('v0.4.0-dev SEO & AI Crawler generators produce valid dynamic 1200x630 OG c
 
   const ogChangelog = renderDynamicOgCardSvg({ pathname: '/changelog', view: 'changelog' });
   assert.ok(ogChangelog.includes('Changelog'));
-  assert.ok(ogChangelog.includes('v0.6.0-dev'));
+  assert.ok(ogChangelog.includes('v0.8.0-dev'));
 
   const llmsTxt = buildLlmsSummaryText();
   assert.ok(llmsTxt.includes('# VZ Convert (convert.vz.gay)'));
   assert.ok(llmsTxt.includes('SpecializedNicheContainer'));
   assert.ok(llmsTxt.includes('/changelog'));
   assert.ok(llmsTxt.includes('llvm-full.txt'));
+  assert.ok(llmsTxt.includes('286'));
 
   const llmsFull = buildLlmsFullText();
-  assert.ok(llmsFull.includes('245'));
+  assert.ok(llmsFull.includes('286'));
+  assert.ok(llmsFull.includes('v0.8.0-dev'));
+  assert.ok(llmsFull.includes('v0.7.0-dev'));
   assert.ok(llmsFull.includes('v0.6.0-dev'));
   assert.ok(llmsFull.includes('v0.5.0-dev'));
   assert.ok(llmsFull.includes('v0.4.0-dev'));
@@ -950,7 +953,7 @@ test('Zero-outbound-egress Direct Response Stream pipes Cloudflare Container out
   assert.ok(workerSrc.includes('persistContainerResponseToR2'), 'worker-convert.ts missing persistContainerResponseToR2');
   assert.ok(workerSrc.includes('streamReadableToR2Multipart'), 'worker-convert.ts missing streamReadableToR2Multipart');
   const directStreamMatches = workerSrc.match(/directStreamResponse:\s*true/g) || [];
-  assert.equal(directStreamMatches.length, 3, 'Expected directStreamResponse: true on Media, Tier 2 (Office/Asset), and Tier 4 (Niche) CF container dispatchers');
+  assert.equal(directStreamMatches.length, 4, 'Expected directStreamResponse: true on Media, Tier 2 (Office/Asset), Tier 4 (Niche), and Batch Merge CF container dispatchers');
   assert.ok(
     workerSrc.includes('invokeAzurePoolEndpoint') &&
       workerSrc.includes("outputStreamUrl: params.outputStreamUrl, presignedOutputUrl: params.outputStreamUrl"),

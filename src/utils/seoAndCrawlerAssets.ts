@@ -86,11 +86,12 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
   const srcSpec = srcExt ? getFormatSpec(srcExt) : undefined;
   const tgtSpec = tgtExt ? getFormatSpec(tgtExt) : undefined;
 
+  const totalFormats = ALL_FORMATS.length;
   let kicker = `convert.vz.gay · ${APP_VERSION} · Galbay SSO`;
-  let headline = 'Konverter File Multi-Ekstensi & OCR';
-  let subheadline = '245 Format · 12 Kategori · 4-Tier Cloud Engine · Auto-Hapus R2 3 Jam';
-  let accentBadge = '245 EKSTENSI · 12 KATEGORI · REST API V1';
-  let accentDetail = 'Terintegrasi dengan VZ Desk, VZ Builder, VZ Work & VZ Files';
+  let headline = 'Konverter File Multi-Ekstensi & OCR 2-Mode';
+  let subheadline = `${totalFormats} Format · 12 Kategori · Adobe & Corel · Hybrid 4-Pool CF ↔ Azure · Auto-Hapus 3 Jam`;
+  let accentBadge = `${totalFormats} EKSTENSI · 12 KATEGORI · REST API V1 · 50:50 HYBRID`;
+  let accentDetail = 'Terintegrasi dengan VZ Desk, VZ Forms, VZ Builder, VZ Work & VZ Files';
   let accentColor = '#60A5FA';
 
   if (srcSpec && tgtSpec) {
@@ -98,23 +99,23 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
     const tierMeta = tierBadgeLabel(tier);
     kicker = `convert.vz.gay/${srcSpec.ext}-ke-${tgtSpec.ext} · ${APP_VERSION}`;
     headline = `Konversi ${srcSpec.ext.toUpperCase()} → ${tgtSpec.ext.toUpperCase()}`;
-    subheadline = `${srcSpec.label} ke ${tgtSpec.label} · ${srcSpec.supportsOcr ? 'Mendukung Toggle OCR 6 Bahasa' : 'Presisi Tinggi & Cepat'}`;
+    subheadline = `${srcSpec.label} ke ${tgtSpec.label} · ${srcSpec.supportsOcr ? 'Mendukung OCR 2-Mode (Ekstrak & Searchable PDF)' : 'Presisi Tinggi & Cepat'}`;
     accentBadge = tierMeta.code;
     accentDetail = tierMeta.label;
     accentColor = tierMeta.color;
   } else if (rawPath === '/changelog' || params.view === 'changelog') {
     kicker = `convert.vz.gay/changelog · Riwayat Versi Pengembangan`;
     headline = `Changelog & Rilis ${APP_VERSION}`;
-    subheadline = `Riwayat SemVer v0.1.0-dev s.d. ${APP_VERSION} · Hybrid Multi-Pool, PWA Mode Offline & Keamanan SSO`;
+    subheadline = `Riwayat SemVer v0.1.0-dev s.d. ${APP_VERSION} · ${totalFormats} Format Adobe/Corel, OCR 2-Mode & 50:50 Hybrid Azure`;
     accentBadge = `SEMVER RELEASE LOG · V0.1.0-DEV → ${APP_VERSION.toUpperCase()}`;
-    accentDetail = 'Hybrid Multi-Pool Scale-to-0 · Multi-Slot 4/4 & 2/2 · PWA Mode Offline · JWKS RS256';
+    accentDetail = '286 Format · OCR Searchable PDF + PIN Anti-Copy · PDF Studio + VZ Forms · 4-Pool CF ↔ Azure';
     accentColor = '#34D399';
   } else if (rawPath === '/pdf-studio' || params.view === 'pdf-studio') {
-    kicker = `convert.vz.gay/pdf-studio · PDF Studio & OCR`;
-    headline = 'PDF Studio & Ekstraksi Teks OCR';
-    subheadline = 'Gabung (Merge), Pisah (Split), Putar, Watermark & Searchable PDF 6 Bahasa';
-    accentBadge = 'PDF STUDIO + TESSERACT OCR 6 BAHASA';
-    accentDetail = 'Indonesia · Inggris · Jepang · Arab · Mandarin Sederhana';
+    kicker = `convert.vz.gay/pdf-studio · PDF Studio Lengkap & OCR 2-Mode`;
+    headline = 'PDF Studio, Searchable PDF & VZ Forms';
+    subheadline = 'Organize, Merge, Split, Compress, Sign, Redact, Compare, Repair, Translate & OCR 2-Mode + PIN Anti-Copy';
+    accentBadge = 'PDF STUDIO LENGKAP + OCR 2-MODE (DUAL-LAYER & REFLOWED)';
+    accentDetail = '6 Bahasa OCR · Anti-Copy PIN (qpdf) · Ekspor Skema .vzform ke forms.vz.gay';
   } else if (rawPath === '/vz-package' || params.view === 'vz-package') {
     kicker = `convert.vz.gay/vz-package · VZ Open Package v2.0.0`;
     headline = 'Inspektor & Konverter Paket .vz*';
@@ -124,9 +125,9 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
   } else if (rawPath === '/api-docs' || rawPath === '/ecosystem' || params.view === 'ecosystem') {
     kicker = `convert.vz.gay/api-docs · REST API v1 & Service Binding RPC`;
     headline = 'Portal API v1 & Integrasi Ekosistem';
-    subheadline = 'ConverterRPC Service Binding · Hybrid FFmpeg Failover · Webhook HMAC-SHA256';
-    accentBadge = 'REST API V1 · CLOUDFLARE WORKERS PAID';
-    accentDetail = 'Terhubung dengan desk.vz.gay, builder.vz.gay, work.vz.gay & files.vz.gay';
+    subheadline = 'ConverterRPC Service Binding · Hybrid 4-Pool CF ↔ Azure (50:50) · Webhook HMAC-SHA256';
+    accentBadge = 'REST API V1 · CLOUDFLARE WORKERS + AZURE CONTAINER APPS';
+    accentDetail = 'Terhubung dengan desk.vz.gay, forms.vz.gay, builder.vz.gay, work.vz.gay & files.vz.gay';
   } else if (rawPath === '/legal' || params.view === 'legal') {
     kicker = `convert.vz.gay/legal · Kepatuhan UU PDP & TLD .gay`;
     headline = 'Privasi, Kepatuhan & Retensi 3 Jam';
@@ -191,15 +192,16 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
 }
 
 export function buildLlmsSummaryText(): string {
+  const totalFormats = ALL_FORMATS.length;
   const categoryLines = FORMAT_CATEGORIES.map((cat) => {
     const count = ALL_FORMATS.filter((f) => f.category === cat.id).length;
     return `- **${cat.label.id} / ${cat.label.en}** (\`${cat.id}\`, ${count} format): ${cat.summary.id} | ${cat.summary.en}`;
   }).join('\n');
 
-  return `# VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi, OCR & REST API v1 (${APP_VERSION})
+  return `# VZ Convert (convert.vz.gay) — Konverter File Multi-Ekstensi, OCR 2-Mode & REST API v1 (${APP_VERSION})
 
-> **ID**: Layanan SaaS konversi berkas multi-ekstensi (245 format lintas 12 kategori), ekstraksi teks OCR 6 bahasa, studio PDF, inspektor paket \`.vz*\` (VZ Open Package v2.0.0), dan REST API v1 / Service Binding RPC dalam ekosistem layanan digital **vz.gay** yang dioperasikan oleh **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republik Indonesia.
-> **EN**: Multi-extension file conversion SaaS (245 formats across 12 categories), 6-language OCR text extraction, PDF Studio, \`.vz*\` package inspector (VZ Open Package v2.0.0), and REST API v1 / Service Binding RPC within the **vz.gay** digital ecosystem operated by **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republic of Indonesia.
+> **ID**: Layanan SaaS konversi berkas multi-ekstensi (${totalFormats} format lintas 12 kategori termasuk keluarga lengkap Adobe & Corel), PDF Studio lengkap + integrasi VZ Forms (forms.vz.gay), OCR 2-Mode (Ekstrak Teks & Searchable PDF Dual-Layer/Reflowed + PIN Anti-Copy), Split/Merge Media & Arsip, inspektor paket \`.vz*\` (VZ Open Package v2.0.0), dan REST API v1 / Service Binding RPC dalam ekosistem layanan digital **vz.gay** yang dioperasikan oleh **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republik Indonesia.
+> **EN**: Multi-extension file conversion SaaS (${totalFormats} formats across 12 categories including complete Adobe & Corel suites), full PDF Studio + VZ Forms (forms.vz.gay) integration, 2-Mode OCR (Text Extract & Searchable PDF Dual-Layer/Reflowed + Anti-Copy PIN), Media/Archive Split & Merge, \`.vz*\` package inspector (VZ Open Package v2.0.0), and REST API v1 / Service Binding RPC within the **vz.gay** digital ecosystem operated by **PT Galeri Langkah Bahagia Yuwana ("galbay")**, Republic of Indonesia.
 
 - **Canonical URL**: https://convert.vz.gay/
 - **Version**: ${APP_VERSION}
@@ -212,34 +214,34 @@ export function buildLlmsSummaryText(): string {
   - Lengkap / Full: https://convert.vz.gay/llms-full.txt | https://convert.vz.gay/llms-full | https://convert.vz.gay/llvm-full.txt | https://convert.vz.gay/llvm-full
   - Humans & Metadata: https://convert.vz.gay/humans.txt | https://convert.vz.gay/sitemap.xml | https://convert.vz.gay/robots.txt
 
-## 1. Arsitektur Eksekusi 4-Tier / 4-Tier Execution Architecture (Scale-to-Zero)
+## 1. Arsitektur Eksekusi 4-Tier Hybrid (Cloudflare Containers ↔ Azure Container Apps Scale-to-Zero)
 
 1. **Tier 1 — Browser Lokal & Cloudflare Worker Edge (\`browser_edge\` / \`cf_worker\`)**:
-   - Konversi instan di perangkat pengguna menggunakan WebAssembly, Canvas, Web Audio API, dan parser tabular tanpa mengunggah berkas ke server untuk dokumen ringan, tabel (CSV/TSV/JSON/YAML/XLSX/ODS), gambar web (PNG/JPG/WebP/AVIF/SVG), PDF Studio, serta 20 paket native \`.vz*\` & \`.vzbk\`.
-2. **Tier 2 — Cloudflare Containers Office & Asset (\`cf_container\`)**:
-   - \`OfficeContainer\` (\`basic\` · 1 GiB RAM · \`sleepAfter = "1m"\`): LibreOffice nogui, Pandoc, DjVuLibre, Poppler, QPDF, Tesseract OCR (6 bahasa: \`ind+eng\`, \`ind\`, \`eng\`, \`jpn\`, \`ara\`, \`chi_sim\`), dan OCRmyPDF.
-   - \`AssetRawArchiveContainer\` (\`lite\` · 256 MiB RAM · \`sleepAfter = "1m"\`): ImageMagick, LibRaw (51 format gambar & kamera RAW: CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, PEF, HEIC, AVIF, JXL), \`librsvg2-bin\`, \`fontforge-nox\` (WOFF2/TTF/OTF), 7-Zip, dan \`unar\`.
-3. **Tier 3 — Hybrid Cloud Media FFmpeg Engine (\`azure_media_worker\`)**:
-   - \`MediaFfmpegContainer\` (\`standard-2\` · 1 vCPU / 6 GiB RAM · \`sleepAfter = "1m"\`): FFmpeg, SoX, dan FluidSynth untuk 28 format video & 21 format audio profesional dengan opsi failover hybrid otomatis ke Azure Container Apps (\`cf_primary_azure_fallback\`, \`azure_primary_cf_fallback\`, \`auto_rotate_hybrid\`, \`cf_only\`, \`azure_only\`).
-4. **Tier 4 — Specialized Niche Container (\`cf_niche_container\`)**:
-   - \`SpecializedNicheContainer\` (\`standard-1\` · 1/2 vCPU / 4 GiB RAM / 8 GB Disk · \`sleepAfter = "1m"\`, \`max_instances = 2\`): Container khusus format berat yang otomatis *scale-to-zero* (biaya idle 0 saat tidak dipakai), mencakup **Calibre** (\`ebook-convert\` untuk Kindle/legacy e-book: \`.mobi\`, \`.azw3\`, \`.lit\`, \`.lrf\`, \`.pdb\`, \`.chm\`), **Inkscape** (vektor proprietary: \`.cdr\`, \`.vsd\`, \`.ai\`, \`.emf\`, \`.wmf\`), serta **GNU LibreDWG + Python \`ezdxf\`/\`matplotlib\`** (gambar teknik CAD: \`.dwg\`, \`.dxf\`, \`.dgn\`).
+   - Konversi instan di perangkat pengguna menggunakan WebAssembly, Canvas, Web Audio API, dan parser lokal tanpa mengunggah berkas ke server untuk dokumen ringan, tabel (CSV/TSV/JSON/YAML/XLSX/ODS), gambar web (PNG/JPG/WebP/AVIF/SVG), PDF Studio lengkap (Organize, Merge, Split, Compress, Sign, Annotate, Crop, Redact, Flatten, Forms + VZ Forms, Compare, Repair, PDF/A, Translate, Searchable OCR PDF), 16 format Adobe/Corel berbasis XML/ZIP/palet (\`.idml\`, \`.xd\`, \`.mif\`, \`.xmp\`, \`.xfdf\`, \`.fdf\`, \`.fxg\`, \`.csl\`, \`.ase\`, \`.aco\`, \`.act\`, \`.grd\`, \`.abr\`, \`.cube\`, \`.prproj\`, \`.aepx\`), serta 20 paket native \`.vz*\` & \`.vzbk\`.
+2. **Tier 2 — Hybrid Office & Asset Containers (\`cf_container\` ↔ Azure \`office\` & \`asset\`)**:
+   - \`OfficeContainer\` (\`basic\` · 1 GiB RAM / Azure \`0.5 vCPU · 1 GiB\`): LibreOffice nogui, Pandoc, DjVuLibre, Poppler, QPDF (\`--extract=n\` Anti-Copy PIN), Tesseract OCR 6 bahasa (\`ind+eng\`, \`ind\`, \`eng\`, \`jpn\`, \`ara\`, \`chi_sim\`), dan OCRmyPDF 2-Mode (\`dual_layer\` & \`reflowed_clean\`).
+   - \`AssetRawArchiveContainer\` (\`lite\` · 256 MiB RAM / Azure \`0.25 vCPU · 0.5 GiB\`): ImageMagick, LibRaw (62 format gambar, kamera RAW & aset Adobe/Corel), \`librsvg2-bin\`, \`fontforge-nox\` (WOFF2/TTF/OTF), 7-Zip, \`unar\` (ekstrak \`.rar\` input-only), \`zstd\`, \`lz4\`, \`brotli\`, serta \`POST /merge-archive\`.
+3. **Tier 3 — Hybrid Cloud Media FFmpeg Engine (\`azure_media_worker\` ↔ Azure \`media\`)**:
+   - \`MediaFfmpegContainer\` (\`standard-2\` · 1 vCPU / 6 GiB RAM / Azure \`2.0 vCPU · 4 GiB\`): FFmpeg, FFprobe, SoX, dan FluidSynth untuk 29 format video (hingga 144p/96p, custom resolusi, slow-motion FPS, \`.f4v\`) & 23 format audio, endpoint \`/split\` (ZIP) dan \`/merge\` lintas ekstensi, dengan 5 mode perutean termasuk **50:50 Round-Robin (\`auto_rotate_hybrid\`)** lintas seluruh 4 pool.
+4. **Tier 4 — Specialized Niche Container (\`cf_niche_container\` ↔ Azure \`niche\`)**:
+   - \`SpecializedNicheContainer\` (\`standard-1\` · 4 GiB RAM / Azure \`1.0 vCPU · 2 GiB\`): **Calibre** (22 format e-book), **Inkscape + LibreOffice Draw** (19 format vektor Adobe & Corel: \`.ai\`, \`.ait\`, \`.xd\`, \`.fxg\`, \`.cdr\`, \`.cdt\`, \`.cmx\`, \`.csl\`, \`.wpg\`, \`.ccx\`, \`.des\`, \`.vsd\`, plus publishing \`.indd\`, \`.idml\`, \`.indt\`, \`.fm\`, \`.mif\`), serta **GNU LibreDWG + Python \`ezdxf\`/\`matplotlib\`** (CAD \`.dwg\`, \`.dxf\`, \`.dwf\`).
 
-## 2. Katalog 12 Kategori & 245 Format / 12 Categories & 245 Formats
+## 2. Katalog 12 Kategori & ${totalFormats} Format / 12 Categories & ${totalFormats} Formats
 
 ${categoryLines}
 
 ## 3. Peta Rute Utama & Endpoint API / Primary Routes & API Endpoints
 
-- \`/\` — Workspace Konverter Multi-Ekstensi & Batch ZIP
-- \`/pdf-studio\` — PDF Studio (Merge, Split, Rotate, Watermark) & Ekstraksi OCR
+- \`/\` — Workspace Konverter Multi-Ekstensi (${totalFormats} Format), Split/Merge Media & Arsip (ZIP-in-ZIP)
+- \`/pdf-studio\` — PDF Studio Lengkap (Organize, Merge, Split, Compress, Sign, Annotate, Crop, Redact, Flatten, Forms + VZ Forms \`forms.vz.gay\`, Compare, Repair, PDF/A, Translate 2-Mode) & OCR 2-Mode (Ekstrak Teks + Searchable PDF & PIN Anti-Copy)
 - \`/vz-package\` — Inspektor & Konverter Paket Native \`.vz*\` (VZ Open Package v2.0.0) & \`.vzbk\`
 - \`/jobs\` — Riwayat & Antrean Job Konversi (Per-User Scoping)
 - \`/api-docs\` (\`/ecosystem\`) — Dokumentasi REST API v1, Sandbox & Integrasi Ekosistem (\`ConverterRPC\`)
 - \`/changelog\` — Riwayat Rilis Versi Pengembangan SemVer (\`v0.1.0-dev\` s.d. \`${APP_VERSION}\`)
 - \`/legal\` — Kebijakan Privasi (UU PDP), Syarat Layanan, Sub-Prosesor & Pelaporan Abuse/DMCA
-- \`/<asal>-ke-<tujuan>\` (mis. \`/docx-ke-pdf\`, \`/dwg-ke-svg\`, \`/mobi-ke-epub\`, \`/cr3-ke-jpg\`, \`/vzdoc-ke-pdf\`) — Rute SEO Dinamis Pasangan Format
+- \`/<asal>-ke-<tujuan>\` (mis. \`/docx-ke-pdf\`, \`/idml-ke-pdf\`, \`/cdt-ke-svg\`, \`/dwg-ke-svg\`, \`/rar-ke-zip\`, \`/zst-ke-zip\`, \`/vzdoc-ke-pdf\`) — Rute SEO Dinamis Pasangan Format
 - \`/api/og\` & \`/api/icon\` — Generator Kartu Sosial OpenGraph Dinamis (1200×630) & Ikon Monogram VZ Convert
-- \`/api/v1/capabilities\`, \`/api/v1/convert/jobs\`, \`/api/v1/shares\`, \`/api/auth/session\`, \`/api/auth/logout\`
+- \`/api/v1/capabilities\`, \`/api/v1/convert/jobs\`, \`/api/v1/convert/batch-merge\`, \`/api/v1/translate\`, \`/api/v1/shares\`, \`/api/auth/session\`, \`/api/auth/logout\`
 
 ## 4. Keterkaitan Ekosistem vz.gay / vz.gay Ecosystem Integration
 
@@ -271,7 +273,7 @@ export function buildLlmsFullText(): string {
 
 ---
 
-## 5. Indeks Lengkap 245 Ekstensi Berkas / Complete 245-Format Technical Index
+## 5. Indeks Lengkap ${ALL_FORMATS.length} Ekstensi Berkas / Complete ${ALL_FORMATS.length}-Format Technical Index
 
 ${detailedCategories}
 
@@ -326,11 +328,12 @@ Privacy / DPO Contact: ${LEGAL_CONTACTS.privacy}
 Frontend: React 19, TypeScript, Tailwind CSS v4, Vite, WebAssembly, Canvas & Web Audio
 Edge Runtime: Cloudflare Workers Paid (vzconvert), HTMLRewriter Dynamic SEO, Service Binding RPC (ConverterRPC)
 Storage & Queues: Cloudflare D1 (vz-convert-db), R2 (vz-convert-temp, 3-hour auto-delete), KV, Queues (vz-convert-jobs), Durable Objects
-Containers (4 Tiers, Scale-to-Zero 1m):
-  - Tier 1: Browser Local & Cloudflare Worker Edge (Wasm / Canvas / Tabular / .vz*)
-  - Tier 2: OfficeContainer (basic 1 GiB: LibreOffice nogui + Pandoc + Tesseract OCR 6 langs) & AssetRawArchiveContainer (lite 256 MiB: ImageMagick + LibRaw + librsvg2 + fontforge-nox + 7z/unar)
-  - Tier 3: MediaFfmpegContainer (standard-2 6 GiB: FFmpeg + SoX + FluidSynth + Hybrid Azure Failover)
-  - Tier 4: SpecializedNicheContainer (standard-1 4 GiB / 8 GB Disk: Calibre + Inkscape + GNU LibreDWG + Python ezdxf)
+Containers (4 Tiers Hybrid, Cloudflare Containers <-> Azure Container Apps Scale-to-Zero, 50:50 Round-Robin):
+  - Tier 1: Browser Local & Cloudflare Worker Edge (Wasm / Canvas / Tabular / Adobe-Corel XML-ZIP-Palette / PDF Studio + VZ Forms / .vz*)
+  - Tier 2: OfficeContainer (LibreOffice nogui + Pandoc + 2-Mode OCR Searchable PDF + qpdf Anti-Copy PIN) & AssetRawArchiveContainer (ImageMagick + LibRaw + fontforge + 7z/unar/zstd/lz4/br + /merge-archive)
+  - Tier 3: MediaFfmpegContainer (FFmpeg + FFprobe + SoX + FluidSynth + /split + /merge + 50:50 Hybrid Azure Failover)
+  - Tier 4: SpecializedNicheContainer (Calibre + Inkscape + LibreOffice Draw + GNU LibreDWG + Python ezdxf + Adobe/Corel Suites)
+Total Formats: ${ALL_FORMATS.length} across 12 categories
 AI Crawler Indexes: /llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full
 `;
 }
@@ -409,7 +412,7 @@ Sitemap: https://convert.vz.gay/sitemap.xml
 }
 
 export function buildSitemapXml(): string {
-  const lastMod = '2026-12-06';
+  const lastMod = '2026-12-07';
   const coreUrls: Array<{ loc: string; priority: string; changefreq: string }> = [
     { loc: 'https://convert.vz.gay/', priority: '1.0', changefreq: 'daily' },
     { loc: 'https://convert.vz.gay/pdf-studio', priority: '0.9', changefreq: 'weekly' },
@@ -437,17 +440,28 @@ export function buildSitemapXml(): string {
     }
   }
 
-  // Add featured Tier 4 Niche pairs (Calibre, Inkscape, LibreDWG CAD)
+  // Add featured Tier 4 Niche, Adobe/Corel, and Archive pairs
   const extraPairs = [
     'mobi-ke-epub',
     'azw3-ke-pdf',
     'cdr-ke-svg',
+    'cdt-ke-svg',
+    'cmx-ke-svg',
+    'cpt-ke-png',
+    'pspimage-ke-png',
+    'wpg-ke-svg',
+    'indd-ke-pdf',
+    'idml-ke-pdf',
+    'xd-ke-svg',
+    'ase-ke-json',
     'vsd-ke-pdf',
     'dwg-ke-dxf',
     'dwg-ke-svg',
     'dxf-ke-dwg',
     'cr3-ke-jpg',
     'heic-ke-webp',
+    'rar-ke-zip',
+    'zst-ke-zip',
     'vzdoc-ke-docx',
   ];
   for (const slug of extraPairs) {

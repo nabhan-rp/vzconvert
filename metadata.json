@@ -1,6 +1,6 @@
 {
   "name": "VZ Convert — Konverter File Multi-Ekstensi · convert.vz.gay",
-  "description": "Layanan konversi berkas multi-ekstensi cepat untuk ekosistem vz.gay (dokumen Office/PDF/MD/HTML, data CSV/XLSX/ODS/JSON/YAML, gambar WebP/AVIF/PNG/JPG/SVG, paket .vz* v2 & arsip ZIP) dengan arsitektur hybrid Cloudflare Workers Paid + Cloudflare Containers + adapter opsional Azure Container Apps FFmpeg.",
+  "description": "Layanan konversi 286 format lintas 12 kategori untuk ekosistem vz.gay (Dokumen, Adobe & Corel Suite, Gambar/RAW, Video/Audio Split & Merge, Arsip .zst/.rar, PDF Studio + VZ Forms, OCR 2-Mode Searchable PDF + PIN Anti-Copy, dan paket .vz* v2) dengan arsitektur 4-Pool Hybrid Cloudflare Containers ↔ Azure Container Apps (50:50 Round-Robin).",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }

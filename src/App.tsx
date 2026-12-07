@@ -10,6 +10,7 @@ import { ConverterWorkspace } from './components/ConverterWorkspace';
 import { EcosystemIntegrationView } from './components/EcosystemIntegrationView';
 import { JobsHistoryView } from './components/JobsHistoryView';
 import { LegalAndReleaseView } from './components/LegalAndReleaseView';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { PdfStudioView } from './components/PdfStudioView';
 import { ShareDownloadView } from './components/ShareDownloadView';
 import { ShareLinkModal } from './components/ShareLinkModal';
@@ -49,6 +50,7 @@ import {
   logoutFromAuth0,
   readVerifiedLocalStorage,
   resolveVzAuth0Config,
+  shouldAutoOpenAuthModal,
   writeVerifiedLocalStorage,
 } from './utils/auth0Client';
 import {
@@ -65,6 +67,16 @@ import { uploadCloudJobWithProgressAndMultipart } from './utils/r2MultipartAndSt
 import { PWAInstallGuideModal } from './components/PWAInstallGuideModal';
 import { isConversionPairSupportedOffline } from './utils/pwaDeviceCapabilities';
 import { usePwaInstallAndOffline } from './utils/usePwaInstallAndOffline';
+import { mergePdfDocuments } from './utils/documentEngine';
+import {
+  classifyBatchMergeSelection,
+  mergeArchivesLocally,
+  mergePcmWavBytes,
+  packMultiFileSplitBundlesToZip,
+  parsePcmWavBytes,
+  planMediaSplitSegments,
+  splitWavIntoZip,
+} from './utils/mediaSplitMergeEngine';
 
 function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';
@@ -142,6 +154,7 @@ export default function App() {
   const [preferredTargetExt, setPreferredTargetExt] = useState<string>('pdf');
   const [quotaNotices, setQuotaNotices] = useState<string[]>([]);
   const [zipBundling, setZipBundling] = useState(false);
+  const [mergeRunning, setMergeRunning] = useState(false);
 
   // Share link state (3-hour temporary R2 download links & /s/:token route)
   const [activeShareRouteToken, setActiveShareRouteToken] = useState<string | null>(() =>
@@ -324,10 +337,14 @@ export default function App() {
       if (!active) return;
       if (res.error) {
         setAuthError(res.error);
-        setAuthModalOpen(true);
+        if (shouldAutoOpenAuthModal(res)) {
+          setAuthModalOpen(true);
+        }
         return;
       }
       if (res.isAuthenticated && res.user) {
+        setAuthError(null);
+        setAuthModalOpen(false);
         setAuthBearerToken(res.accessToken);
         // Verify authoritative server-side admin allowlist (`ADMIN_EMAILS` / JWT role claims)
         let serverRole: AuthSessionUser['role'] = 'member';
@@ -1036,6 +1053,66 @@ export default function App() {
       );
 
       try {
+        // Local WAV split -> ZIP when enabled on a WAV file
+        if (
+          targetItem.sourceExt === 'wav' &&
+          targetItem.targetExt === 'wav' &&
+          targetItem.options.mediaSplitEnabled
+        ) {
+          const startedSplit = performance.now();
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'converting', lifecyclePhase: 'splitting', progress: 40 }
+                : item
+            )
+          );
+          const rawWav = new Uint8Array(await targetItem.file.arrayBuffer());
+          const parsed = parsePcmWavBytes(rawWav);
+          const segments = planMediaSplitSegments({
+            mode: targetItem.options.mediaSplitMode || 'ranges',
+            totalDurationSec: parsed.durationSec,
+            fps: targetItem.options.videoFps || 30,
+            rangesText: targetItem.options.mediaSplitRanges,
+            partsCount: targetItem.options.mediaSplitParts,
+            fixedDurationSec: targetItem.options.mediaSplitDurationSec,
+          });
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, lifecyclePhase: 'packing_zip', progress: 80 }
+                : item
+            )
+          );
+          const splitOut = await splitWavIntoZip(rawWav, targetItem.file.name, segments);
+          const stem = targetItem.file.name.replace(/\.[^/.]+$/, '') || 'audio';
+          const zipCopy = new Uint8Array(splitOut.zipBytes.byteLength);
+          zipCopy.set(splitOut.zipBytes);
+          const zipBlob = new Blob([zipCopy.buffer], { type: 'application/zip' });
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: 'completed',
+                    lifecyclePhase: 'completed',
+                    progress: 100,
+                    result: {
+                      blob: zipBlob,
+                      outputFileName: `${stem}-split.zip`,
+                      outputMime: 'application/zip',
+                      outputBytes: zipBlob.size,
+                      durationMs: Math.max(1, Math.round(performance.now() - startedSplit)),
+                      tier: 'browser_edge',
+                      notes: `${splitOut.clipCount} klip audio dipotong presisi & dikemas ke ZIP.`,
+                    },
+                  }
+                : item
+            )
+          );
+          return;
+        }
+
         const result = await executeClientConversion(
           targetItem.file,
           targetItem.sourceExt,
@@ -1117,24 +1194,213 @@ export default function App() {
     await Promise.all(workers);
   }, [queue, handleConvertOne]);
 
-  const handleDownloadAllZip = useCallback(async () => {
-    const completedItems = queue
-      .filter((q) => q.status === 'completed' && q.result?.blob)
-      .map((q) => ({
-        outputFileName: q.result!.outputFileName,
-        blob: q.result!.blob,
-      }));
-    if (completedItems.length === 0) return;
+  const handleDownloadAllZip = useCallback(
+    async (nestedZip = false) => {
+      const completedItems = queue
+        .filter((q) => q.status === 'completed' && q.result?.blob)
+        .map((q) => ({
+          outputFileName: q.result!.outputFileName,
+          blob: q.result!.blob,
+        }));
+      if (completedItems.length === 0) return;
 
-    setZipBundling(true);
-    try {
-      const zipBlob = await packCompletedBatchIntoZip(completedItems);
-      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-      triggerBlobDownload(zipBlob, `vz-convert-batch-${stamp}.zip`);
-    } finally {
-      setZipBundling(false);
-    }
-  }, [queue]);
+      setZipBundling(true);
+      try {
+        let zipBlob: Blob;
+        if (nestedZip && completedItems.length > 1) {
+          const bundles = await Promise.all(
+            completedItems.map(async (item) => ({
+              sourceBaseName: item.outputFileName.replace(/\.[^/.]+$/, '') || 'file',
+              clips: [
+                {
+                  fileName: item.outputFileName,
+                  bytes: new Uint8Array(await item.blob.arrayBuffer()),
+                },
+              ],
+            }))
+          );
+          const nestedBytes = await packMultiFileSplitBundlesToZip(bundles, { nestedZip: true });
+          const copy = new Uint8Array(nestedBytes.byteLength);
+          copy.set(nestedBytes);
+          zipBlob = new Blob([copy.buffer], { type: 'application/zip' });
+        } else {
+          zipBlob = await packCompletedBatchIntoZip(completedItems);
+        }
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        triggerBlobDownload(zipBlob, `vz-convert-batch-${stamp}.zip`);
+      } finally {
+        setZipBundling(false);
+      }
+    },
+    [queue]
+  );
+
+  const handleMergeSelectedItems = useCallback(
+    async (params: {
+      ids: string[];
+      targetExt: string;
+      archiveMergeMode: 'extract_repack' | 'nested_zip';
+    }) => {
+      const selected = queue.filter((q) => params.ids.includes(q.id));
+      const plan = classifyBatchMergeSelection(
+        selected.map((q) => ({ id: q.id, sourceExt: q.sourceExt }))
+      );
+      if (!plan.canMerge || selected.length < 2) return;
+
+      setMergeRunning(true);
+      const started = performance.now();
+      const stamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+      const mergedId = `merge_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const mergedName = `vz-merged-${plan.family}-${stamp}.${params.targetExt}`;
+      const placeholderFile = new File([], mergedName);
+
+      setQueue((prev) => [
+        {
+          id: mergedId,
+          file: placeholderFile,
+          sourceExt: selected[0].sourceExt,
+          targetExt: params.targetExt,
+          status: 'converting',
+          lifecyclePhase:
+            plan.family === 'archive' && params.archiveMergeMode === 'extract_repack'
+              ? 'extracting'
+              : 'merging',
+          progress: 25,
+          tier: plan.requiresCloud ? 'cf_container' : 'browser_edge',
+          options: { archiveMergeMode: params.archiveMergeMode },
+        },
+        ...prev,
+      ]);
+
+      try {
+        let outputBlob: Blob;
+        let outputMime = 'application/octet-stream';
+        let notes = '';
+
+        if (plan.family === 'pdf') {
+          const pdfBuffers = await Promise.all(
+            selected.map(async (item) => new Uint8Array(await item.file.arrayBuffer()))
+          );
+          const merged = await mergePdfDocuments(pdfBuffers);
+          const copy = new Uint8Array(merged.bytes.byteLength);
+          copy.set(merged.bytes);
+          outputBlob = new Blob([copy.buffer], { type: 'application/pdf' });
+          outputMime = 'application/pdf';
+          notes = `${selected.length} PDF digabung (${merged.pageCount} halaman).`;
+        } else if (
+          plan.family === 'archive' &&
+          params.targetExt === 'zip' &&
+          (params.archiveMergeMode === 'nested_zip' ||
+            selected.every((s) => s.sourceExt === 'zip' || s.sourceExt === 'jar'))
+        ) {
+          const filesPayload = await Promise.all(
+            selected.map(async (item) => ({
+              name: item.file.name,
+              bytes: new Uint8Array(await item.file.arrayBuffer()),
+            }))
+          );
+          setQueue((prev) =>
+            prev.map((q) => (q.id === mergedId ? { ...q, lifecyclePhase: 'packing_zip', progress: 70 } : q))
+          );
+          const merged = await mergeArchivesLocally(filesPayload, params.archiveMergeMode);
+          const copy = new Uint8Array(merged.zipBytes.byteLength);
+          copy.set(merged.zipBytes);
+          outputBlob = new Blob([copy.buffer], { type: 'application/zip' });
+          outputMime = 'application/zip';
+          notes = merged.notes;
+        } else if (
+          plan.family === 'audio' &&
+          params.targetExt === 'wav' &&
+          selected.every((s) => s.sourceExt === 'wav')
+        ) {
+          const wavs = await Promise.all(
+            selected.map(async (item) => new Uint8Array(await item.file.arrayBuffer()))
+          );
+          const mergedBytes = mergePcmWavBytes(wavs);
+          const copy = new Uint8Array(mergedBytes.byteLength);
+          copy.set(mergedBytes);
+          outputBlob = new Blob([copy.buffer], { type: 'audio/wav' });
+          outputMime = 'audio/wav';
+          notes = `${selected.length} berkas WAV digabungkan lokal tanpa kehilangan kualitas PCM.`;
+        } else {
+          // Cross-extension Video, Audio, or non-ZIP Archive (RAR/7z/ZST) -> Cloud Container Merge API
+          const form = new FormData();
+          form.append('family', plan.family);
+          form.append('targetFormat', params.targetExt);
+          form.append('archiveMergeMode', params.archiveMergeMode);
+          for (const item of selected) {
+            form.append('files', item.file, item.file.name);
+          }
+          const res = await fetch('/api/v1/convert/batch-merge', {
+            method: 'POST',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+            },
+            body: form,
+          });
+          if (!res.ok) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errJson.error ||
+                (lang === 'id'
+                  ? 'Penggabungan cloud lintas ekstensi membutuhkan container produksi Cloudflare/Azure yang aktif.'
+                  : 'Cloud cross-extension merge requires an active production Cloudflare/Azure container.')
+            );
+          }
+          outputBlob = await res.blob();
+          outputMime = outputBlob.type || 'application/octet-stream';
+          notes = `${selected.length} berkas (${plan.family}) digabungkan ke .${params.targetExt.toUpperCase()}.`;
+        }
+
+        const finalFile = new File([outputBlob], mergedName, { type: outputMime });
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === mergedId
+              ? {
+                  ...q,
+                  file: finalFile,
+                  status: 'completed',
+                  lifecyclePhase: 'completed',
+                  progress: 100,
+                  result: {
+                    blob: outputBlob,
+                    outputFileName: mergedName,
+                    outputMime,
+                    outputBytes: outputBlob.size,
+                    durationMs: Math.max(1, Math.round(performance.now() - started)),
+                    tier: plan.requiresCloud ? 'cf_container' : 'browser_edge',
+                    notes,
+                  },
+                }
+              : q
+          )
+        );
+      } catch (err) {
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === mergedId
+              ? {
+                  ...q,
+                  status: 'error',
+                  lifecyclePhase: 'process_failed',
+                  progress: 0,
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'id'
+                        ? 'Gagal menggabungkan berkas terpilih.'
+                        : 'Failed to merge selected files.',
+                }
+              : q
+          )
+        );
+      } finally {
+        setMergeRunning(false);
+      }
+    },
+    [queue, authBearerToken, lang]
+  );
 
   const handleDeleteJob = useCallback(
     async (id: string) => {
@@ -1332,7 +1598,7 @@ export default function App() {
         offlineFormatCount={pwa.capabilities.offlineSupportedSourceExts.length}
       />
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 pb-[calc(3.75rem+env(safe-area-inset-bottom))] lg:pb-0">
         <TopBar
           activeView={activeView}
           lang={lang}
@@ -1439,6 +1705,8 @@ export default function App() {
                   onConvertAll={handleConvertAll}
                   onClearCompleted={handleClearCompleted}
                   onDownloadAllZip={handleDownloadAllZip}
+                  onMergeSelected={handleMergeSelectedItems}
+                  mergeRunning={mergeRunning}
                   onShareItem={handleShareQueueItem}
                   zipBundling={zipBundling}
                   authUser={authUser}
@@ -1563,6 +1831,18 @@ export default function App() {
         onClose={() => setShareModalOpen(false)}
         onRevoke={handleRevokeShare}
         onOpenSharePage={handleOpenSharePage}
+      />
+
+      <MobileBottomNav
+        activeView={activeView}
+        lang={lang}
+        queueCount={queue.length}
+        mobileSidebarOpen={mobileSidebarOpen}
+        onSelectView={(view) => {
+          setMobileSidebarOpen(false);
+          handleSelectMainView(view);
+        }}
+        onOpenMenu={() => setMobileSidebarOpen(true)}
       />
     </div>
   );

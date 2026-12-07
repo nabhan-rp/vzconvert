@@ -14,8 +14,19 @@ import {
   Sliders,
 } from 'lucide-react';
 import type { ConversionOptions, ConversionQueueItem, Language, OcrLanguageCode } from '../types/converter';
-import type { AdvancedOptionsCapabilities, AudioCodecOption, VideoCodecOption } from '../utils/advancedOptionsMatrix';
+import {
+  resolvePdfDimensionsPt,
+  type AdvancedOptionsCapabilities,
+  type AudioCodecOption,
+  type PdfCustomUnit,
+  type VideoCodecOption,
+  type VideoSlowMotionMode,
+} from '../utils/advancedOptionsMatrix';
 import { captureLightweightMediaThumbnail, type LightweightThumbnailResult } from '../utils/browserMediaEngine';
+import {
+  LARGE_VIDEO_THUMBNAIL_DEFER_BYTES,
+  resolveAdaptiveUploadProfile,
+} from '../utils/r2MultipartAndStream';
 
 interface FileAdvancedOptionsPanelProps {
   item: ConversionQueueItem;
@@ -65,6 +76,17 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
   const [thumbLoading, setThumbLoading] = useState(false);
   const [thumbFailed, setThumbFailed] = useState(false);
 
+  const isVideoSource = [
+    'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', '3gp', 'flv', 'wmv',
+    'ts', 'mts', 'm2ts', 'vob', 'ogv', 'mpeg', 'mpg', 'rmvb', 'asf',
+  ].includes(item.sourceExt.toLowerCase());
+  const adaptiveProfile = resolveAdaptiveUploadProfile();
+  const deferLargeVideoThumb = Boolean(
+    adaptiveProfile.deferLargeVideoThumbnail &&
+      isVideoSource &&
+      item.file.size > LARGE_VIDEO_THUMBNAIL_DEFER_BYTES
+  );
+
   const loadThumbnail = async () => {
     if (!capabilities.supportsThumbnailPreview) return;
     setThumbLoading(true);
@@ -83,10 +105,10 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
     }
   };
 
-  // Lazily capture 1 lightweight 240px frame only when the user actually expands Advanced Options
+  // Lazily capture 1 lightweight 240px frame when expanded — deferred on large videos on low-end/mobile devices
   useEffect(() => {
     let active = true;
-    if (!capabilities.supportsThumbnailPreview || thumb || thumbFailed) return;
+    if (!capabilities.supportsThumbnailPreview || thumb || thumbFailed || deferLargeVideoThumb) return;
     setThumbLoading(true);
     captureLightweightMediaThumbnail(item.file, item.sourceExt)
       .then((res) => {
@@ -104,7 +126,7 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item.id, capabilities.supportsThumbnailPreview]);
+  }, [item.id, capabilities.supportsThumbnailPreview, deferLargeVideoThumb]);
 
   const rotationPreviewStyle: React.CSSProperties =
     opts.rotate
@@ -148,6 +170,13 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             ? `Opsi Data & Spreadsheet (.${item.targetExt.toUpperCase()})`
             : `Spreadsheet & Data Options (.${item.targetExt.toUpperCase()})`,
         };
+      case 'office':
+        return {
+          icon: <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />,
+          title: isId
+            ? `Opsi & Metadata Dokumen Office (.${item.targetExt.toUpperCase()})`
+            : `Office Document Metadata & Options (.${item.targetExt.toUpperCase()})`,
+        };
       case 'archive':
         return {
           icon: <FileArchive className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />,
@@ -184,7 +213,18 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             videoBitrate: undefined,
             videoCrf: undefined,
             videoFps: undefined,
+            videoSlowMotion: undefined,
             resolution: undefined,
+            videoCustomWidth: undefined,
+            videoCustomHeight: undefined,
+            videoScaleFilter: undefined,
+            videoSharpen: undefined,
+            mediaSplitEnabled: undefined,
+            mediaSplitMode: undefined,
+            mediaSplitRanges: undefined,
+            mediaSplitParts: undefined,
+            mediaSplitDurationSec: undefined,
+            mediaSplitBundleZip: undefined,
             aspectRatio: undefined,
             rotate: undefined,
             audioCodec: undefined,
@@ -197,17 +237,30 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             maxWidth: undefined,
             maxHeight: undefined,
             stripMetadata: undefined,
+            stripGpsOnly: undefined,
             exifArtist: undefined,
             exifCopyright: undefined,
             exifDescription: undefined,
+            exifSoftware: undefined,
+            exifDateTime: undefined,
+            exifGpsLat: undefined,
+            exifGpsLng: undefined,
+            exifLocationName: undefined,
             metaTitle: undefined,
             metaArtist: undefined,
             metaAlbum: undefined,
             metaYear: undefined,
             metaGenre: undefined,
             metaComment: undefined,
+            metaTrack: undefined,
+            metaCopyright: undefined,
+            metaComposer: undefined,
+            metaLanguage: undefined,
             pdfCompression: undefined,
             pageSize: undefined,
+            pdfCustomWidth: undefined,
+            pdfCustomHeight: undefined,
+            pdfCustomUnit: undefined,
             pageOrientation: undefined,
             pdfUserPassword: undefined,
             pdfOwnerPassword: undefined,
@@ -222,10 +275,19 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             pdfKeywords: undefined,
             pdfCreator: undefined,
             pdfProducer: undefined,
+            docTitle: undefined,
+            docAuthor: undefined,
+            docSubject: undefined,
+            docKeywords: undefined,
+            docCompany: undefined,
+            docDescription: undefined,
             archiveCompressionLevel: undefined,
             ebookTitle: undefined,
             ebookAuthor: undefined,
             ebookLanguage: undefined,
+            ebookPublisher: undefined,
+            ebookIsbn: undefined,
+            ebookDescription: undefined,
           })}
           className="text-[11px] font-medium text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 inline-flex items-center gap-1"
         >
@@ -274,18 +336,28 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                         ? ` · ${Math.floor(thumb.durationSec / 60)}m ${Math.round(thumb.durationSec % 60)}s`
                         : ''
                     } · ${isId ? 'Mode screenshot ringan (hemat RAM/CPU)' : 'Screenshot mode (low RAM/CPU)'}`
-                  : isId
-                    ? 'Pratinjau codec sumber tidak didukung oleh browser, konversi tetap berjalan di server.'
-                    : 'Source codec preview not decoded by browser; server conversion still works normally.'}
+                  : deferLargeVideoThumb && !thumbFailed
+                    ? isId
+                      ? 'Mode hemat memori aktif untuk video besar (> 48 MB). Klik tombol di samping bila ingin mengambil 1 cuplikan frame.'
+                      : 'Memory-saver active for large videos (> 48 MB). Click the button to capture 1 frame preview.'
+                    : isId
+                      ? 'Pratinjau codec sumber tidak didukung oleh browser, konversi tetap berjalan di server.'
+                      : 'Source codec preview not decoded by browser; server conversion still works normally.'}
             </p>
           </div>
           {!thumb && !thumbLoading && (
             <button
               type="button"
               onClick={() => void loadThumbnail()}
-              className="shrink-0 px-2.5 py-1 text-[11px] font-medium rounded border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800"
+              className="shrink-0 px-2.5 py-1.5 text-[11px] font-medium rounded border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
             >
-              {isId ? 'Ambil Frame' : 'Capture Frame'}
+              {deferLargeVideoThumb && !thumbFailed
+                ? isId
+                  ? 'Muat Pratinjau Frame (Hemat Memori)'
+                  : 'Load Frame Preview (Low-RAM)'
+                : isId
+                  ? 'Ambil Frame'
+                  : 'Capture Frame'}
             </button>
           )}
         </div>
@@ -367,18 +439,50 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   <option value="30">30 FPS (Standar)</option>
                   <option value="50">50 FPS</option>
                   <option value="60">60 FPS (Halus)</option>
+                  <option value="120">120 FPS (Slow-Mo / Aksi)</option>
                 </select>
+              </div>
+            )}
+
+            {capabilities.supportsFps && (
+              <div>
+                <label className={labelCls} htmlFor={`slowmo-${item.id}`}>
+                  {isId ? 'Mode Slow Motion (Kecepatan)' : 'Slow Motion Mode (Speed)'}
+                </label>
+                <select
+                  id={`slowmo-${item.id}`}
+                  aria-label={isId ? 'Mode Slow Motion' : 'Slow Motion Mode'}
+                  value={opts.videoSlowMotion || 'none'}
+                  onChange={(e) =>
+                    onUpdateOptions(item.id, {
+                      videoSlowMotion: e.target.value as VideoSlowMotionMode,
+                    })
+                  }
+                  className={inputCls}
+                >
+                  <option value="none">{isId ? 'Normal (1× · Nonaktif)' : 'Normal (1× · Off)'}</option>
+                  <option value="0.75x">{isId ? '0.75× (Sinematik Halus)' : '0.75× (Smooth Cinematic)'}</option>
+                  <option value="0.5x">{isId ? '0.5× (Slow Motion 2× Lebih Lambat)' : '0.5× (2× Slower)'}</option>
+                  <option value="0.25x">{isId ? '0.25× (Super Slow-Mo 4× Lebih Lambat)' : '0.25× (4× Super Slow-Mo)'}</option>
+                </select>
+                {opts.videoSlowMotion && opts.videoSlowMotion !== 'none' ? (
+                  <p className="text-[10px] text-blue-600 dark:text-blue-400 mt-0.5">
+                    {isId
+                      ? 'Video & tempo audio otomatis dirender ulang (Stream Copy dinonaktifkan).'
+                      : 'Video frames & audio tempo will be re-encoded automatically.'}
+                  </p>
+                ) : null}
               </div>
             )}
 
             {capabilities.supportsResolution && (
               <div>
                 <label className={labelCls} htmlFor={`res-${item.id}`}>
-                  {isId ? 'Resolusi Maksimal' : 'Max Resolution'}
+                  {isId ? 'Resolusi Video (Hingga 96p / Kustom)' : 'Video Resolution (Down to 96p / Custom)'}
                 </label>
                 <select
                   id={`res-${item.id}`}
-                  aria-label={isId ? 'Resolusi Maksimal' : 'Max Resolution'}
+                  aria-label={isId ? 'Resolusi Video' : 'Video Resolution'}
                   value={opts.resolution || 'original'}
                   onChange={(e) =>
                     onUpdateOptions(item.id, {
@@ -394,9 +498,99 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   <option value="720p">720p (HD)</option>
                   <option value="480p">480p (SD)</option>
                   <option value="360p">360p (Mobile Ringan)</option>
+                  <option value="240p">240p (Hemat Kuota)</option>
+                  <option value="144p">144p (Ultra Ringan / Mikro)</option>
+                  <option value="96p">96p (Ekstrem Mikro / Preview)</option>
+                  <option value="custom">{isId ? 'Kustom (Lebar × Tinggi px)' : 'Custom (Width × Height px)'}</option>
                 </select>
               </div>
             )}
+
+            {capabilities.supportsResolution && opts.resolution === 'custom' && (
+              <div className="sm:col-span-2 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                <div>
+                  <label className={labelCls} htmlFor={`vcw-${item.id}`}>
+                    {isId ? 'Lebar Kustom (px)' : 'Custom Width (px)'}
+                  </label>
+                  <input
+                    id={`vcw-${item.id}`}
+                    type="number"
+                    min={32}
+                    max={7680}
+                    step={2}
+                    placeholder="mis. 320"
+                    value={opts.videoCustomWidth ?? ''}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        videoCustomWidth: e.target.value ? Number(e.target.value) : undefined,
+                      })
+                    }
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor={`vch-${item.id}`}>
+                    {isId ? 'Tinggi Kustom (px)' : 'Custom Height (px)'}
+                  </label>
+                  <input
+                    id={`vch-${item.id}`}
+                    type="number"
+                    min={32}
+                    max={4320}
+                    step={2}
+                    placeholder="mis. 180"
+                    value={opts.videoCustomHeight ?? ''}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        videoCustomHeight: e.target.value ? Number(e.target.value) : undefined,
+                      })
+                    }
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor={`vscale-${item.id}`}>
+                    {isId ? 'Detail Scaling' : 'Scaling Detail'}
+                  </label>
+                  <select
+                    id={`vscale-${item.id}`}
+                    value={opts.videoScaleFilter || 'lanczos'}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        videoScaleFilter: e.target.value as 'lanczos' | 'bicubic' | 'bilinear',
+                      })
+                    }
+                    className={inputCls}
+                  >
+                    <option value="lanczos">Lanczos ({isId ? 'Tajam / Detail' : 'Sharp / Detailed'})</option>
+                    <option value="bicubic">Bicubic ({isId ? 'Seimbang' : 'Balanced'})</option>
+                    <option value="bilinear">Bilinear ({isId ? 'Cepat' : 'Fast'})</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {capabilities.supportsResolution &&
+              (opts.resolution === '240p' ||
+                opts.resolution === '144p' ||
+                opts.resolution === '96p' ||
+                opts.resolution === 'custom') && (
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(opts.videoSharpen)}
+                      onChange={(e) => onUpdateOptions(item.id, { videoSharpen: e.target.checked })}
+                      className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
+                    />
+                    <span>
+                      {isId
+                        ? 'Aktifkan penajaman detail (Unsharp) agar teks & objek tetap jelas di resolusi rendah (240p / 144p / 96p / Kustom)'
+                        : 'Enable detail sharpening (Unsharp) to keep text & edges crisp at low resolutions (240p / 144p / 96p / Custom)'}
+                    </span>
+                  </label>
+                </div>
+              )}
 
             {capabilities.supportsAspectRatio && (
               <div>
@@ -544,11 +738,182 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   />
                   <input
                     type="text"
+                    value={opts.metaAlbum || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaAlbum: e.target.value })}
+                    placeholder={isId ? 'Album / Seri' : 'Album / Series'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={opts.metaYear || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaYear: e.target.value.replace(/\D/g, '').slice(0, 4) })}
+                    placeholder={isId ? 'Tahun (mis. 2026)' : 'Year (e.g. 2026)'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    value={opts.metaGenre || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaGenre: e.target.value })}
+                    placeholder="Genre"
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={opts.metaTrack || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaTrack: e.target.value })}
+                    placeholder={isId ? 'No. Track (mis. 1/10)' : 'Track No. (e.g. 1/10)'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    value={opts.metaCopyright || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaCopyright: e.target.value })}
+                    placeholder={isId ? 'Hak Cipta (Copyright)' : 'Copyright'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    value={opts.metaComposer || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaComposer: e.target.value })}
+                    placeholder={isId ? 'Komposer' : 'Composer'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    maxLength={3}
+                    value={opts.metaLanguage || ''}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        metaLanguage: e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase().slice(0, 3),
+                      })
+                    }
+                    placeholder={isId ? 'Bahasa ISO (ind / eng / jpn)' : 'Language ISO (eng / ind / jpn)'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
                     value={opts.metaComment || ''}
                     onChange={(e) => onUpdateOptions(item.id, { metaComment: e.target.value })}
                     placeholder={isId ? 'Komentar / Catatan' : 'Comment'}
-                    className={inputCls}
+                    className={`${inputCls} sm:col-span-3`}
                   />
+                </div>
+              )}
+            </div>
+          )}
+
+          {capabilities.supportsMediaSplit && (
+            <div className="pt-2.5 border-t border-gray-200 dark:border-gray-800 space-y-2.5">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-800 dark:text-gray-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(opts.mediaSplitEnabled)}
+                  onChange={(e) =>
+                    onUpdateOptions(item.id, {
+                      mediaSplitEnabled: e.target.checked,
+                      mediaSplitMode: opts.mediaSplitMode || 'ranges',
+                      mediaSplitBundleZip: true,
+                    })
+                  }
+                  className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
+                />
+                <span>
+                  {isId
+                    ? 'Potong (Split) Video menjadi beberapa klip & kemas ke ZIP'
+                    : 'Split Video into multiple clips & download as ZIP'}
+                </span>
+              </label>
+
+              {opts.mediaSplitEnabled && (
+                <div className="rounded-md border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#13161C] p-3 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className={labelCls} htmlFor={`vsplitmode-${item.id}`}>
+                        {isId ? 'Metode Pemotongan' : 'Split Method'}
+                      </label>
+                      <select
+                        id={`vsplitmode-${item.id}`}
+                        value={opts.mediaSplitMode || 'ranges'}
+                        onChange={(e) =>
+                          onUpdateOptions(item.id, {
+                            mediaSplitMode: e.target.value as ConversionOptions['mediaSplitMode'],
+                          })
+                        }
+                        className={inputCls}
+                      >
+                        <option value="ranges">
+                          {isId ? 'Rentang Waktu + Frame (.ff)' : 'Time Ranges + Frames (.ff)'}
+                        </option>
+                        <option value="equal_parts">
+                          {isId ? 'Bagi Rata N Bagian' : 'Divide into N Equal Parts'}
+                        </option>
+                        <option value="fixed_duration">
+                          {isId ? 'Per Durasi Tetap (Detik)' : 'Fixed Clip Duration (Sec)'}
+                        </option>
+                      </select>
+                    </div>
+
+                    {(opts.mediaSplitMode || 'ranges') === 'ranges' ? (
+                      <div className="sm:col-span-2">
+                        <label className={labelCls} htmlFor={`vsplitranges-${item.id}`}>
+                          {isId
+                            ? 'Daftar Rentang (format MM:SS.ff - MM:SS.ff, pisahkan koma)'
+                            : 'Ranges List (MM:SS.ff - MM:SS.ff, comma separated)'}
+                        </label>
+                        <input
+                          id={`vsplitranges-${item.id}`}
+                          type="text"
+                          value={opts.mediaSplitRanges || ''}
+                          onChange={(e) => onUpdateOptions(item.id, { mediaSplitRanges: e.target.value })}
+                          placeholder="00:00.00 - 00:05.12, 00:10.00 - 00:20.24"
+                          className={`${inputCls} font-mono`}
+                        />
+                      </div>
+                    ) : opts.mediaSplitMode === 'equal_parts' ? (
+                      <div className="sm:col-span-2">
+                        <label className={labelCls} htmlFor={`vsplitparts-${item.id}`}>
+                          {isId ? 'Jumlah Bagian Sama Rata (2–50)' : 'Number of Equal Parts (2–50)'}
+                        </label>
+                        <input
+                          id={`vsplitparts-${item.id}`}
+                          type="number"
+                          min={2}
+                          max={50}
+                          value={opts.mediaSplitParts ?? 3}
+                          onChange={(e) =>
+                            onUpdateOptions(item.id, { mediaSplitParts: Number(e.target.value) || 2 })
+                          }
+                          className={inputCls}
+                        />
+                      </div>
+                    ) : (
+                      <div className="sm:col-span-2">
+                        <label className={labelCls} htmlFor={`vsplitdur-${item.id}`}>
+                          {isId ? 'Durasi Tiap Klip (detik)' : 'Duration Per Clip (seconds)'}
+                        </label>
+                        <input
+                          id={`vsplitdur-${item.id}`}
+                          type="number"
+                          min={1}
+                          max={7200}
+                          value={opts.mediaSplitDurationSec ?? 30}
+                          onChange={(e) =>
+                            onUpdateOptions(item.id, {
+                              mediaSplitDurationSec: Number(e.target.value) || 30,
+                            })
+                          }
+                          className={inputCls}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-gray-500 dark:text-gray-400">
+                    {isId
+                      ? 'Angka setelah titik (mis. 00:05.12) dihitung presisi sebagai frame berdasarkan FPS video. Semua klip otomatis dikemas dalam 1 berkas .ZIP (dan mendukung ZIP dalam ZIP saat mengunduh batch banyak video).'
+                      : 'Digits after the decimal point (e.g. 00:05.12) are calculated as frame offsets based on video FPS. All clips are bundled into a single .ZIP (with nested ZIP-in-ZIP support for multi-file batch download).'}
+                  </p>
                 </div>
               )}
             </div>
@@ -709,11 +1074,153 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   />
                   <input
                     type="text"
+                    maxLength={16}
+                    value={opts.metaTrack || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaTrack: e.target.value })}
+                    placeholder={isId ? 'No. Track (mis. 1/12)' : 'Track No. (e.g. 1/12)'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    value={opts.metaCopyright || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaCopyright: e.target.value })}
+                    placeholder={isId ? 'Hak Cipta (Copyright)' : 'Copyright'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    value={opts.metaComposer || ''}
+                    onChange={(e) => onUpdateOptions(item.id, { metaComposer: e.target.value })}
+                    placeholder={isId ? 'Komposer (Composer)' : 'Composer'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    maxLength={3}
+                    value={opts.metaLanguage || ''}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        metaLanguage: e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase().slice(0, 3),
+                      })
+                    }
+                    placeholder={isId ? 'Bahasa ISO (ind / eng / jpn)' : 'Language ISO (eng / ind / jpn)'}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
                     value={opts.metaComment || ''}
                     onChange={(e) => onUpdateOptions(item.id, { metaComment: e.target.value })}
                     placeholder={isId ? 'Komentar' : 'Comment'}
-                    className={inputCls}
+                    className={`${inputCls} sm:col-span-2`}
                   />
+                </div>
+              )}
+            </div>
+          )}
+
+          {capabilities.supportsMediaSplit && (
+            <div className="pt-2.5 border-t border-gray-200 dark:border-gray-800 space-y-2.5">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-800 dark:text-gray-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(opts.mediaSplitEnabled)}
+                  onChange={(e) =>
+                    onUpdateOptions(item.id, {
+                      mediaSplitEnabled: e.target.checked,
+                      mediaSplitMode: opts.mediaSplitMode || 'ranges',
+                      mediaSplitBundleZip: true,
+                    })
+                  }
+                  className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
+                />
+                <span>
+                  {isId
+                    ? 'Potong (Split) Audio menjadi beberapa klip & unduh sebagai ZIP'
+                    : 'Split Audio into multiple clips & download as ZIP'}
+                </span>
+              </label>
+
+              {opts.mediaSplitEnabled && (
+                <div className="rounded-md border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#13161C] p-3 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className={labelCls} htmlFor={`asplitmode-${item.id}`}>
+                        {isId ? 'Metode Pemotongan' : 'Split Method'}
+                      </label>
+                      <select
+                        id={`asplitmode-${item.id}`}
+                        value={opts.mediaSplitMode || 'ranges'}
+                        onChange={(e) =>
+                          onUpdateOptions(item.id, {
+                            mediaSplitMode: e.target.value as ConversionOptions['mediaSplitMode'],
+                          })
+                        }
+                        className={inputCls}
+                      >
+                        <option value="ranges">
+                          {isId ? 'Rentang Waktu (MM:SS.ff)' : 'Time Ranges (MM:SS.ff)'}
+                        </option>
+                        <option value="equal_parts">
+                          {isId ? 'Bagi Rata N Bagian' : 'Divide into N Equal Parts'}
+                        </option>
+                        <option value="fixed_duration">
+                          {isId ? 'Per Durasi Tetap (Detik)' : 'Fixed Duration (Sec)'}
+                        </option>
+                      </select>
+                    </div>
+
+                    {(opts.mediaSplitMode || 'ranges') === 'ranges' ? (
+                      <div className="sm:col-span-2">
+                        <label className={labelCls} htmlFor={`asplitranges-${item.id}`}>
+                          {isId ? 'Rentang Waktu Audio (pisahkan koma)' : 'Audio Time Ranges (comma separated)'}
+                        </label>
+                        <input
+                          id={`asplitranges-${item.id}`}
+                          type="text"
+                          value={opts.mediaSplitRanges || ''}
+                          onChange={(e) => onUpdateOptions(item.id, { mediaSplitRanges: e.target.value })}
+                          placeholder="00:00.00 - 00:30.00, 00:30.00 - 01:00.00"
+                          className={`${inputCls} font-mono`}
+                        />
+                      </div>
+                    ) : opts.mediaSplitMode === 'equal_parts' ? (
+                      <div className="sm:col-span-2">
+                        <label className={labelCls} htmlFor={`asplitparts-${item.id}`}>
+                          {isId ? 'Jumlah Bagian Sama Rata (2–50)' : 'Equal Parts (2–50)'}
+                        </label>
+                        <input
+                          id={`asplitparts-${item.id}`}
+                          type="number"
+                          min={2}
+                          max={50}
+                          value={opts.mediaSplitParts ?? 3}
+                          onChange={(e) =>
+                            onUpdateOptions(item.id, { mediaSplitParts: Number(e.target.value) || 2 })
+                          }
+                          className={inputCls}
+                        />
+                      </div>
+                    ) : (
+                      <div className="sm:col-span-2">
+                        <label className={labelCls} htmlFor={`asplitdur-${item.id}`}>
+                          {isId ? 'Durasi Tiap Klip (detik)' : 'Duration Per Clip (seconds)'}
+                        </label>
+                        <input
+                          id={`asplitdur-${item.id}`}
+                          type="number"
+                          min={1}
+                          max={7200}
+                          value={opts.mediaSplitDurationSec ?? 60}
+                          onChange={(e) =>
+                            onUpdateOptions(item.id, {
+                              mediaSplitDurationSec: Number(e.target.value) || 60,
+                            })
+                          }
+                          className={inputCls}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -863,37 +1370,143 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   <label className="inline-flex items-center gap-1.5 text-[11px] text-gray-600 dark:text-gray-400 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={Boolean(opts.stripMetadata)}
-                      onChange={(e) => onUpdateOptions(item.id, { stripMetadata: e.target.checked })}
+                      checked={Boolean(opts.stripGpsOnly) && !opts.stripMetadata}
+                      disabled={Boolean(opts.stripMetadata)}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          stripGpsOnly: e.target.checked,
+                          ...(e.target.checked
+                            ? { exifGpsLat: undefined, exifGpsLng: undefined, exifLocationName: undefined }
+                            : {}),
+                        })
+                      }
                       className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
                     />
-                    <span>{isId ? 'Hapus EXIF / Lokasi GPS' : 'Strip EXIF / GPS'}</span>
+                    <span>
+                      {isId
+                        ? 'Hapus Lokasi GPS EXIF Saja (Pertahankan EXIF Lain)'
+                        : 'Strip GPS EXIF Only (Keep Other EXIF)'}
+                    </span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-gray-600 dark:text-gray-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(opts.stripMetadata)}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          stripMetadata: e.target.checked,
+                          ...(e.target.checked ? { stripGpsOnly: false } : {}),
+                        })
+                      }
+                      className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
+                    />
+                    <span>{isId ? 'Hapus Semua EXIF & GPS' : 'Strip All EXIF & GPS'}</span>
                   </label>
                 </div>
               </div>
               {!opts.stripMetadata && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <input
-                    type="text"
-                    value={opts.exifArtist || ''}
-                    onChange={(e) => onUpdateOptions(item.id, { exifArtist: e.target.value })}
-                    placeholder={isId ? 'Fotografer / Artist' : 'Photographer / Artist'}
-                    className={inputCls}
-                  />
-                  <input
-                    type="text"
-                    value={opts.exifCopyright || ''}
-                    onChange={(e) => onUpdateOptions(item.id, { exifCopyright: e.target.value })}
-                    placeholder={isId ? 'Hak Cipta (Copyright)' : 'Copyright'}
-                    className={inputCls}
-                  />
-                  <input
-                    type="text"
-                    value={opts.exifDescription || ''}
-                    onChange={(e) => onUpdateOptions(item.id, { exifDescription: e.target.value })}
-                    placeholder={isId ? 'Deskripsi / Komentar EXIF' : 'EXIF Description'}
-                    className={inputCls}
-                  />
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <input
+                      type="text"
+                      value={opts.exifArtist || ''}
+                      onChange={(e) => onUpdateOptions(item.id, { exifArtist: e.target.value })}
+                      placeholder={isId ? 'Fotografer / Artist' : 'Photographer / Artist'}
+                      className={inputCls}
+                    />
+                    <input
+                      type="text"
+                      value={opts.exifCopyright || ''}
+                      onChange={(e) => onUpdateOptions(item.id, { exifCopyright: e.target.value })}
+                      placeholder={isId ? 'Hak Cipta (Copyright)' : 'Copyright'}
+                      className={inputCls}
+                    />
+                    <input
+                      type="text"
+                      value={opts.exifDescription || ''}
+                      onChange={(e) => onUpdateOptions(item.id, { exifDescription: e.target.value })}
+                      placeholder={isId ? 'Deskripsi / Komentar EXIF' : 'EXIF Description'}
+                      className={inputCls}
+                    />
+                    <input
+                      type="text"
+                      value={opts.exifSoftware || ''}
+                      onChange={(e) => onUpdateOptions(item.id, { exifSoftware: e.target.value })}
+                      placeholder={isId ? 'Software / Perangkat' : 'Software / Device'}
+                      className={inputCls}
+                    />
+                    <input
+                      type="text"
+                      value={opts.exifDateTime || ''}
+                      onChange={(e) => onUpdateOptions(item.id, { exifDateTime: e.target.value })}
+                      placeholder={isId ? 'Tanggal (YYYY:MM:DD HH:MM:SS)' : 'Date (YYYY:MM:DD HH:MM:SS)'}
+                      className={`${inputCls} sm:col-span-2`}
+                    />
+                  </div>
+
+                  {/* Privacy-first Write-Only GPS / Location overwrite (disabled when stripGpsOnly is checked) */}
+                  {!opts.stripGpsOnly ? (
+                    <div className="rounded-md border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#13161C] p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="text-[11px] font-semibold text-gray-700 dark:text-gray-300">
+                          {isId
+                            ? 'Lokasi & GPS (Mode Timpa Saja / Write-Only)'
+                            : 'Location & GPS (Write-Only Overwrite)'}
+                        </span>
+                        <span className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                          {isId ? 'GPS foto asli tidak pernah dibaca' : 'Original photo GPS is never read'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="number"
+                          step="any"
+                          min={-90}
+                          max={90}
+                          value={opts.exifGpsLat ?? ''}
+                          onChange={(e) =>
+                            onUpdateOptions(item.id, {
+                              exifGpsLat: e.target.value === '' ? undefined : Number(e.target.value),
+                            })
+                          }
+                          placeholder={isId ? 'Latitude (-90 s/d 90)' : 'Latitude (-90 to 90)'}
+                          className={inputCls}
+                        />
+                        <input
+                          type="number"
+                          step="any"
+                          min={-180}
+                          max={180}
+                          value={opts.exifGpsLng ?? ''}
+                          onChange={(e) =>
+                            onUpdateOptions(item.id, {
+                              exifGpsLng: e.target.value === '' ? undefined : Number(e.target.value),
+                            })
+                          }
+                          placeholder={isId ? 'Longitude (-180 s/d 180)' : 'Longitude (-180 to 180)'}
+                          className={inputCls}
+                        />
+                        <input
+                          type="text"
+                          value={opts.exifLocationName || ''}
+                          onChange={(e) => onUpdateOptions(item.id, { exifLocationName: e.target.value })}
+                          placeholder={isId ? 'Nama Lokasi (opsional)' : 'Location Name (optional)'}
+                          className={inputCls}
+                        />
+                      </div>
+                      <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-relaxed">
+                        {isId
+                          ? 'Biarkan kosong agar GPS bawaan tetap sesuai sumber, centang "Hapus Lokasi GPS EXIF Saja" di atas untuk menghapus hanya lokasi sambil mempertahankan EXIF kamera, atau isi koordinat baru untuk menimpa.'
+                          : 'Leave blank to keep source GPS untouched, check "Strip GPS EXIF Only" above to remove only location while keeping camera EXIF, or enter coordinates to overwrite.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="rounded-md border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-300">
+                      {isId
+                        ? 'Hanya koordinat GPS & lokasi EXIF yang akan dihapus. Informasi Fotografer, Hak Cipta, Software, dan tanggal EXIF tetap dipertahankan.'
+                        : 'Only EXIF GPS coordinates & location tags will be stripped. Photographer, Copyright, Software, and DateTime EXIF tags remain preserved.'}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -926,6 +1539,7 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                 <option value="F4">F4 / Folio (215 × 330 mm)</option>
                 <option value="A3">A3 (297 × 420 mm)</option>
                 <option value="A5">A5 (148 × 210 mm)</option>
+                <option value="custom">{isId ? 'Kustom (mm / cm / in / ft)' : 'Custom (mm / cm / in / ft)'}</option>
               </select>
             </div>
             <div>
@@ -970,6 +1584,86 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
               </select>
             </div>
           </div>
+
+          {opts.pageSize === 'custom' && (
+            <div className="rounded-md border border-blue-200 dark:border-blue-500/30 bg-blue-50/50 dark:bg-blue-500/10 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-gray-800 dark:text-gray-200">
+                  {isId ? 'Ukuran Halaman Kustom' : 'Custom Page Dimensions'}
+                </span>
+                {(() => {
+                  const [widthPt, heightPt] = resolvePdfDimensionsPt({
+                    pageSize: 'custom',
+                    orientation: opts.pageOrientation,
+                    customWidth: opts.pdfCustomWidth ?? 210,
+                    customHeight: opts.pdfCustomHeight ?? 297,
+                    customUnit: opts.pdfCustomUnit ?? 'mm',
+                  });
+                  return (
+                    <span className="text-[10px] font-mono text-blue-700 dark:text-blue-300 tabular-nums">
+                      {Math.round(widthPt)} × {Math.round(heightPt)} pt
+                    </span>
+                  );
+                })()}
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className={labelCls} htmlFor={`pdfcw-${item.id}`}>
+                    {isId ? 'Lebar' : 'Width'}
+                  </label>
+                  <input
+                    id={`pdfcw-${item.id}`}
+                    type="number"
+                    step="any"
+                    min={0.1}
+                    value={opts.pdfCustomWidth ?? 210}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        pdfCustomWidth: e.target.value ? Number(e.target.value) : undefined,
+                      })
+                    }
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor={`pdfch-${item.id}`}>
+                    {isId ? 'Tinggi' : 'Height'}
+                  </label>
+                  <input
+                    id={`pdfch-${item.id}`}
+                    type="number"
+                    step="any"
+                    min={0.1}
+                    value={opts.pdfCustomHeight ?? 297}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        pdfCustomHeight: e.target.value ? Number(e.target.value) : undefined,
+                      })
+                    }
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor={`pdfcu-${item.id}`}>
+                    {isId ? 'Satuan' : 'Unit'}
+                  </label>
+                  <select
+                    id={`pdfcu-${item.id}`}
+                    value={opts.pdfCustomUnit || 'mm'}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, { pdfCustomUnit: e.target.value as PdfCustomUnit })
+                    }
+                    className={inputCls}
+                  >
+                    <option value="mm">mm (Milimeter)</option>
+                    <option value="cm">cm (Sentimeter)</option>
+                    <option value="in">in (Inci / Inch)</option>
+                    <option value="ft">ft (Kaki / Feet)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* PDF Security Lock (Open, Write/Modify, Print, Copy, Lock All) */}
           <div className="pt-2 border-t border-gray-200 dark:border-gray-800 space-y-2">
@@ -1146,6 +1840,67 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
         </div>
       )}
 
+      {/* 5B. OFFICE DOCUMENT METADATA (DOCX, DOC, ODT, RTF, PPTX, ODP, XLSX, ODS) */}
+      {capabilities.supportsOfficeMetadata && (
+        <div
+          className={
+            capabilities.group === 'spreadsheet'
+              ? 'pt-2 border-t border-gray-200 dark:border-gray-800 space-y-2'
+              : 'space-y-2'
+          }
+        >
+          <span className="block text-[11px] font-semibold text-gray-700 dark:text-gray-300">
+            {isId
+              ? 'Metadata Properti Dokumen Office (Core & App XML / ODF meta.xml)'
+              : 'Office Document Properties Metadata (Core & App XML / ODF meta.xml)'}
+          </span>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input
+              type="text"
+              value={opts.docTitle || ''}
+              onChange={(e) => onUpdateOptions(item.id, { docTitle: e.target.value })}
+              placeholder={isId ? 'Judul Dokumen (Title)' : 'Document Title'}
+              className={inputCls}
+            />
+            <input
+              type="text"
+              value={opts.docAuthor || ''}
+              onChange={(e) => onUpdateOptions(item.id, { docAuthor: e.target.value })}
+              placeholder={isId ? 'Penulis (Author / Creator)' : 'Author / Creator'}
+              className={inputCls}
+            />
+            <input
+              type="text"
+              value={opts.docSubject || ''}
+              onChange={(e) => onUpdateOptions(item.id, { docSubject: e.target.value })}
+              placeholder={isId ? 'Subjek (Subject)' : 'Subject'}
+              className={inputCls}
+            />
+            <input
+              type="text"
+              value={opts.docKeywords || ''}
+              onChange={(e) => onUpdateOptions(item.id, { docKeywords: e.target.value })}
+              placeholder={isId ? 'Kata Kunci (Keywords)' : 'Keywords'}
+              className={inputCls}
+            />
+            <input
+              type="text"
+              value={opts.docCompany || ''}
+              onChange={(e) => onUpdateOptions(item.id, { docCompany: e.target.value })}
+              placeholder={isId ? 'Perusahaan / Organisasi' : 'Company / Organization'}
+              className={inputCls}
+            />
+            <input
+              type="text"
+              value={opts.docDescription || ''}
+              onChange={(e) => onUpdateOptions(item.id, { docDescription: e.target.value })}
+              placeholder={isId ? 'Deskripsi / Ringkasan' : 'Description / Summary'}
+              className={inputCls}
+            />
+          </div>
+        </div>
+      )}
+
       {/* 6. ARCHIVE CONTROLS */}
       {capabilities.group === 'archive' && (
         <div className="max-w-sm">
@@ -1207,6 +1962,36 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
               <option value="ar">Arabic (ar)</option>
             </select>
           </div>
+          <div>
+            <label className={labelCls}>{isId ? 'Penerbit (Publisher)' : 'Publisher'}</label>
+            <input
+              type="text"
+              value={opts.ebookPublisher || ''}
+              onChange={(e) => onUpdateOptions(item.id, { ebookPublisher: e.target.value })}
+              placeholder={isId ? 'Nama Penerbit' : 'Publisher Name'}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>ISBN / Identifier</label>
+            <input
+              type="text"
+              value={opts.ebookIsbn || ''}
+              onChange={(e) => onUpdateOptions(item.id, { ebookIsbn: e.target.value })}
+              placeholder="978-602-..."
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>{isId ? 'Sinopsis / Deskripsi' : 'Synopsis / Description'}</label>
+            <input
+              type="text"
+              value={opts.ebookDescription || ''}
+              onChange={(e) => onUpdateOptions(item.id, { ebookDescription: e.target.value })}
+              placeholder={isId ? 'Ringkasan singkat buku' : 'Short book synopsis'}
+              className={inputCls}
+            />
+          </div>
         </div>
       )}
 
@@ -1236,35 +2021,102 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
         </div>
       )}
 
-      {/* OCR Toggle when eligible */}
+      {/* OCR Toggle & 2-Mode Searchable PDF options when eligible */}
       {capabilities.supportsOcr && (
-        <div className="pt-2 border-t border-gray-200 dark:border-gray-800 flex flex-wrap items-center gap-4">
-          <label className="inline-flex items-center gap-2 text-xs text-gray-800 dark:text-gray-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={Boolean(opts.ocrEnabled)}
-              onChange={(e) => onUpdateOptions(item.id, { ocrEnabled: e.target.checked })}
-              className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
-            />
-            <ScanText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-            <span>{isId ? 'Aktifkan OCR (Ekstrak Teks Pindaian)' : 'Enable OCR (Scanned Text Extraction)'}</span>
-          </label>
-          {opts.ocrEnabled && (
-            <select
-              value={opts.ocrLanguage || 'ind+eng'}
-              onChange={(e) =>
-                onUpdateOptions(item.id, { ocrLanguage: e.target.value as OcrLanguageCode })
-              }
-              aria-label={isId ? 'Bahasa OCR' : 'OCR Language'}
-              className="px-2.5 py-1 text-xs rounded-md bg-white dark:bg-[#13161C] border border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100"
-            >
-              <option value="ind+eng">Indonesia + Inggris</option>
-              <option value="ind">Indonesia</option>
-              <option value="eng">English</option>
-              <option value="jpn">Jepang</option>
-              <option value="ara">Arab</option>
-              <option value="chi_sim">Mandarin (Simplified)</option>
-            </select>
+        <div className="pt-2 border-t border-gray-200 dark:border-gray-800 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs text-gray-800 dark:text-gray-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(opts.ocrEnabled)}
+                onChange={(e) => onUpdateOptions(item.id, { ocrEnabled: e.target.checked })}
+                className="rounded border-gray-300 dark:border-gray-700 text-blue-600"
+              />
+              <ScanText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>{isId ? 'Aktifkan OCR (Ekstrak Teks / Searchable PDF)' : 'Enable OCR (Extract Text / Searchable PDF)'}</span>
+            </label>
+            {opts.ocrEnabled && (
+              <>
+                <select
+                  value={opts.ocrLanguage || 'ind+eng'}
+                  onChange={(e) =>
+                    onUpdateOptions(item.id, { ocrLanguage: e.target.value as OcrLanguageCode })
+                  }
+                  aria-label={isId ? 'Bahasa OCR' : 'OCR Language'}
+                  className="px-2.5 py-1 text-xs rounded-md bg-white dark:bg-[#13161C] border border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100"
+                >
+                  <option value="ind+eng">Indonesia + Inggris</option>
+                  <option value="ind">Indonesia</option>
+                  <option value="eng">English</option>
+                  <option value="jpn">Jepang</option>
+                  <option value="ara">Arab</option>
+                  <option value="chi_sim">Mandarin (Simplified)</option>
+                </select>
+                {item.targetExt === 'pdf' && (
+                  <select
+                    value={opts.ocrMode || 'searchable_pdf'}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        ocrMode: e.target.value as 'extract_text' | 'searchable_pdf',
+                      })
+                    }
+                    aria-label={isId ? 'Mode OCR' : 'OCR Mode'}
+                    className="px-2.5 py-1 text-xs rounded-md bg-white dark:bg-[#13161C] border border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100"
+                  >
+                    <option value="searchable_pdf">
+                      {isId ? 'Searchable Text PDF' : 'Searchable Text PDF'}
+                    </option>
+                    <option value="extract_text">
+                      {isId ? 'OCR Ekstrak Teks' : 'OCR Extract Text'}
+                    </option>
+                  </select>
+                )}
+              </>
+            )}
+          </div>
+
+          {opts.ocrEnabled && item.targetExt === 'pdf' && (opts.ocrMode || 'searchable_pdf') === 'searchable_pdf' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-5">
+              <div>
+                <label className={labelCls}>
+                  {isId ? 'Sub-Mode Searchable PDF' : 'Searchable PDF Sub-Mode'}
+                </label>
+                <select
+                  value={opts.ocrPdfSubMode || 'dual_layer'}
+                  onChange={(e) =>
+                    onUpdateOptions(item.id, {
+                      ocrPdfSubMode: e.target.value as 'dual_layer' | 'reflowed_clean',
+                    })
+                  }
+                  className={inputCls}
+                >
+                  <option value="dual_layer">
+                    {isId ? 'Dual-Layer Sandwiched (Visual Asli + Teks Rapi)' : 'Dual-Layer Sandwiched (Original Visual + Clean Text)'}
+                  </option>
+                  <option value="reflowed_clean">
+                    {isId ? 'Reflowed Clean PDF (Susun Ulang Teks A4)' : 'Reflowed Clean PDF (Rebuilt Clean A4 Text)'}
+                  </option>
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>
+                  {isId ? 'PIN Kunci Salin Teks (Opsional · Anti-Copy)' : 'Copy-Protection PIN (Optional · Anti-Copy)'}
+                </label>
+                <input
+                  type="password"
+                  value={opts.ocrCopyProtectionPin || ''}
+                  onChange={(e) =>
+                    onUpdateOptions(item.id, {
+                      ocrCopyProtectionPin: e.target.value,
+                      pdfAllowCopy: e.target.value.trim().length === 0,
+                      ...(e.target.value.trim() ? { pdfOwnerPassword: e.target.value } : {}),
+                    })
+                  }
+                  placeholder={isId ? 'Kosongkan agar bisa disalin (Ctrl+C)' : 'Leave blank to allow copying'}
+                  className={inputCls}
+                />
+              </div>
+            </div>
           )}
         </div>
       )}

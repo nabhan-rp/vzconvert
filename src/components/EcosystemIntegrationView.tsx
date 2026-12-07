@@ -111,15 +111,15 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
       {/* Public API Hero */}
       <section className="space-y-2">
         <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
-          REST API v1 · {capabilities?.totalFormats ?? 245} Format · {capabilities?.totalCategories ?? 12} Kategori · Retensi Server {capabilities?.retentionMinutes ?? 180} Menit (3 Jam)
+          REST API v1 · {capabilities?.totalFormats ?? 286} Format · {capabilities?.totalCategories ?? 12} Kategori · Retensi Server {capabilities?.retentionMinutes ?? 180} Menit (3 Jam)
         </p>
         <h1 className="font-display font-bold text-2xl sm:text-3xl text-slate-900 dark:text-slate-100">
           {lang === 'id' ? 'VZ Convert API untuk Pengembang' : 'VZ Convert API for Developers'}
         </h1>
         <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl leading-relaxed">
           {lang === 'id'
-            ? 'Integrasikan konversi 245+ format dokumen, presentasi, gambar/RAW, media, arsip, serta ekstraksi OCR langsung ke aplikasi web, backend, atau alur otomatisasi Anda lewat satu REST API JSON standar.'
-            : 'Integrate 245+ format conversions across documents, slides, images/RAW, media, archives, and toggleable OCR into your web apps, backends, or automation pipelines through a single JSON REST API.'}
+            ? 'Integrasikan konversi 286 format dokumen, Adobe & Corel, presentasi, gambar/RAW, media, arsip, serta OCR 2-Mode langsung ke aplikasi web, backend, atau alur otomatisasi Anda lewat satu REST API JSON standar.'
+            : 'Integrate 286 format conversions across documents, Adobe & Corel, slides, images/RAW, media, archives, and 2-Mode OCR into your web apps, backends, or automation pipelines through a single JSON REST API.'}
         </p>
       </section>
 
@@ -128,7 +128,7 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
         <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] p-5 space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#2563EB] dark:text-blue-400">
             <Code2 className="w-4 h-4" />
-            <span>{lang === 'id' ? 'SATU API · 245 FORMAT' : 'ONE API · 245 FORMATS'}</span>
+            <span>{lang === 'id' ? 'SATU API · 286 FORMAT' : 'ONE API · 286 FORMATS'}</span>
           </div>
           <h2 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
             {lang === 'id' ? 'Endpoint JSON Konsisten' : 'Consistent JSON Endpoints'}
@@ -194,7 +194,7 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
             </p>
           </div>
           <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {capabilities?.totalFormats ?? 245} format · 4 tier
+            {capabilities?.totalFormats ?? 286} format · 4 tier
           </span>
         </div>
 

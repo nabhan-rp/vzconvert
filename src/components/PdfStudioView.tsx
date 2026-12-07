@@ -1,21 +1,28 @@
 import React, { useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ClipboardList,
+  Crop,
   Download,
   FileKey2,
   FilePlus2,
   FileStack,
   FileText,
+  GitCompare,
   Image as ImageIcon,
+  Languages,
+  LayoutGrid,
   Layers,
   Loader2,
   Lock,
   Maximize2,
+  PenTool,
   RotateCw,
   ScanText,
   Scissors,
   Trash2,
   Unlock,
+  Wrench,
 } from 'lucide-react';
 import type { ConversionOptions, Language, OcrLanguageCode } from '../types/converter';
 import {
@@ -38,17 +45,51 @@ import {
   transformPdfDocument,
   type PdfPaperSize,
 } from '../utils/documentEngine';
+import { resolvePdfDimensionsPt, type PdfCustomUnit } from '../utils/advancedOptionsMatrix';
 import { uploadCloudJobWithProgressAndMultipart } from '../utils/r2MultipartAndStream';
+import {
+  buildSearchableOcrPdfLocally,
+  fillAndAddPdfFormFields,
+} from '../utils/pdfAdvancedStudioEngine';
+import type { OcrMode, OcrPdfSubMode } from '../types/converter';
+import {
+  PdfCropRedactFlattenPanel,
+  PdfEditAndSignPanel,
+  PdfOrganizeVisualPanel,
+} from './PdfOrganizeAndEditPanels';
+import {
+  PdfCompareSideBySidePanel,
+  PdfDocumentTranslatePanel,
+  PdfFormsAndVzFormsPanel,
+  PdfRepairAndPdfAPanel,
+} from './PdfFormsCompareTranslatePanels';
 
 type StudioTab =
   | 'merge'
+  | 'organize'
   | 'split'
+  | 'edit-sign'
+  | 'crop-redact-flatten'
   | 'transform'
   | 'compress-resize'
+  | 'forms'
+  | 'compare'
+  | 'repair-pdfa'
+  | 'translate'
   | 'security'
   | 'metadata'
   | 'images-to-pdf'
   | 'ocr';
+
+const MODULAR_PANEL_TABS = new Set<StudioTab>([
+  'organize',
+  'edit-sign',
+  'crop-redact-flatten',
+  'forms',
+  'compare',
+  'repair-pdfa',
+  'translate',
+]);
 
 interface PdfStudioViewProps {
   lang: Language;
@@ -104,6 +145,9 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
   const [compressMode, setCompressMode] = useState<'local' | 'screen' | 'ebook' | 'printer' | 'prepress'>('local');
   const [resizeEnabled, setResizeEnabled] = useState(true);
   const [paperSize, setPaperSize] = useState<PdfPaperSize>('A4');
+  const [customWidth, setCustomWidth] = useState<string>('210');
+  const [customHeight, setCustomHeight] = useState<string>('297');
+  const [customUnit, setCustomUnit] = useState<PdfCustomUnit>('mm');
   const [paperOrientation, setPaperOrientation] = useState<'auto' | 'portrait' | 'landscape'>('auto');
   const [stripMetaOnCompress, setStripMetaOnCompress] = useState(false);
   // Security Lock / Unlock (Open, Write/Modify, Print, Copy, Lock All)
@@ -123,10 +167,14 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
   const [metaCreator, setMetaCreator] = useState('');
   const [metaProducer, setMetaProducer] = useState('');
   const [metaPageCount, setMetaPageCount] = useState<number | null>(null);
-  // OCR
+  // OCR (2-Mode: Extract Text + Searchable Text PDF with Dual-Layer / Reflowed Clean & Copy-Protection PIN)
   const [ocrEnabled, setOcrEnabled] = useState(true);
+  const [ocrMode, setOcrMode] = useState<OcrMode>('extract_text');
+  const [ocrPdfSubMode, setOcrPdfSubMode] = useState<OcrPdfSubMode>('dual_layer');
   const [ocrLanguage, setOcrLanguage] = useState<OcrLanguageCode>('ind+eng');
   const [ocrOutputFormat, setOcrOutputFormat] = useState<'txt' | 'md'>('txt');
+  const [ocrCopyLockEnabled, setOcrCopyLockEnabled] = useState(false);
+  const [ocrCopyLockPin, setOcrCopyLockPin] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [busyStatus, setBusyStatus] = useState<string | null>(null);
@@ -181,26 +229,67 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
       type: 'application/pdf',
     });
 
-    if (tab === 'merge') {
+    if (tab === 'merge' || tab === 'compare') {
       const pdf2Bytes = await buildPdfFromMarkdown(
-        `# Bagian 2 — Lampiran Teknis\n\nDokumen sampel kedua yang digabungkan secara lokal menggunakan pdf-lib tanpa mengunggah berkas ke server.`,
-        { title: 'Bagian 2 — VZ Convert' }
+        tab === 'compare'
+          ? `# Bagian 1 — Ringkasan Eksekutif (Revisi 2)\n\nDokumen sampel versi revisi untuk uji perbandingan berdampingan (Compare 2 PDF) di convert.vz.gay.\n\n- Layanan: VZ Convert Studio\n- Retensi Server: Maksimal 3 jam (180 menit) auto-purge\n- Fitur Baru: Compare, Repair, PDF/A-2b & VZ Forms`
+          : `# Bagian 2 — Lampiran Teknis\n\nDokumen sampel kedua yang digabungkan secara lokal menggunakan pdf-lib tanpa mengunggah berkas ke server.`,
+        { title: tab === 'compare' ? 'Bagian 1 Revisi 2 — VZ Convert' : 'Bagian 2 — VZ Convert' }
       );
-      const f2 = new File([uint8ToPdfBlob(pdf2Bytes)], 'bagian-2-lampiran.pdf', {
-        type: 'application/pdf',
-      });
+      const f2 = new File(
+        [uint8ToPdfBlob(pdf2Bytes)],
+        tab === 'compare' ? 'bagian-1-revisi-2.pdf' : 'bagian-2-lampiran.pdf',
+        { type: 'application/pdf' }
+      );
       setFiles([f1, f2]);
-    } else if (tab === 'split') {
+    } else if (tab === 'split' || tab === 'organize') {
       const pdf2Bytes = await buildPdfFromMarkdown(
-        `# Halaman 2 — Data Tambahan\n\nGunakan urutan seperti 2, 1 atau 1-2 untuk menyusun ulang, menghapus, atau memisahkan halaman.`,
+        `# Halaman 2 — Data Tambahan\n\nSeret kartu halaman atau ubah urutan untuk menyusun ulang, memutar, menduplikat, atau menghapus halaman.`,
         { title: 'Halaman 2' }
       );
-      const merged = await mergePdfDocuments([pdf1Bytes, pdf2Bytes]);
-      const multiFile = new File([uint8ToPdfBlob(merged.bytes)], 'paket-2-halaman.pdf', {
+      const pdf3Bytes = await buildPdfFromMarkdown(
+        `# Halaman 3 — Lampiran Akhir\n\nHalaman ketiga contoh untuk pengujian Organize PDF visual (drag & drop).`,
+        { title: 'Halaman 3' }
+      );
+      const merged = await mergePdfDocuments(tab === 'organize' ? [pdf1Bytes, pdf2Bytes, pdf3Bytes] : [pdf1Bytes, pdf2Bytes]);
+      const multiFile = new File(
+        [uint8ToPdfBlob(merged.bytes)],
+        tab === 'organize' ? 'paket-3-halaman.pdf' : 'paket-2-halaman.pdf',
+        { type: 'application/pdf' }
+      );
+      setFiles([multiFile]);
+      if (tab === 'split') setSplitRange('2, 1');
+    } else if (tab === 'forms') {
+      const formRes = await fillAndAddPdfFormFields(pdf1Bytes, {
+        newFields: [
+          {
+            name: 'nama_lengkap',
+            label: 'Nama Lengkap',
+            type: 'text',
+            pageIndex: 0,
+            x: 48,
+            y: 420,
+            width: 260,
+            height: 24,
+            defaultValue: 'Budi Santoso',
+          },
+          {
+            name: 'setuju_syarat',
+            label: 'Menyetujui Kebijakan Privasi',
+            type: 'checkbox',
+            pageIndex: 0,
+            x: 48,
+            y: 360,
+            width: 18,
+            height: 18,
+            defaultValue: true,
+          },
+        ],
+      });
+      const formFile = new File([uint8ToPdfBlob(formRes.bytes)], 'formulir-contoh-vz.pdf', {
         type: 'application/pdf',
       });
-      setFiles([multiFile]);
-      setSplitRange('2, 1');
+      setFiles([formFile]);
     } else {
       setFiles([f1]);
       if (tab === 'metadata') {
@@ -390,11 +479,25 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
         });
       } else if (tab === 'compress-resize') {
         const srcFile = files[0];
+        const parsedW = Number(customWidth);
+        const parsedH = Number(customHeight);
+        if (resizeEnabled && paperSize === 'custom' && (!(parsedW > 0) || !(parsedH > 0))) {
+          throw new Error(
+            isId
+              ? 'Masukkan lebar dan tinggi halaman kustom yang valid (> 0).'
+              : 'Please enter valid custom width and height (> 0).'
+          );
+        }
+        const customDims =
+          paperSize === 'custom' ? { width: parsedW, height: parsedH, unit: customUnit } : undefined;
+        const sizeLabel =
+          paperSize === 'custom' ? `${parsedW}×${parsedH} ${customUnit}` : paperSize;
+
         if (compressMode === 'local') {
           let working: Uint8Array = new Uint8Array(await srcFile.arrayBuffer());
           let pageCount = 1;
           if (resizeEnabled) {
-            const resized = await resizePdfPages(working, paperSize, paperOrientation);
+            const resized = await resizePdfPages(working, paperSize, paperOrientation, customDims);
             working = resized.bytes;
             pageCount = resized.pageCount;
           }
@@ -406,11 +509,11 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           const ratio = srcFile.size > 0 ? Math.round((working.byteLength / srcFile.size) * 100) : 100;
           setOutput({
             blob,
-            fileName: `${srcFile.name.replace(/\.pdf$/i, '')}-${resizeEnabled ? paperSize.toLowerCase() : 'opt'}.pdf`,
+            fileName: `${srcFile.name.replace(/\.pdf$/i, '')}-${resizeEnabled ? (paperSize === 'custom' ? `custom-${customUnit}` : paperSize.toLowerCase()) : 'opt'}.pdf`,
             pageCount,
             bytes: working.byteLength,
             durationMs,
-            summary: `${resizeEnabled ? `Ukuran diubah ke ${paperSize} (${paperOrientation}) · ` : ''}Optimasi aliran objek lokal (${ratio}% dari ukuran awal).`,
+            summary: `${resizeEnabled ? `Ukuran diubah ke ${sizeLabel} (${paperOrientation}) · ` : ''}Optimasi aliran objek lokal (${ratio}% dari ukuran awal).`,
           });
           await onRecordJob({
             inputFileName: srcFile.name,
@@ -425,10 +528,22 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             srcFile,
             {
               pdfCompression: compressMode,
-              ...(resizeEnabled ? { pageSize: paperSize, pageOrientation: paperOrientation } : {}),
+              ...(resizeEnabled
+                ? {
+                    pageSize: paperSize,
+                    pageOrientation: paperOrientation,
+                    ...(customDims
+                      ? {
+                          pdfCustomWidth: customDims.width,
+                          pdfCustomHeight: customDims.height,
+                          pdfCustomUnit: customDims.unit,
+                        }
+                      : {}),
+                  }
+                : {}),
             },
             `compressed-${compressMode}`,
-            `Kompresi PDF preset ${compressMode.toUpperCase()}${resizeEnabled ? ` + ukuran ${paperSize}` : ''} selesai.`
+            `Kompresi PDF preset ${compressMode.toUpperCase()}${resizeEnabled ? ` + ukuran ${sizeLabel}` : ''} selesai.`
           );
           const durationMs = Math.max(1, Math.round(performance.now() - started));
           setOutput({
@@ -526,63 +641,177 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
       } else if (tab === 'ocr') {
         const srcFile = files[0];
         const lowerName = srcFile.name.toLowerCase();
-        const bytes = new Uint8Array(await srcFile.arrayBuffer());
-        let extracted = '';
-        let pageCount = 1;
-        let sourceFormat = 'pdf';
-
-        if (lowerName.endsWith('.pptx')) {
-          sourceFormat = 'pptx';
-          const slideRes = await parsePptxToMarkdown(bytes, {
-            ocrEnabled,
-            ocrLanguage,
-          });
-          pageCount = slideRes.slideCount;
-          extracted = slideRes.markdown;
-        } else if (lowerName.endsWith('.pdf')) {
-          sourceFormat = 'pdf';
-          const pdfRes = await extractPdfSummary(bytes);
-          pageCount = pdfRes.pageCount;
-          const ocrHeader = ocrEnabled
-            ? `[OCR Aktif · Bahasa: ${ocrLanguage}]\n`
-            : `[OCR Nonaktif · Ekstraksi lapisan teks tertanam langsung]\n`;
-          extracted =
-            ocrOutputFormat === 'md'
-              ? `# ${pdfRes.title}\n\n> ${ocrHeader.trim()}\n\n${pdfRes.extractedText}`
-              : `${ocrHeader}\nJudul: ${pdfRes.title}\nHalaman: ${pdfRes.pageCount}\n\n${pdfRes.extractedText}`;
-        } else {
-          sourceFormat = lowerName.split('.').pop() || 'png';
-          extracted = ocrEnabled
-            ? `[OCR Gambar Aktif · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nGambar raster/hasil pindaian siap diekstrak melalui layanan OCR.`
-            : `[OCR Nonaktif]\nBerkas gambar ${srcFile.name} tidak memiliki lapisan teks tertanam. Aktifkan sakelar OCR untuk mengekstrak teks.`;
-        }
-
-        const durationMs = Math.max(1, Math.round(performance.now() - started));
-        const mime = ocrOutputFormat === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8';
-        const blob = new Blob([extracted], { type: mime });
         const baseName = srcFile.name.replace(/\.[^.]+$/, '');
-        const outName = `${baseName}-ocr.${ocrOutputFormat}`;
+        const bytes = new Uint8Array(await srcFile.arrayBuffer());
 
-        setOutput({
-          blob,
-          fileName: outName,
-          pageCount,
-          bytes: blob.size,
-          durationMs,
-          downloadLabel: isId ? `Unduh .${ocrOutputFormat.toUpperCase()}` : `Download .${ocrOutputFormat.toUpperCase()}`,
-          textPreview: extracted,
-          summary: ocrEnabled
-            ? `Ekstraksi teks + OCR (${ocrLanguage}) selesai dari ${pageCount} halaman/slide (${srcFile.name}).`
-            : `Ekstraksi teks langsung (OCR nonaktif) selesai dari ${pageCount} halaman/slide (${srcFile.name}).`,
-        });
-        await onRecordJob({
-          inputFileName: srcFile.name,
-          sourceFormat,
-          targetFormat: ocrOutputFormat,
-          inputBytes: srcFile.size,
-          outputBytes: blob.size,
-          durationMs,
-        });
+        if (ocrMode === 'searchable_pdf') {
+          if (ocrCopyLockEnabled && ocrCopyLockPin.trim().length < 4) {
+            throw new Error(
+              isId
+                ? 'PIN / Password Kunci Salin Teks minimal 4 karakter.'
+                : 'Copy-protection PIN / password must be at least 4 characters.'
+            );
+          }
+
+          // When online and PDF is uploaded with cloud copy-lock PIN or scanned pages, try Tier 2 Cloud OCR first (ocrmypdf + qpdf --extract=n), gracefully falling back to local engine
+          let usedCloud = false;
+          if (!effectiveIsOffline && lowerName.endsWith('.pdf') && ocrCopyLockEnabled && ocrCopyLockPin.trim()) {
+            try {
+              setBusyStatus(
+                isId
+                  ? 'Mengunggah ke Cloud OCR (OCRmyPDF + Enkripsi Anti-Copy AES-256)...'
+                  : 'Uploading to Cloud OCR (OCRmyPDF + AES-256 Anti-Copy Lock)...'
+              );
+              const cloudOptions: ConversionOptions = {
+                ocrEnabled: true,
+                enableOcr: true,
+                ocrMode: 'searchable_pdf',
+                ocrPdfSubMode,
+                ocrLanguage,
+                pdfAllowCopy: false,
+                pdfAllowModify: false,
+                pdfAllowPrint: true,
+                pdfOwnerPassword: ocrCopyLockPin.trim(),
+                ocrCopyProtectionPin: ocrCopyLockPin.trim(),
+              };
+              const cloud = await runCloudPdfJob(
+                srcFile,
+                cloudOptions,
+                `searchable-${ocrPdfSubMode === 'dual_layer' ? 'duallayer' : 'clean'}-locked`,
+                isId
+                  ? `Cloud OCR Searchable PDF (${ocrPdfSubMode === 'dual_layer' ? 'Dual-Layer Sandwiched' : 'Reflowed Clean'} · ${ocrLanguage}) + Kunci Anti-Copy AES-256 selesai.`
+                  : `Cloud OCR Searchable PDF (${ocrPdfSubMode === 'dual_layer' ? 'Dual-Layer Sandwiched' : 'Reflowed Clean'} · ${ocrLanguage}) + AES-256 Anti-Copy Lock completed.`
+              );
+              if (cloud.blob && cloud.blob.size > 0) {
+                usedCloud = true;
+                const durationMs = Math.max(1, Math.round(performance.now() - started));
+                setOutput({
+                  blob: cloud.blob,
+                  fileName: cloud.fileName,
+                  pageCount: 1,
+                  bytes: cloud.blob.size,
+                  durationMs,
+                  downloadLabel: isId ? 'Unduh Searchable PDF (Terkunci)' : 'Download Searchable PDF (Locked)',
+                  summary: cloud.summary,
+                });
+                await onRecordJob({
+                  inputFileName: srcFile.name,
+                  sourceFormat: 'pdf',
+                  targetFormat: 'pdf',
+                  inputBytes: srcFile.size,
+                  outputBytes: cloud.blob.size,
+                  durationMs,
+                });
+              }
+            } catch {
+              usedCloud = false;
+            }
+          }
+
+          if (!usedCloud) {
+            let sourcePdfBytes: Uint8Array<ArrayBufferLike> = bytes;
+            let overrideText: string | undefined;
+            if (!lowerName.endsWith('.pdf')) {
+              if (lowerName.endsWith('.pptx')) {
+                const slideRes = await parsePptxToMarkdown(bytes, { ocrEnabled, ocrLanguage });
+                overrideText = slideRes.markdown;
+                sourcePdfBytes = await buildPdfFromMarkdown(slideRes.markdown, { title: baseName });
+              } else {
+                const fallbackMd = `# ${baseName}\n\n[OCR Gambar · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nHalaman gambar disiapkan sebagai dokumen PDF Searchable.`;
+                overrideText = fallbackMd;
+                sourcePdfBytes = await buildPdfFromMarkdown(fallbackMd, { title: baseName });
+              }
+            }
+
+            const res = await buildSearchableOcrPdfLocally(sourcePdfBytes, {
+              subMode: ocrPdfSubMode,
+              ocrLanguage,
+              overrideText,
+              title: baseName,
+              allowCopy: !ocrCopyLockEnabled,
+              copyProtectionPin: ocrCopyLockEnabled ? ocrCopyLockPin.trim() : undefined,
+            });
+            const durationMs = Math.max(1, Math.round(performance.now() - started));
+            const blob = uint8ToPdfBlob(res.bytes);
+            const suffix = ocrPdfSubMode === 'dual_layer' ? 'searchable-duallayer' : 'searchable-clean';
+            const outName = `${baseName}-${suffix}${res.copyProtectionApplied ? '-protected' : ''}.pdf`;
+
+            setOutput({
+              blob,
+              fileName: outName,
+              pageCount: res.pageCount,
+              bytes: res.bytes.byteLength,
+              durationMs,
+              downloadLabel: isId ? 'Unduh Searchable PDF' : 'Download Searchable PDF',
+              textPreview: res.extractedText.slice(0, 2400),
+              summary: res.notes,
+            });
+            await onRecordJob({
+              inputFileName: srcFile.name,
+              sourceFormat: lowerName.endsWith('.pdf') ? 'pdf' : lowerName.split('.').pop() || 'pdf',
+              targetFormat: 'pdf',
+              inputBytes: srcFile.size,
+              outputBytes: res.bytes.byteLength,
+              durationMs,
+            });
+          }
+        } else {
+          let extracted = '';
+          let pageCount = 1;
+          let sourceFormat = 'pdf';
+
+          if (lowerName.endsWith('.pptx')) {
+            sourceFormat = 'pptx';
+            const slideRes = await parsePptxToMarkdown(bytes, {
+              ocrEnabled,
+              ocrLanguage,
+            });
+            pageCount = slideRes.slideCount;
+            extracted = slideRes.markdown;
+          } else if (lowerName.endsWith('.pdf')) {
+            sourceFormat = 'pdf';
+            const pdfRes = await extractPdfSummary(bytes);
+            pageCount = pdfRes.pageCount;
+            const ocrHeader = ocrEnabled
+              ? `[OCR Aktif · Bahasa: ${ocrLanguage}]\n`
+              : `[OCR Nonaktif · Ekstraksi lapisan teks tertanam langsung]\n`;
+            extracted =
+              ocrOutputFormat === 'md'
+                ? `# ${pdfRes.title}\n\n> ${ocrHeader.trim()}\n\n${pdfRes.extractedText}`
+                : `${ocrHeader}\nJudul: ${pdfRes.title}\nHalaman: ${pdfRes.pageCount}\n\n${pdfRes.extractedText}`;
+          } else {
+            sourceFormat = lowerName.split('.').pop() || 'png';
+            extracted = ocrEnabled
+              ? `[OCR Gambar Aktif · Bahasa: ${ocrLanguage}]\nBerkas: ${srcFile.name} (${formatBytes(srcFile.size)})\n\nGambar raster/hasil pindaian siap diekstrak melalui layanan OCR.`
+              : `[OCR Nonaktif]\nBerkas gambar ${srcFile.name} tidak memiliki lapisan teks tertanam. Aktifkan sakelar OCR untuk mengekstrak teks.`;
+          }
+
+          const durationMs = Math.max(1, Math.round(performance.now() - started));
+          const mime = ocrOutputFormat === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8';
+          const blob = new Blob([extracted], { type: mime });
+          const outName = `${baseName}-ocr.${ocrOutputFormat}`;
+
+          setOutput({
+            blob,
+            fileName: outName,
+            pageCount,
+            bytes: blob.size,
+            durationMs,
+            downloadLabel: isId ? `Unduh .${ocrOutputFormat.toUpperCase()}` : `Download .${ocrOutputFormat.toUpperCase()}`,
+            textPreview: extracted,
+            summary: ocrEnabled
+              ? `Ekstraksi teks + OCR (${ocrLanguage}) selesai dari ${pageCount} halaman/slide (${srcFile.name}).`
+              : `Ekstraksi teks langsung (OCR nonaktif) selesai dari ${pageCount} halaman/slide (${srcFile.name}).`,
+          });
+          await onRecordJob({
+            inputFileName: srcFile.name,
+            sourceFormat,
+            targetFormat: ocrOutputFormat,
+            inputBytes: srcFile.size,
+            outputBytes: blob.size,
+            durationMs,
+          });
+        }
       } else {
         const payload = await Promise.all(
           files.map(async (f) => {
@@ -621,13 +850,20 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
 
   const tabs: Array<{ id: StudioTab; label: { id: string; en: string }; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'merge', label: { id: 'Gabung PDF', en: 'Merge PDF' }, icon: Layers },
-    { id: 'split', label: { id: 'Pisah & Atur Halaman', en: 'Split & Organize' }, icon: Scissors },
+    { id: 'organize', label: { id: 'Atur Halaman (Drag & Drop)', en: 'Organize Pages' }, icon: LayoutGrid },
+    { id: 'split', label: { id: 'Pisah Halaman', en: 'Split PDF' }, icon: Scissors },
+    { id: 'edit-sign', label: { id: 'Edit & Tanda Tangan', en: 'Edit & Sign' }, icon: PenTool },
+    { id: 'crop-redact-flatten', label: { id: 'Crop, Redact & Flatten', en: 'Crop, Redact & Flatten' }, icon: Crop },
     { id: 'transform', label: { id: 'Rotasi, Watermark & Nomor', en: 'Rotate, Watermark & Numbers' }, icon: RotateCw },
     { id: 'compress-resize', label: { id: 'Kompres & Ubah Ukuran', en: 'Compress & Resize' }, icon: Maximize2 },
+    { id: 'forms', label: { id: 'PDF Forms & VZ Forms', en: 'PDF & VZ Forms' }, icon: ClipboardList },
+    { id: 'compare', label: { id: 'Bandingkan 2 PDF', en: 'Compare PDF' }, icon: GitCompare },
+    { id: 'repair-pdfa', label: { id: 'Repair & PDF/A-2b', en: 'Repair & PDF/A-2b' }, icon: Wrench },
+    { id: 'translate', label: { id: 'Translate Dokumen (2 Mode)', en: 'Translate PDF (2 Modes)' }, icon: Languages },
     { id: 'security', label: { id: 'Kunci & Buka PDF', en: 'Protect & Unlock PDF' }, icon: Lock },
     { id: 'metadata', label: { id: 'Metadata PDF Klasik', en: 'Classic PDF Metadata' }, icon: FileText },
     { id: 'images-to-pdf', label: { id: 'Gambar ke PDF', en: 'Images to PDF' }, icon: ImageIcon },
-    { id: 'ocr', label: { id: 'OCR Ekstrak Teks', en: 'OCR Extract Text' }, icon: ScanText },
+    { id: 'ocr', label: { id: 'OCR & Searchable PDF', en: 'OCR & Searchable PDF' }, icon: ScanText },
   ];
 
   const inputCls =
@@ -638,16 +874,16 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
       <section className="space-y-1.5">
         <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
           {isId
-            ? 'Studio PDF Lengkap (Merge · Split · Kompres · Kunci AES-256 · Metadata Klasik · OCR)'
-            : 'Complete PDF Studio (Merge · Split · Compress · AES-256 Lock · Classic Metadata · OCR)'}
+            ? 'Studio PDF Lengkap (Organize · Edit/Sign · Crop/Redact/Flatten · VZ Forms · Compare · Repair · PDF/A · Translate · OCR)'
+            : 'Complete PDF Studio (Organize · Edit/Sign · Crop/Redact/Flatten · VZ Forms · Compare · Repair · PDF/A · Translate · OCR)'}
         </p>
         <h1 className="font-display font-bold text-2xl text-slate-900 dark:text-slate-100">
           PDF Studio &amp; OCR
         </h1>
         <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
           {isId
-            ? 'Gabung, pisah/hapus/urutkan halaman, rotasi, watermark, nomor halaman, ubah ukuran kertas (A4/Letter/Legal/F4/A3/A5), kompresi, kunci/buka kata sandi & izin (Open/Write/Print/Copy/All), hingga editor Metadata PDF klasik.'
-            : 'Merge, split/delete/reorder pages, rotate, watermark, page numbering, resize paper (A4/Letter/Legal/F4/A3/A5), compress, lock/unlock passwords & permissions (Open/Write/Print/Copy/All), and classic PDF Info Dictionary metadata editor.'}
+            ? 'Set lengkap alat PDF: Gabung, Atur Halaman visual drag-and-drop, Pisah, Tanda Tangan & Anotasi, Crop/Redact/Flatten, Formulir PDF ↔ VZ Forms (forms.vz.gay), Bandingkan 2 PDF, Repair & PDF/A-2b, Translate Dokumen 2 Mode, Kompres, Kunci AES-256, Metadata Klasik, dan OCR.'
+            : 'Complete PDF toolkit: Merge, visual Drag-and-Drop Organize, Split, e-Sign & Annotate, Crop/Redact/Flatten, PDF Forms ↔ VZ Forms (forms.vz.gay), Compare 2 PDFs, Repair & PDF/A-2b, 2-Mode Document Translate, Compress, AES-256 Lock, Classic Metadata, and OCR.'}
         </p>
       </section>
 
@@ -681,20 +917,24 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
         <input
           ref={inputRef}
           type="file"
-          multiple={tab === 'merge' || tab === 'images-to-pdf'}
+          multiple={tab === 'merge' || tab === 'images-to-pdf' || tab === 'compare'}
           accept={
             tab === 'images-to-pdf'
               ? 'image/png,image/jpeg'
               : tab === 'ocr'
                 ? 'application/pdf,.pdf,.pptx,image/png,image/jpeg,image/webp'
-                : 'application/pdf,.pdf'
+                : tab === 'translate'
+                  ? 'application/pdf,.pdf,.txt,.md'
+                  : 'application/pdf,.pdf'
           }
           className="hidden"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               const incoming = Array.from(e.target.files);
               const nextFiles =
-                tab === 'merge' || tab === 'images-to-pdf' ? [...files, ...incoming] : [incoming[0]];
+                tab === 'merge' || tab === 'images-to-pdf' || tab === 'compare'
+                  ? [...files, ...incoming]
+                  : [incoming[0]];
               setFiles(nextFiles);
               setOutput(null);
               setError(null);
@@ -723,9 +963,13 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
                     ? isId
                       ? 'Pilih PDF / PPTX / Gambar'
                       : 'Choose PDF / PPTX / Image'
-                    : isId
-                      ? 'Pilih Berkas PDF'
-                      : 'Choose PDF Files'}
+                    : tab === 'translate'
+                      ? isId
+                        ? 'Pilih PDF / TXT / MD'
+                        : 'Choose PDF / TXT / MD'
+                      : isId
+                        ? 'Pilih Berkas PDF'
+                        : 'Choose PDF Files'}
               </span>
             </button>
             <button
@@ -735,7 +979,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             >
               <FileStack className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
               <span>
-                {tab === 'merge'
+                {tab === 'merge' || tab === 'compare'
                   ? isId
                     ? 'Muat 2 PDF Contoh'
                     : 'Load 2 Sample PDFs'
@@ -944,6 +1188,7 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
                   <option value="F4">F4 / Folio (215 × 330 mm)</option>
                   <option value="A3">A3 (297 × 420 mm)</option>
                   <option value="A5">A5 (148 × 210 mm)</option>
+                  <option value="custom">{isId ? 'Kustom (mm / cm / in / ft)' : 'Custom (mm / cm / in / ft)'}</option>
                 </select>
               </label>
 
@@ -963,6 +1208,73 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
                 </select>
               </label>
             </div>
+
+            {resizeEnabled && paperSize === 'custom' ? (
+              <div className="rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50/50 dark:bg-blue-500/10 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    {isId ? 'Dimensi Kertas Kustom (mm / cm / in / ft)' : 'Custom Paper Dimensions (mm / cm / in / ft)'}
+                  </span>
+                  {(() => {
+                    const [widthPt, heightPt] = resolvePdfDimensionsPt({
+                      pageSize: 'custom',
+                      orientation: paperOrientation,
+                      customWidth: Number(customWidth) || 210,
+                      customHeight: Number(customHeight) || 297,
+                      customUnit,
+                    });
+                    return (
+                      <span className="text-[11px] font-mono text-[#2563EB] dark:text-blue-300 tabular-nums">
+                        {Math.round(widthPt)} × {Math.round(heightPt)} pt
+                      </span>
+                    );
+                  })()}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                      {isId ? 'Lebar' : 'Width'}
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0.1}
+                      value={customWidth}
+                      onChange={(e) => setCustomWidth(e.target.value)}
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                      {isId ? 'Tinggi' : 'Height'}
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0.1}
+                      value={customHeight}
+                      onChange={(e) => setCustomHeight(e.target.value)}
+                      className={inputCls}
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                      {isId ? 'Satuan Ukuran' : 'Unit'}
+                    </span>
+                    <select
+                      value={customUnit}
+                      onChange={(e) => setCustomUnit(e.target.value as PdfCustomUnit)}
+                      className={inputCls}
+                    >
+                      <option value="mm">mm (Milimeter)</option>
+                      <option value="cm">cm (Sentimeter)</option>
+                      <option value="in">in (Inci / Inch)</option>
+                      <option value="ft">ft (Kaki / Feet)</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            ) : null}
             <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700 dark:text-slate-300">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -1196,18 +1508,18 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
           </div>
         ) : null}
 
-        {/* TAB: OCR */}
+        {/* TAB: OCR (2-Mode: Ekstrak Teks + Searchable Text PDF Dual-Layer & Reflowed Clean + Anti-Copy PIN) */}
         {tab === 'ocr' ? (
           <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1218] p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5">
                 <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {isId ? 'Aktifkan Pengenalan Teks (OCR)' : 'Enable Optical Character Recognition (OCR)'}
+                  {isId ? 'Mode OCR PDF & Dokumen (2 Opsi)' : 'PDF & Document OCR Mode (2 Options)'}
                 </p>
                 <p className="text-[11px] text-slate-600 dark:text-slate-400">
                   {isId
-                    ? 'Opsional (On/Off): aktifkan untuk PDF hasil scan, slide PPTX bergambar, DjVu, atau foto dokumen.'
-                    : 'Optional (On/Off): enable for scanned PDFs, image-heavy PPTX slides, DjVu, or document photos.'}
+                    ? 'Pilih Ekstrak Teks (.TXT/.MD) atau buat PDF Searchable rapi tanpa tulisan menumpuk (bisa disalin & dicari, dengan opsi kunci anti-copy).'
+                    : 'Choose Extract Text (.TXT/.MD) or build a clean non-overlapping Searchable Text PDF (searchable & copyable, with optional anti-copy lock).'}
                 </p>
               </div>
               <button
@@ -1223,6 +1535,49 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
               >
                 <ScanText className="w-3.5 h-3.5" />
                 <span>{ocrEnabled ? 'OCR: ON' : 'OCR: OFF'}</span>
+              </button>
+            </div>
+
+            {/* 2-Mode OCR Selector */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" role="radiogroup" aria-label={isId ? 'Mode OCR' : 'OCR Mode'}>
+              <button
+                type="button"
+                onClick={() => setOcrMode('extract_text')}
+                aria-pressed={ocrMode === 'extract_text'}
+                className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                  ocrMode === 'extract_text'
+                    ? 'border-[#2563EB] bg-blue-50/70 dark:bg-blue-500/10'
+                    : 'border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:border-slate-300'
+                }`}
+              >
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {isId ? 'Opsi 1 · OCR Ekstrak Teks (.TXT / .MD)' : 'Option 1 · OCR Extract Text (.TXT / .MD)'}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                  {isId
+                    ? 'Ambil isi teks dari PDF, slide PPTX, atau pindaian untuk langsung dibaca & disalin.'
+                    : 'Extract plain or structured Markdown text from PDFs, PPTX decks, or scans.'}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOcrMode('searchable_pdf')}
+                aria-pressed={ocrMode === 'searchable_pdf'}
+                className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                  ocrMode === 'searchable_pdf'
+                    ? 'border-[#2563EB] bg-blue-50/70 dark:bg-blue-500/10'
+                    : 'border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:border-slate-300'
+                }`}
+              >
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {isId ? 'Opsi 2 · OCR Searchable Text PDF' : 'Option 2 · OCR Searchable Text PDF'}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                  {isId
+                    ? 'Hasil PDF rapi tidak bertumpuk, bisa dicari (Ctrl+F) & disalin, plus opsi PIN kunci salin.'
+                    : 'Clean non-overlapping searchable PDF (Ctrl+F & copyable) with optional copy-lock PIN.'}
+                </p>
               </button>
             </div>
 
@@ -1246,60 +1601,155 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
                 </select>
               </label>
 
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {isId ? 'Format Keluaran Teks' : 'Extracted Output Format'}
-                </span>
-                <select
-                  value={ocrOutputFormat}
-                  onChange={(e) => setOcrOutputFormat(e.target.value as 'txt' | 'md')}
-                  className={`${inputCls} font-mono`}
-                >
-                  <option value="txt">.TXT (Plain Text)</option>
-                  <option value="md">.MD (Markdown Terstruktur)</option>
-                </select>
-              </label>
+              {ocrMode === 'extract_text' ? (
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {isId ? 'Format Keluaran Teks' : 'Extracted Output Format'}
+                  </span>
+                  <select
+                    value={ocrOutputFormat}
+                    onChange={(e) => setOcrOutputFormat(e.target.value as 'txt' | 'md')}
+                    className={`${inputCls} font-mono`}
+                  >
+                    <option value="txt">.TXT (Plain Text)</option>
+                    <option value="md">.MD (Markdown Terstruktur)</option>
+                  </select>
+                </label>
+              ) : (
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {isId ? 'Sub-Mode Searchable PDF' : 'Searchable PDF Sub-Mode'}
+                  </span>
+                  <select
+                    value={ocrPdfSubMode}
+                    onChange={(e) => setOcrPdfSubMode(e.target.value as OcrPdfSubMode)}
+                    className={inputCls}
+                  >
+                    <option value="dual_layer">
+                      {isId
+                        ? 'Dual-Layer Sandwiched (Visual Asli Utuh + Teks Transparan Rapi)'
+                        : 'Dual-Layer Sandwiched (Original Visual + Clean Invisible Text)'}
+                    </option>
+                    <option value="reflowed_clean">
+                      {isId
+                        ? 'Reflowed Clean PDF (Susun Ulang Teks Rapi A4 Bebas Tumpuk)'
+                        : 'Reflowed Clean PDF (Clean Rebuilt A4 Non-Overlapping Text)'}
+                    </option>
+                  </select>
+                </label>
+              )}
             </div>
+
+            {ocrMode === 'searchable_pdf' ? (
+              <div className="rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#141820] p-3 space-y-2.5">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ocrCopyLockEnabled}
+                    onChange={(e) => setOcrCopyLockEnabled(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 text-[#2563EB]"
+                  />
+                  <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {isId
+                      ? 'Aktifkan Kunci Salin Teks (Anti-Copy PIN / Password)'
+                      : 'Enable Copy-Protection Lock (Anti-Copy PIN / Password)'}
+                  </span>
+                </label>
+                {ocrCopyLockEnabled ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                    <input
+                      type="password"
+                      value={ocrCopyLockPin}
+                      onChange={(e) => setOcrCopyLockPin(e.target.value)}
+                      placeholder={isId ? 'Masukkan PIN/Password Pemilik (min. 4 karakter)' : 'Enter Owner PIN/Password (min 4 chars)'}
+                      aria-label={isId ? 'PIN Kunci Salin Teks PDF' : 'PDF Copy Protection PIN'}
+                      className={inputCls}
+                    />
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      {isId
+                        ? 'Dokumen tetap dapat dibaca & dicari sesuai kebijakan viewer, namun penyalinan teks dikunci (qpdf AES-256 --extract=n di Cloud).'
+                        : 'Document remains readable while text copying is restricted (qpdf AES-256 --extract=n in Cloud).'}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
+        ) : null}
+
+        {/* Modular iLovePDF + Smallpdf + VZ Forms + Translate Panels */}
+        {tab === 'organize' ? (
+          <PdfOrganizeVisualPanel lang={lang} files={files} onRecordJob={onRecordJob} onError={setError} />
+        ) : null}
+        {tab === 'edit-sign' ? (
+          <PdfEditAndSignPanel lang={lang} files={files} onRecordJob={onRecordJob} onError={setError} />
+        ) : null}
+        {tab === 'crop-redact-flatten' ? (
+          <PdfCropRedactFlattenPanel lang={lang} files={files} onRecordJob={onRecordJob} onError={setError} />
+        ) : null}
+        {tab === 'forms' ? (
+          <PdfFormsAndVzFormsPanel lang={lang} files={files} onRecordJob={onRecordJob} onError={setError} />
+        ) : null}
+        {tab === 'compare' ? (
+          <PdfCompareSideBySidePanel lang={lang} files={files} onError={setError} />
+        ) : null}
+        {tab === 'repair-pdfa' ? (
+          <PdfRepairAndPdfAPanel lang={lang} files={files} onRecordJob={onRecordJob} onError={setError} />
+        ) : null}
+        {tab === 'translate' ? (
+          <PdfDocumentTranslatePanel
+            lang={lang}
+            files={files}
+            effectiveIsOffline={effectiveIsOffline}
+            onRecordJob={onRecordJob}
+            onError={setError}
+          />
         ) : null}
 
         {error ? (
           <p className="text-xs text-red-600 dark:text-red-400 font-medium">{error}</p>
         ) : null}
 
-        <div className="flex flex-wrap items-center gap-3 pt-1">
-          <button
-            type="button"
-            disabled={busy || files.length === 0}
-            onClick={() => void handleRunStudio()}
-            className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-medium disabled:opacity-50 cursor-pointer"
-          >
-            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : tab === 'ocr' ? <ScanText className="w-4 h-4" /> : tab === 'security' ? <Lock className="w-4 h-4" /> : <FileStack className="w-4 h-4" />}
-            <span>
-              {busy
-                ? busyStatus || (isId ? 'Memproses Berkas...' : 'Processing File...')
-                : tab === 'ocr'
-                  ? isId
-                    ? 'Jalankan Ekstraksi Teks & OCR'
-                    : 'Run Text & OCR Extraction'
-                  : tab === 'metadata'
-                    ? isId
-                      ? 'Simpan Metadata PDF'
-                      : 'Save PDF Metadata'
-                    : tab === 'security'
-                      ? securityAction === 'lock'
-                        ? isId
-                          ? 'Kunci & Enkripsi PDF'
-                          : 'Lock & Encrypt PDF'
-                        : isId
-                          ? 'Buka Proteksi PDF'
-                          : 'Unlock PDF'
+        {!MODULAR_PANEL_TABS.has(tab) ? (
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="button"
+              disabled={busy || files.length === 0}
+              onClick={() => void handleRunStudio()}
+              className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-medium disabled:opacity-50 cursor-pointer"
+            >
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : tab === 'ocr' ? <ScanText className="w-4 h-4" /> : tab === 'security' ? <Lock className="w-4 h-4" /> : <FileStack className="w-4 h-4" />}
+              <span>
+                {busy
+                  ? busyStatus || (isId ? 'Memproses Berkas...' : 'Processing File...')
+                  : tab === 'ocr'
+                    ? ocrMode === 'searchable_pdf'
+                      ? isId
+                        ? 'Buat Searchable Text PDF (OCR)'
+                        : 'Build Searchable Text PDF (OCR)'
                       : isId
-                        ? 'Jalankan Proses PDF'
-                        : 'Run PDF Operation'}
-            </span>
-          </button>
-        </div>
+                        ? 'Jalankan Ekstraksi Teks & OCR'
+                        : 'Run Text & OCR Extraction'
+                    : tab === 'metadata'
+                      ? isId
+                        ? 'Simpan Metadata PDF'
+                        : 'Save PDF Metadata'
+                      : tab === 'security'
+                        ? securityAction === 'lock'
+                          ? isId
+                            ? 'Kunci & Enkripsi PDF'
+                            : 'Lock & Encrypt PDF'
+                          : isId
+                            ? 'Buka Proteksi PDF'
+                            : 'Unlock PDF'
+                        : isId
+                          ? 'Jalankan Proses PDF'
+                          : 'Run PDF Operation'}
+              </span>
+            </button>
+          </div>
+        ) : null}
 
         {output ? (
           <div className="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 p-4 space-y-3">

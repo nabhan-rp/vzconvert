@@ -5,11 +5,15 @@ export type AdvancedOptionGroup =
   | 'audio'
   | 'image'
   | 'pdf'
+  | 'office'
   | 'spreadsheet'
   | 'archive'
   | 'ebook'
   | 'vz_native'
   | 'none';
+
+export type PdfCustomUnit = 'mm' | 'cm' | 'in' | 'ft';
+export type VideoSlowMotionMode = 'none' | '0.75x' | '0.5x' | '0.25x';
 
 export type VideoCodecOption =
   | 'auto'
@@ -44,6 +48,7 @@ export interface AdvancedOptionsCapabilities {
   supportsFps: boolean;
   supportsResolution: boolean;
   supportsVideoMetadata: boolean;
+  supportsMediaSplit: boolean;
   // Audio capabilities
   audioCodecs: AudioCodecOption[];
   supportsAudioBitrate: boolean;
@@ -64,6 +69,7 @@ export interface AdvancedOptionsCapabilities {
   supportsPdfSecurity: boolean;
   supportsPdfMetadata: boolean;
   // Domain-specific capabilities
+  supportsOfficeMetadata: boolean;
   supportsSpreadsheet: boolean;
   supportsArchiveCompression: boolean;
   supportsEbookMetadata: boolean;
@@ -120,14 +126,14 @@ const VIDEO_AUDIO_CODECS: Record<string, AudioCodecOption[]> = {
 };
 
 const AUDIO_OUTPUT_EXTS = new Set([
-  'mp3', 'wav', 'aac', 'm4a', 'flac', 'ogg', 'oga', 'opus',
+  'mp3', 'wav', 'aac', 'm4a', 'm4r', 'flac', 'ogg', 'oga', 'opus',
   'wma', 'aiff', 'aif', 'ac3', 'amr', 'mka', 'alac', 'caf', 'mp2', 'wv',
 ]);
 
 const LOSSLESS_AUDIO_EXTS = new Set(['wav', 'flac', 'aiff', 'aif', 'alac', 'caf', 'wv']);
 
 const IMAGE_OUTPUT_EXTS = new Set([
-  'jpg', 'jpeg', 'png', 'webp', 'avif', 'jxl', 'gif', 'bmp',
+  'jpg', 'jpeg', 'png', 'webp', 'avif', 'apng', 'jxl', 'gif', 'bmp',
   'tiff', 'tif', 'ico', 'heic', 'heif', 'tga', 'jp2', 'ppm', 'pgm', 'pbm', 'qoi',
 ]);
 
@@ -143,11 +149,16 @@ const FLATTEN_BG_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'bmp', 'ppm', 'pgm', 'pbm'
 
 const SPREADSHEET_OUTPUT_EXTS = new Set(['csv', 'tsv', 'xlsx', 'xls', 'ods', 'json']);
 
-const ARCHIVE_OUTPUT_EXTS = new Set(['zip', '7z', 'tar.gz', 'tgz', 'gz', 'tar.bz2', 'bz2', 'tar.xz', 'xz', 'zst']);
+const OFFICE_DOC_OUTPUT_EXTS = new Set(['docx', 'doc', 'odt', 'rtf', 'pptx', 'odp']);
 
-const EBOOK_OUTPUT_EXTS = new Set(['epub', 'mobi', 'azw3', 'fb2', 'lit', 'lrf', 'pdb', 'rtf']);
+const ARCHIVE_OUTPUT_EXTS = new Set([
+  'zip', '7z', 'tar.gz', 'tgz', 'gz', 'tar.bz2', 'bz2', 'tar.xz', 'xz',
+  'zst', 'tar.zst', 'tzst', 'lz4', 'tar.lz4', 'br',
+]);
 
-const VZ_NATIVE_OUTPUT_EXTS = new Set(['vzdoc', 'vzsheet', 'vzslide', 'vzpkg', 'vzpack']);
+const EBOOK_OUTPUT_EXTS = new Set(['epub', 'mobi', 'azw3', 'fb2', 'lit', 'lrf', 'pdb']);
+
+const VZ_NATIVE_OUTPUT_EXTS = new Set(['vzdoc', 'vzsheet', 'vzslide', 'vzform', 'vzpkg', 'vzpack']);
 
 const OCR_SOURCE_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tiff', 'tif', 'heic', 'heif']);
 const OCR_TARGET_EXTS = new Set(['txt', 'md', 'docx', 'pdf', 'html', 'rtf', 'odt', 'vzdoc']);
@@ -192,6 +203,7 @@ export function getAdvancedOptionsCapabilities(
     supportsFps: false,
     supportsResolution: false,
     supportsVideoMetadata: false,
+    supportsMediaSplit: false,
     audioCodecs: [],
     supportsAudioBitrate: false,
     supportsAudioCompressionLevel: false,
@@ -208,6 +220,7 @@ export function getAdvancedOptionsCapabilities(
     supportsPdfCompression: false,
     supportsPdfSecurity: false,
     supportsPdfMetadata: false,
+    supportsOfficeMetadata: false,
     supportsSpreadsheet: false,
     supportsArchiveCompression: false,
     supportsEbookMetadata: false,
@@ -240,6 +253,7 @@ export function getAdvancedOptionsCapabilities(
       supportsSampleRate: !isAnimatedGif,
       supportsChannels: !isAnimatedGif,
       supportsVideoMetadata: !isAnimatedGif,
+      supportsMediaSplit: !isAnimatedGif,
     };
   }
 
@@ -255,6 +269,7 @@ export function getAdvancedOptionsCapabilities(
       supportsSampleRate: true,
       supportsChannels: true,
       supportsAudioMetadata: dst !== 'amr',
+      supportsMediaSplit: true,
     };
   }
 
@@ -287,13 +302,25 @@ export function getAdvancedOptionsCapabilities(
     };
   }
 
-  // 5. Spreadsheet / Tabular data target formats
+  // 5. Office Document / Presentation target formats (DOCX, DOC, ODT, RTF, PPTX, ODP)
+  if (OFFICE_DOC_OUTPUT_EXTS.has(dst)) {
+    return {
+      ...base,
+      hasAdvancedConfigs: true,
+      group: 'office',
+      supportsOfficeMetadata: true,
+      supportsOcr,
+    };
+  }
+
+  // 6. Spreadsheet / Tabular data target formats (XLSX & ODS also support Office Document metadata)
   if (SPREADSHEET_OUTPUT_EXTS.has(dst)) {
     return {
       ...base,
       hasAdvancedConfigs: true,
       group: 'spreadsheet',
       supportsSpreadsheet: true,
+      supportsOfficeMetadata: dst === 'xlsx' || dst === 'ods',
     };
   }
 
@@ -345,16 +372,97 @@ const ALLOWED_VIDEO_CODECS = new Set(['auto', 'h264', 'h265', 'mpeg4', 'mpeg2', 
 const ALLOWED_AUDIO_CODECS = new Set(['auto', 'aac', 'mp3', 'opus', 'flac', 'pcm', 'ac3', 'vorbis', 'copy']);
 const ALLOWED_VIDEO_BITRATES = new Set(['auto', '500k', '1000k', '1500k', '2500k', '4000k', '6000k', '8000k', '12000k', '20000k']);
 const ALLOWED_AUDIO_BITRATES = new Set(['auto', '64k', '96k', '128k', '160k', '192k', '256k', '320k']);
-const ALLOWED_FPS = new Set([12, 15, 24, 25, 30, 48, 50, 60]);
+const ALLOWED_FPS = new Set([12, 15, 24, 25, 30, 48, 50, 60, 120]);
+const ALLOWED_SLOW_MOTION = new Set(['none', '0.75x', '0.5x', '0.25x']);
 const ALLOWED_ASPECT_RATIOS = new Set(['original', '16:9', '9:16', '4:3', '3:4', '1:1', '21:9', '3:2', '4:5']);
-const ALLOWED_RESOLUTIONS = new Set(['original', '2160p', '1440p', '1080p', '720p', '480p', '360p']);
+const ALLOWED_RESOLUTIONS = new Set([
+  'original', '2160p', '1440p', '1080p', '720p', '480p', '360p', '240p', '144p', '96p', 'custom',
+]);
+const ALLOWED_SCALE_FILTERS = new Set(['lanczos', 'bicubic', 'bilinear']);
+const ALLOWED_SPLIT_MODES = new Set(['ranges', 'equal_parts', 'fixed_duration']);
+const ALLOWED_ARCHIVE_MERGE_MODES = new Set(['extract_repack', 'nested_zip']);
 const ALLOWED_ROTATE = new Set([0, 90, 180, 270]);
 const ALLOWED_SAMPLE_RATES = new Set([16000, 22050, 44100, 48000, 96000]);
-const ALLOWED_PAGE_SIZES = new Set(['A4', 'Letter', 'Legal', 'A3', 'A5', 'F4']);
+const ALLOWED_PAGE_SIZES = new Set(['A4', 'Letter', 'Legal', 'A3', 'A5', 'F4', 'custom']);
+const ALLOWED_PDF_CUSTOM_UNITS = new Set(['mm', 'cm', 'in', 'ft']);
 const ALLOWED_ORIENTATIONS = new Set(['auto', 'portrait', 'landscape']);
 const ALLOWED_PDF_COMPRESSIONS = new Set(['none', 'screen', 'ebook', 'printer', 'prepress']);
 const ALLOWED_DELIMITERS = new Set([',', ';', '\t']);
 const ALLOWED_OCR_LANGS = new Set(['ind+eng', 'ind', 'eng', 'jpn', 'ara', 'chi_sim']);
+
+export const STANDARD_PDF_PAPER_PT: Record<string, [number, number]> = {
+  A4: [595.28, 841.89],
+  Letter: [612, 792],
+  Legal: [612, 1008],
+  A3: [841.89, 1190.55],
+  A5: [419.53, 595.28],
+  F4: [612, 936],
+};
+
+/**
+ * Converts a dimension from mm, cm, in (inch), or ft (feet) to PDF PostScript points (1 in = 72 pt).
+ * Clamped safely to PDF 1.7 limits [36 pt (0.5 in), 14400 pt (200 in)].
+ */
+export function convertLengthToPdfPoints(value: number, unit: PdfCustomUnit = 'mm'): number {
+  const factor =
+    unit === 'mm'
+      ? 72 / 25.4
+      : unit === 'cm'
+        ? 72 / 2.54
+        : unit === 'ft'
+          ? 864
+          : 72; // 'in'
+  const raw = value * factor;
+  if (!Number.isFinite(raw) || raw <= 0) return 595.28;
+  return Math.max(36, Math.min(14400, Number(raw.toFixed(2))));
+}
+
+/**
+ * Resolves exact [widthPt, heightPt] for standard or custom PDF sizes + orientation.
+ */
+export function resolvePdfDimensionsPt(params: {
+  pageSize?: string;
+  customWidth?: number;
+  customHeight?: number;
+  customUnit?: PdfCustomUnit;
+  orientation?: 'auto' | 'portrait' | 'landscape';
+}): [number, number] {
+  let w: number;
+  let h: number;
+
+  if (
+    params.pageSize === 'custom' &&
+    typeof params.customWidth === 'number' &&
+    Number.isFinite(params.customWidth) &&
+    params.customWidth > 0 &&
+    typeof params.customHeight === 'number' &&
+    Number.isFinite(params.customHeight) &&
+    params.customHeight > 0
+  ) {
+    const unit: PdfCustomUnit =
+      params.customUnit && ALLOWED_PDF_CUSTOM_UNITS.has(params.customUnit) ? params.customUnit : 'mm';
+    w = convertLengthToPdfPoints(params.customWidth, unit);
+    h = convertLengthToPdfPoints(params.customHeight, unit);
+  } else {
+    const base = (params.pageSize && STANDARD_PDF_PAPER_PT[params.pageSize]) || STANDARD_PDF_PAPER_PT.A4;
+    w = base[0];
+    h = base[1];
+  }
+
+  if (params.orientation === 'landscape' && w < h) {
+    return [h, w];
+  }
+  if (params.orientation === 'portrait' && w > h) {
+    return [h, w];
+  }
+  return [w, h];
+}
+
+function clampFloat(val: unknown, min: number, max: number): number | undefined {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.max(min, Math.min(max, n));
+}
 
 function clampInt(val: unknown, min: number, max: number): number | undefined {
   const n = typeof val === 'number' ? val : Number(val);
@@ -408,14 +516,29 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   }
 
   if (typeof input.stripMetadata === 'boolean') out.stripMetadata = input.stripMetadata;
+  if (typeof input.stripGpsOnly === 'boolean') out.stripGpsOnly = input.stripGpsOnly;
 
-  // EXIF & general metadata
+  // EXIF & general metadata (including privacy-first write-only GPS overwrite)
   const exifArtist = cleanText(input.exifArtist, 120);
   if (exifArtist) out.exifArtist = exifArtist;
   const exifCopyright = cleanText(input.exifCopyright, 160);
   if (exifCopyright) out.exifCopyright = exifCopyright;
   const exifDescription = cleanText(input.exifDescription, 240);
   if (exifDescription) out.exifDescription = exifDescription;
+  const exifSoftware = cleanText(input.exifSoftware, 120);
+  if (exifSoftware) out.exifSoftware = exifSoftware;
+  const exifDateTime = cleanText(input.exifDateTime, 32);
+  if (exifDateTime && /^\d{4}[-:]\d{2}[-:]\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$/.test(exifDateTime)) {
+    out.exifDateTime = exifDateTime;
+  }
+  const gpsLat = clampFloat(input.exifGpsLat, -90, 90);
+  const gpsLng = clampFloat(input.exifGpsLng, -180, 180);
+  if (gpsLat !== undefined && gpsLng !== undefined) {
+    out.exifGpsLat = Number(gpsLat.toFixed(6));
+    out.exifGpsLng = Number(gpsLng.toFixed(6));
+  }
+  const exifLocationName = cleanText(input.exifLocationName, 160);
+  if (exifLocationName) out.exifLocationName = exifLocationName;
 
   // Video
   if (typeof input.videoCodec === 'string' && ALLOWED_VIDEO_CODECS.has(input.videoCodec)) {
@@ -431,8 +554,35 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   if (ALLOWED_FPS.has(videoFps)) {
     out.videoFps = videoFps;
   }
+  if (typeof input.videoSlowMotion === 'string' && ALLOWED_SLOW_MOTION.has(input.videoSlowMotion)) {
+    out.videoSlowMotion = input.videoSlowMotion as VideoSlowMotionMode;
+  }
   if (typeof input.resolution === 'string' && ALLOWED_RESOLUTIONS.has(input.resolution)) {
     out.resolution = input.resolution as ConversionOptions['resolution'];
+  }
+  const videoCustomWidth = clampInt(input.videoCustomWidth, 32, 7680);
+  if (videoCustomWidth !== undefined) out.videoCustomWidth = videoCustomWidth - (videoCustomWidth % 2);
+  const videoCustomHeight = clampInt(input.videoCustomHeight, 32, 4320);
+  if (videoCustomHeight !== undefined) out.videoCustomHeight = videoCustomHeight - (videoCustomHeight % 2);
+  if (typeof input.videoScaleFilter === 'string' && ALLOWED_SCALE_FILTERS.has(input.videoScaleFilter)) {
+    out.videoScaleFilter = input.videoScaleFilter as 'lanczos' | 'bicubic' | 'bilinear';
+  }
+  if (typeof input.videoSharpen === 'boolean') out.videoSharpen = input.videoSharpen;
+
+  // Media Split & Archive Merge
+  if (typeof input.mediaSplitEnabled === 'boolean') out.mediaSplitEnabled = input.mediaSplitEnabled;
+  if (typeof input.mediaSplitMode === 'string' && ALLOWED_SPLIT_MODES.has(input.mediaSplitMode)) {
+    out.mediaSplitMode = input.mediaSplitMode as ConversionOptions['mediaSplitMode'];
+  }
+  const mediaSplitRanges = cleanText(input.mediaSplitRanges, 600);
+  if (mediaSplitRanges) out.mediaSplitRanges = mediaSplitRanges;
+  const mediaSplitParts = clampInt(input.mediaSplitParts, 2, 50);
+  if (mediaSplitParts !== undefined) out.mediaSplitParts = mediaSplitParts;
+  const mediaSplitDurationSec = clampFloat(input.mediaSplitDurationSec, 1, 7200);
+  if (mediaSplitDurationSec !== undefined) out.mediaSplitDurationSec = Number(mediaSplitDurationSec.toFixed(2));
+  if (typeof input.mediaSplitBundleZip === 'boolean') out.mediaSplitBundleZip = input.mediaSplitBundleZip;
+  if (typeof input.archiveMergeMode === 'string' && ALLOWED_ARCHIVE_MERGE_MODES.has(input.archiveMergeMode)) {
+    out.archiveMergeMode = input.archiveMergeMode as 'extract_repack' | 'nested_zip';
   }
 
   // Audio
@@ -467,13 +617,40 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   if (metaGenre) out.metaGenre = metaGenre;
   const metaComment = cleanText(input.metaComment, 240);
   if (metaComment) out.metaComment = metaComment;
+  const metaTrack = cleanText(input.metaTrack, 16);
+  if (metaTrack && /^\d{1,4}(?:\/\d{1,4})?$/.test(metaTrack)) out.metaTrack = metaTrack;
+  const metaCopyright = cleanText(input.metaCopyright, 160);
+  if (metaCopyright) out.metaCopyright = metaCopyright;
+  const metaComposer = cleanText(input.metaComposer, 160);
+  if (metaComposer) out.metaComposer = metaComposer;
+  const metaLanguage = cleanText(input.metaLanguage, 12)?.toLowerCase();
+  if (metaLanguage && /^[a-z]{3}$/.test(metaLanguage)) out.metaLanguage = metaLanguage;
 
-  // Document & PDF
+  // Document, Office & PDF
   const docTitle = cleanText(input.docTitle, 160);
   if (docTitle) out.docTitle = docTitle;
+  const docAuthor = cleanText(input.docAuthor, 160);
+  if (docAuthor) out.docAuthor = docAuthor;
+  const docSubject = cleanText(input.docSubject, 200);
+  if (docSubject) out.docSubject = docSubject;
+  const docKeywords = cleanText(input.docKeywords, 240);
+  if (docKeywords) out.docKeywords = docKeywords;
+  const docCompany = cleanText(input.docCompany, 160);
+  if (docCompany) out.docCompany = docCompany;
+  const docDescription = cleanText(input.docDescription, 320);
+  if (docDescription) out.docDescription = docDescription;
+
   if (typeof input.pageSize === 'string' && ALLOWED_PAGE_SIZES.has(input.pageSize)) {
     out.pageSize = input.pageSize as ConversionOptions['pageSize'];
   }
+  if (typeof input.pdfCustomUnit === 'string' && ALLOWED_PDF_CUSTOM_UNITS.has(input.pdfCustomUnit)) {
+    out.pdfCustomUnit = input.pdfCustomUnit as PdfCustomUnit;
+  }
+  const pdfCustomWidth = clampFloat(input.pdfCustomWidth, 0.1, 5000);
+  if (pdfCustomWidth !== undefined) out.pdfCustomWidth = Number(pdfCustomWidth.toFixed(2));
+  const pdfCustomHeight = clampFloat(input.pdfCustomHeight, 0.1, 5000);
+  if (pdfCustomHeight !== undefined) out.pdfCustomHeight = Number(pdfCustomHeight.toFixed(2));
+
   if (typeof input.pageOrientation === 'string' && ALLOWED_ORIENTATIONS.has(input.pageOrientation)) {
     out.pageOrientation = input.pageOrientation as ConversionOptions['pageOrientation'];
   }
@@ -491,6 +668,8 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   if (typeof input.pdfAllowModify === 'boolean') out.pdfAllowModify = input.pdfAllowModify;
   if (typeof input.pdfAllowCopy === 'boolean') out.pdfAllowCopy = input.pdfAllowCopy;
 
+  const pdfTitle = cleanText(input.pdfTitle, 160);
+  if (pdfTitle) out.pdfTitle = pdfTitle;
   const pdfAuthor = cleanText(input.pdfAuthor, 160);
   if (pdfAuthor) out.pdfAuthor = pdfAuthor;
   const pdfSubject = cleanText(input.pdfSubject, 200);
@@ -501,6 +680,8 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   if (pdfCreator) out.pdfCreator = pdfCreator;
   const pdfProducer = cleanText(input.pdfProducer, 120);
   if (pdfProducer) out.pdfProducer = pdfProducer;
+  const pdfWatermark = cleanText(input.pdfWatermark, 120);
+  if (pdfWatermark) out.pdfWatermark = pdfWatermark;
 
   // Spreadsheet
   if (typeof input.delimiter === 'string' && ALLOWED_DELIMITERS.has(input.delimiter)) {
@@ -523,11 +704,32 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   if (ebookLang && /^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$/.test(ebookLang)) {
     out.ebookLanguage = ebookLang;
   }
+  const ebookPublisher = cleanText(input.ebookPublisher, 160);
+  if (ebookPublisher) out.ebookPublisher = ebookPublisher;
+  const ebookIsbn = cleanText(input.ebookIsbn, 32);
+  if (ebookIsbn && /^[0-9Xx\- ]{8,24}$/.test(ebookIsbn)) {
+    out.ebookIsbn = ebookIsbn;
+  }
+  const ebookDescription = cleanText(input.ebookDescription, 400);
+  if (ebookDescription) out.ebookDescription = ebookDescription;
 
-  // OCR
+  // OCR (2-Mode: Extract Text + Searchable Text PDF with Dual-Layer / Reflowed Clean & Anti-Copy PIN)
   if (typeof input.enableOcr === 'boolean') out.enableOcr = input.enableOcr;
+  if (typeof input.ocrEnabled === 'boolean') out.ocrEnabled = input.ocrEnabled;
   if (typeof input.ocrLanguage === 'string' && ALLOWED_OCR_LANGS.has(input.ocrLanguage)) {
     out.ocrLanguage = input.ocrLanguage as OcrLanguageCode;
+  }
+  if (input.ocrMode === 'extract_text' || input.ocrMode === 'searchable_pdf') {
+    out.ocrMode = input.ocrMode;
+  }
+  if (input.ocrPdfSubMode === 'dual_layer' || input.ocrPdfSubMode === 'reflowed_clean') {
+    out.ocrPdfSubMode = input.ocrPdfSubMode;
+  }
+  const ocrCopyPin = cleanPassword(input.ocrCopyProtectionPin, 64);
+  if (ocrCopyPin) {
+    out.ocrCopyProtectionPin = ocrCopyPin;
+    out.pdfAllowCopy = false;
+    if (!out.pdfOwnerPassword) out.pdfOwnerPassword = ocrCopyPin;
   }
 
   return out;
@@ -562,6 +764,9 @@ const RESOLUTION_HEIGHT: Record<string, number> = {
   '720p': 720,
   '480p': 480,
   '360p': 360,
+  '240p': 240,
+  '144p': 144,
+  '96p': 96,
 };
 
 const ASPECT_RATIO_FLOAT: Record<string, string> = {
@@ -646,6 +851,12 @@ export function buildSafeFfmpegArgs(
     // Video or Animated GIF output
     const filters: string[] = [];
 
+    // Slow motion mode (stretches video PTS and matches audio tempo)
+    const slowMo = opts.videoSlowMotion && opts.videoSlowMotion !== 'none' ? opts.videoSlowMotion : null;
+    if (slowMo === '0.75x') filters.push('setpts=1.3333*PTS');
+    else if (slowMo === '0.5x') filters.push('setpts=2.0*PTS');
+    else if (slowMo === '0.25x') filters.push('setpts=4.0*PTS');
+
     // Rotate
     if (opts.rotate === 90) filters.push('transpose=1');
     else if (opts.rotate === 180) filters.push('transpose=1,transpose=1');
@@ -657,13 +868,22 @@ export function buildSafeFfmpegArgs(
       filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
     }
 
-    // Resolution scaling (keep even dimensions for yuv420p)
-    if (opts.resolution && opts.resolution !== 'original' && RESOLUTION_HEIGHT[opts.resolution]) {
+    // Resolution scaling (supports presets down to 240p/144p/96p + custom WxH + scaling algorithm + sharpen detail)
+    const scaleFlags = opts.videoScaleFilter || 'lanczos';
+    if (opts.resolution === 'custom' && (opts.videoCustomWidth || opts.videoCustomHeight)) {
+      const cw = opts.videoCustomWidth ? Math.max(32, opts.videoCustomWidth - (opts.videoCustomWidth % 2)) : -2;
+      const ch = opts.videoCustomHeight ? Math.max(32, opts.videoCustomHeight - (opts.videoCustomHeight % 2)) : -2;
+      filters.push(`scale=${cw}:${ch}:flags=${scaleFlags}`);
+    } else if (opts.resolution && opts.resolution !== 'original' && RESOLUTION_HEIGHT[opts.resolution]) {
       const targetH = RESOLUTION_HEIGHT[opts.resolution];
-      filters.push(`scale=-2:'min(${targetH},ih)'`);
+      filters.push(`scale=-2:'min(${targetH},ih)':flags=${scaleFlags}`);
     } else if (!isGif && (dst === '3gp' || dst === '3g2' || dst === 'mp4' || dst === 'mov' || dst === 'mkv' || dst === 'm4v')) {
       // Ensure even dimensions for H.264/MPEG4 yuv420p compatibility
       filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+    }
+
+    if (opts.videoSharpen) {
+      filters.push('unsharp=3:3:0.8:3:3:0.0');
     }
 
     if (isGif) {
@@ -677,7 +897,13 @@ export function buildSafeFfmpegArgs(
     } else {
       const allowedForDst = VIDEO_OUTPUT_CODECS[dst] || ['auto', 'h264'];
       const requestedCodec = opts.videoCodec && allowedForDst.includes(opts.videoCodec) ? opts.videoCodec : 'auto';
-      const wantsCopy = requestedCodec === 'copy' && filters.length === 0 && !opts.videoFps && !opts.videoBitrate && opts.videoCrf === undefined;
+      const wantsCopy =
+        requestedCodec === 'copy' &&
+        !slowMo &&
+        filters.length === 0 &&
+        !opts.videoFps &&
+        !opts.videoBitrate &&
+        opts.videoCrf === undefined;
 
       if (wantsCopy) {
         args.push('-c:v', 'copy');
@@ -728,10 +954,10 @@ export function buildSafeFfmpegArgs(
         }
       }
 
-      // Audio stream inside video container
+      // Audio stream inside video container (force re-encode when slow-mo is active so atempo runs)
       const allowedAudio = VIDEO_AUDIO_CODECS[dst] || ['auto', 'aac'];
       const reqAudio = opts.audioCodec && allowedAudio.includes(opts.audioCodec) ? opts.audioCodec : 'auto';
-      let aEncoder = reqAudio !== 'auto' ? AUDIO_CODEC_TO_FFMPEG[reqAudio] : undefined;
+      let aEncoder = reqAudio !== 'auto' && !(slowMo && reqAudio === 'copy') ? AUDIO_CODEC_TO_FFMPEG[reqAudio] : undefined;
       if (!aEncoder) {
         if (dst === 'webm') aEncoder = 'libopus';
         else if (dst === 'ogv') aEncoder = 'libvorbis';
@@ -742,6 +968,10 @@ export function buildSafeFfmpegArgs(
       args.push('-c:a', aEncoder);
 
       if (aEncoder !== 'copy') {
+        if (slowMo === '0.75x') args.push('-af', 'atempo=0.75');
+        else if (slowMo === '0.5x') args.push('-af', 'atempo=0.5');
+        else if (slowMo === '0.25x') args.push('-af', 'atempo=0.5,atempo=0.5');
+
         if (opts.audioBitrate && opts.audioBitrate !== 'auto') {
           args.push('-b:a', opts.audioBitrate);
         } else if (dst === '3gp' || dst === '3g2') {
@@ -762,7 +992,7 @@ export function buildSafeFfmpegArgs(
     }
   }
 
-  // Metadata handling
+  // Metadata handling (Full Media Tags: title, artist, album, date, genre, comment, track, copyright, composer, language)
   if (opts.stripMetadata) {
     args.push('-map_metadata', '-1');
   } else {
@@ -772,6 +1002,10 @@ export function buildSafeFfmpegArgs(
     if (opts.metaYear) args.push('-metadata', `date=${opts.metaYear}`);
     if (opts.metaGenre) args.push('-metadata', `genre=${opts.metaGenre}`);
     if (opts.metaComment) args.push('-metadata', `comment=${opts.metaComment}`);
+    if (opts.metaTrack) args.push('-metadata', `track=${opts.metaTrack}`);
+    if (opts.metaCopyright) args.push('-metadata', `copyright=${opts.metaCopyright}`);
+    if (opts.metaComposer) args.push('-metadata', `composer=${opts.metaComposer}`);
+    if (opts.metaLanguage) args.push('-metadata:s:a:0', `language=${opts.metaLanguage}`);
   }
 
   args.push(outputPath);

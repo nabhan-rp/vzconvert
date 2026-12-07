@@ -47,6 +47,7 @@ export type JobStatus =
 
 export type OcrLanguageCode = 'ind+eng' | 'ind' | 'eng' | 'jpn' | 'ara' | 'chi_sim';
 export type OcrMode = 'extract_text' | 'searchable_pdf';
+export type OcrPdfSubMode = 'dual_layer' | 'reflowed_clean';
 
 export interface FileFormatSpec {
   ext: string; // lowercase without leading dot, e.g. 'docx', 'tar.gz', 'vzdoc'
@@ -72,6 +73,8 @@ export interface ConversionOptions {
   enableOcr?: boolean;
   ocrLanguage?: OcrLanguageCode;
   ocrMode?: OcrMode;
+  ocrPdfSubMode?: OcrPdfSubMode;
+  ocrCopyProtectionPin?: string;
   // Shared visual & Image options
   quality?: number; // 1 - 100
   maxWidth?: number; // optional resize max width px
@@ -79,16 +82,48 @@ export interface ConversionOptions {
   aspectRatio?: 'original' | '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '21:9' | '3:2' | '4:5';
   rotate?: 0 | 90 | 180 | 270;
   stripMetadata?: boolean;
+  stripGpsOnly?: boolean; // Privacy-first: strip ONLY GPS EXIF tags while preserving camera/author EXIF
   backgroundHex?: string; // for JPG/BMP flattening from PNG/SVG
   exifArtist?: string;
   exifCopyright?: string;
   exifDescription?: string;
-  // Video options (H.264, H.265, MPEG4, VP9, AV1, bitrate, CRF, FPS, resolution)
+  exifSoftware?: string;
+  exifDateTime?: string;
+  // Privacy-first write-only GPS/location overwrite (never read/displayed from source in browser)
+  exifGpsLat?: number;
+  exifGpsLng?: number;
+  exifLocationName?: string;
+  // Video options (H.264, H.265, MPEG4, VP9, AV1, bitrate, CRF, FPS, slow-motion, resolution up to 96p & custom)
   videoCodec?: 'auto' | 'h264' | 'h265' | 'mpeg4' | 'mpeg2' | 'vp9' | 'vp8' | 'av1' | 'copy';
   videoBitrate?: string;
   videoCrf?: number; // 14 - 42
-  videoFps?: number; // 12, 15, 24, 25, 30, 48, 50, 60
-  resolution?: 'original' | '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p';
+  videoFps?: number; // 12, 15, 24, 25, 30, 48, 50, 60, 120
+  videoSlowMotion?: 'none' | '0.75x' | '0.5x' | '0.25x';
+  resolution?:
+    | 'original'
+    | '2160p'
+    | '1440p'
+    | '1080p'
+    | '720p'
+    | '480p'
+    | '360p'
+    | '240p'
+    | '144p'
+    | '96p'
+    | 'custom';
+  videoCustomWidth?: number; // 32 - 7680 px
+  videoCustomHeight?: number; // 32 - 4320 px
+  videoScaleFilter?: 'lanczos' | 'bicubic' | 'bilinear';
+  videoSharpen?: boolean; // Detail sharpening pass for micro resolutions (240p/144p/96p)
+  // Flexible Media Split (Video & Audio -> ZIP)
+  mediaSplitEnabled?: boolean;
+  mediaSplitMode?: 'ranges' | 'equal_parts' | 'fixed_duration';
+  mediaSplitRanges?: string; // e.g. "00:00.00 - 00:10.12, 00:15.00 - 00:30.24"
+  mediaSplitParts?: number; // 2 - 50 equal parts
+  mediaSplitDurationSec?: number; // e.g. 30 seconds per clip
+  mediaSplitBundleZip?: boolean; // Download split clips bundled in ZIP
+  // Archive merge mode
+  archiveMergeMode?: 'extract_repack' | 'nested_zip';
   // Audio options
   audioCodec?: 'auto' | 'aac' | 'mp3' | 'opus' | 'flac' | 'pcm' | 'ac3' | 'vorbis' | 'copy';
   audioBitrate?: string;
@@ -96,20 +131,32 @@ export interface ConversionOptions {
   sampleRate?: number; // 16000 | 22050 | 44100 | 48000 | 96000
   mono?: boolean;
   audioChannels?: 'original' | 'stereo' | 'mono';
-  // Media metadata (Video / Audio ID3 / Vorbis / MP4 tags)
+  // Media metadata (Video / Audio ID3 / Vorbis / MP4 / WAV RIFF INFO tags)
   metaTitle?: string;
   metaArtist?: string;
   metaAlbum?: string;
   metaYear?: string;
   metaGenre?: string;
   metaComment?: string;
+  metaTrack?: string;
+  metaCopyright?: string;
+  metaComposer?: string;
+  metaLanguage?: string; // ISO 639-2 3-letter language code (e.g. ind, eng, jpn)
   // Data / Spreadsheet options
   delimiter?: ',' | ';' | '\t';
   prettyJson?: boolean;
   sheetName?: string;
-  // Document / PDF options (iLovePDF + Smallpdf + Classic Metadata + Lock/Unlock)
+  // Document / Office & PDF options (iLovePDF + Smallpdf + Classic Metadata + Lock/Unlock + Custom Size)
   docTitle?: string;
-  pageSize?: 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | 'F4';
+  docAuthor?: string;
+  docSubject?: string;
+  docKeywords?: string;
+  docCompany?: string;
+  docDescription?: string;
+  pageSize?: 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | 'F4' | 'custom';
+  pdfCustomWidth?: number;
+  pdfCustomHeight?: number;
+  pdfCustomUnit?: 'mm' | 'cm' | 'in' | 'ft';
   pageOrientation?: 'auto' | 'portrait' | 'landscape';
   pdfCompression?: 'none' | 'screen' | 'ebook' | 'printer' | 'prepress';
   pdfUserPassword?: string;
@@ -133,6 +180,9 @@ export interface ConversionOptions {
   ebookTitle?: string;
   ebookAuthor?: string;
   ebookLanguage?: string;
+  ebookPublisher?: string;
+  ebookIsbn?: string;
+  ebookDescription?: string;
   // Packaging options
   vzDocTitle?: string;
   vzAuthor?: string;
@@ -231,6 +281,12 @@ export type QueueLifecyclePhase =
   | 'uploading'
   | 'upload_failed'
   | 'queued'
+  | 'extracting'
+  | 'splitting'
+  | 'merging'
+  | 'packing_zip'
+  | 'translating'
+  | 'repairing'
   | 'processing'
   | 'process_failed'
   | 'uploading_cdn'

@@ -21,8 +21,8 @@ export const PUBLIC_API_ENDPOINTS: PublicApiEndpointSpec[] = [
     path: '/api/v1/formats',
     auth: 'Publik',
     summary: {
-      id: 'Mengambil katalog 245 format lintas 12 kategori beserta target konversi yang didukung.',
-      en: 'Returns the 245-format catalog across 12 categories and supported output targets.',
+      id: 'Mengambil katalog 286 format lintas 12 kategori (termasuk Adobe & Corel) beserta target konversi yang didukung.',
+      en: 'Returns the 286-format catalog across 12 categories (including Adobe & Corel) and supported output targets.',
     },
   },
   {
@@ -30,8 +30,8 @@ export const PUBLIC_API_ENDPOINTS: PublicApiEndpointSpec[] = [
     path: '/api/v1/convert/jobs',
     auth: 'Bearer / Opsional',
     summary: {
-      id: 'Membuat tugas konversi baru (mendukung parameter ocrEnabled, ocrLanguage, dan webhookUrl).',
-      en: 'Creates a new conversion job (supports ocrEnabled, ocrLanguage, and optional webhookUrl).',
+      id: 'Membuat tugas konversi baru (mendukung ocrEnabled, ocrMode, ocrPdfSubMode, ocrCopyProtectionPin, mediaSplitEnabled, dan webhookUrl).',
+      en: 'Creates a new conversion job (supports ocrEnabled, ocrMode, ocrPdfSubMode, ocrCopyProtectionPin, mediaSplitEnabled, and webhookUrl).',
     },
   },
   {

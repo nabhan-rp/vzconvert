@@ -99,7 +99,15 @@ printf '%s' '${ASSET_URL}' | wrangler secret put AZURE_ASSET_WORKER_URL
 wrangler secret put MEDIA_WORKER_SECRET
 wrangler secret put CALLBACK_HMAC_SECRET
 
-# Catatan keamanan:
-# - MEDIA_WORKER_SECRET telah di-inject ke Azure Container Apps Secrets.
+# 3. Verifikasi kesehatan 4 Azure Container Apps (v0.8.0: /split, /merge, /merge-archive, 2-Mode OCR PDF, Adobe/Corel):
+curl -fsS '${MEDIA_URL}/health' && echo " (media OK)"
+curl -fsS '${NICHE_URL}/health' && echo " (niche OK)"
+curl -fsS '${OFFICE_URL}/health' && echo " (office OK)"
+curl -fsS '${ASSET_URL}/health' && echo " (asset OK)"
+
+# Catatan keamanan & mode pengujian 50:50 Round-Robin:
+# - MEDIA_WORKER_SECRET telah di-inject ke keempat Azure Container Apps Secrets.
+# - Untuk menguji Azure secara seimbang 50:50 di seluruh 4 pool (media, office, asset, niche),
+#   pastikan wrangler.toml menyetel: FFMPEG_ROUTING_MODE = "auto_rotate_hybrid"
 # - Jika Anda menyetel MEDIA_WORKER_SECRET sendiri sebelum menjalankan skrip ini, gunakan nilai yang sama pada wrangler.
 EOF

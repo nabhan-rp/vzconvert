@@ -1,27 +1,29 @@
-# Container Binaries Audit Matrix — VZ Convert (245 Format · 12 Kategori)
+# Container Binaries Audit Matrix — VZ Convert (286 Format · 12 Kategori · 4 Pool Hybrid CF ↔ Azure)
 
 > **Internal Repository Doc (`/docs/`)** — Tidak di-bundle oleh Vite ke `dist/` dan tidak dipublikasikan ke situs publik `convert.vz.gay`.
 
-Untuk menjaga waktu *cold-start* Cloudflare Containers tetap cepat dan ukuran image tetap terkendali, seluruh biner Linux dibagi ke dalam **3 container modular** di folder `/containers/`.
+Untuk menjaga waktu *cold-start* Cloudflare Containers & Azure Container Apps tetap cepat dan ukuran image tetap terkendali, seluruh biner Linux dibagi ke dalam **4 container modular** di folder `/containers/` yang sinkron 100% antara Cloudflare Containers dan Azure Container Apps (termasuk mode 50:50 `auto_rotate_hybrid`).
 
 ---
 
-## Ringkasan 3 Container Modular (Ukuran `instance_type` & Auto-Sleep `1m`)
+## Ringkasan 4 Container Modular (Cloudflare Containers ↔ Azure Container Apps)
 
-| Container | Dockerfile | Port | `instance_type` | Spesifikasi | `sleepAfter` | Fokus Kategori |
+| Container | Dockerfile | Port | `instance_type` (CF / Azure) | Spesifikasi | `sleepAfter` | Fokus Kategori (Total 286 Format) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Container 1** (`OfficeContainer`) | `/containers/office-pdf/Dockerfile` | `8080` | `basic` | 1/4 vCPU · **1 GiB RAM** · 4 GB Disk | `1m` (60 dtk) | Documents (23), Spreadsheets (12), Slides (11), E-books (22), OCR (5 bahasa) |
-| **Container 2** (`AssetRawArchiveContainer`) | `/containers/media-raw-archive/Dockerfile` | `8082` | `lite` | 1/16 vCPU · **256 MiB RAM** · 2 GB Disk | `1m` (60 dtk) | Images & RAW (51), Vector (10), CAD (3), Fonts (5), Archives (39) |
-| **Container 3** (`MediaFfmpegContainer` / External) | `/containers/motion-ffmpeg/Dockerfile` | `8081` | `standard-2` / Azure Edu | **1 vCPU** · **6 GiB RAM** · **12 GB Disk** | `1m` (60 dtk) | Video (28), Audio (21), `.vzmotion` transcode |
+| **Container 1** (`OfficeContainer`) | `/containers/office-pdf/Dockerfile` | `8080` | `basic` / `0.5 vCPU · 1 GiB` | 1 GiB RAM · 4 GB Disk | `1m` (60 dtk) | Documents (33), Spreadsheets (13), Slides (12), 2-Mode OCR Searchable PDF (`dual_layer` & `reflowed_clean`) + `qpdf` Anti-Copy PIN |
+| **Container 2** (`AssetRawArchiveContainer`) | `/containers/media-raw-archive/Dockerfile` | `8082` | `lite` / `0.25 vCPU · 0.5 GiB` | 256–512 MiB RAM | `1m` (60 dtk) | Images/RAW/Adobe Assets (62), Fonts (5), Archives (45 incl. `.zst`/`.lz4`/`.br`, `.rar` ekstrak-saja), `/merge-archive` |
+| **Container 3** (`MediaFfmpegContainer`) | `/containers/motion-ffmpeg/Dockerfile` | `8081` | `standard-2` / `2.0 vCPU · 4 GiB` | 1–2 vCPU · 4–6 GiB RAM | `45s` | Video (29 incl. `.f4v`), Audio (23), `.vzmotion`, `/split` (ZIP), `/merge` lintas ekstensi |
+| **Container 4** (`SpecializedNicheContainer`) | `/containers/niche-ebook-vector-cad/Dockerfile` | `8083` | `standard-1` / `1.0 vCPU · 2 GiB` | 1 vCPU · 2–4 GiB RAM | `45s` | E-books (22), Vector Adobe & Corel (19 incl. `ai/ait/xd/fxg/cdr/cdt/cmx/csl/wpg/ccx/des`), CAD (3), Publishing (`indd/idml/indt/fm/mif`) |
 
-### Mengapa Container 1 `basic`, Container 2 `lite`, dan Container 3 `standard-2` dengan `sleepAfter = "1m"`?
-- **Container 2 (`AssetRawArchiveContainer` = `lite`)**: Sama seperti `github.com/nabhan-rp/vzforum`, ImageMagick dibatasi di `policy.xml` maksimum `180MiB` RAM sehingga ekstraksi arsip (`7z`/`unar`/`tar`), font (`woff2`/`fontforge`), vector, dan RAW berjalan aman di dalam 256 MiB RAM.
-- **Container 1 (`OfficeContainer` = `basic`)**: Proses `soffice.bin` (LibreOffice headless + Noto CJK), `tesseract-ocr`, `ocrmypdf`, dan `calibre` membutuhkan **350–650 MiB RAM** sehingga wajib menggunakan `basic` (1 GiB RAM) agar tidak kena OOM Kill.
-- **Container 3 (`MediaFfmpegContainer` = `standard-2`)**: Transcode video 1080p/4K hingga kuota 768 MB membutuhkan **1 vCPU penuh, 6 GiB RAM, dan 12 GB Disk** agar selesai 2–4× lebih cepat tanpa OOM. Karena semua container menjalankan konversi + upload R2 secara sinkron di dalam request HTTP aktif, timer `sleepAfter = "1m"` baru mulai menghitung setelah hasil tersimpan aman di R2—memangkas biaya RAM idle 50% tanpa risiko kehilangan berkas.
+### Mengapa 4 Pool Modular (CF + Azure Parity)?
+- **Container 2 (`AssetRawArchiveContainer`)**: ImageMagick dibatasi lewat `policy.xml`, dilengkapi `7z`, `unar`, `zstd`, `lz4`, `brotli`, serta endpoint `/merge-archive` (streaming R2 & JSON fallback untuk Azure).
+- **Container 1 (`OfficeContainer`)**: Menjalankan `soffice.bin`, `tesseract-ocr`, `ocrmypdf` (`dual_layer` & `reflowed_clean`), `qpdf` (`--extract=n` untuk PIN Anti-Copy), `pandoc`, dan `poppler-utils`.
+- **Container 3 (`MediaFfmpegContainer`)**: Menjalankan `ffmpeg`, `ffprobe`, `sox`, `fluidsynth`, serta endpoint `/transcode`, `/split` (ZIP dengan `ffprobe` auto-segmen), dan `/merge` lintas ekstensi.
+- **Container 4 (`SpecializedNicheContainer`)**: Memisahkan beban berat `calibre`, `inkscape`, `libredwg`, dan `libreoffice-draw` (`libcdr`/`libvisio`/`libpagemaker`) agar Adobe/Corel, CAD, dan E-book tidak mengganggu latensi Container 1–2.
 
 ---
 
-## Audit Lengkap Biner per Kategori (245 Format)
+## Audit Lengkap Biner per Kategori (286 Format)
 
 ### 1. Documents (23 format) — Container 1 (`office-pdf`)
 `abw, djvu, doc, docm, docx, dot, dotx, html, hwp, hwpx, lwp, md, odt, pages, pdf, rst, rtf, sdw, tex, txt, wpd, wps, zabw`

@@ -118,7 +118,11 @@ const MAX_BODY_BYTES = 48 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 20 * 1024 * 1024;
 
 const CAD_EXTS = new Set(['dwg', 'dxf', 'dgn']);
-const NICHE_VECTOR_EXTS = new Set(['cdr', 'vsd', 'ai', 'cgm', 'emf', 'wmf', 'sk', 'sk1', 'svg', 'svgz']);
+const NICHE_VECTOR_EXTS = new Set([
+  'cdr', 'cdt', 'cmx', 'ccx', 'csl', 'des', 'wpg',
+  'vsd', 'ai', 'ait', 'xd', 'fxg', 'cgm', 'emf', 'wmf', 'sk', 'sk1', 'svg', 'svgz',
+]);
+const NICHE_PUBLISHING_EXTS = new Set(['indd', 'indt', 'idml', 'fm', 'mif']);
 const NICHE_EBOOK_EXTS = new Set([
   'azw', 'azw3', 'azw4', 'cbc', 'cbr', 'cbz', 'chm', 'epub', 'fb2',
   'htmlz', 'lit', 'lrf', 'mobi', 'oeb', 'pdb', 'pml', 'prc', 'rb', 'snb', 'tcr', 'txtz',
@@ -343,6 +347,12 @@ const server = http.createServer(async (req, res) => {
           }
         } else if (NICHE_VECTOR_EXTS.has(srcExt)) {
           await runCmd('inkscape', [inputPath, `--export-filename=${outputPath}`]);
+        } else if (NICHE_PUBLISHING_EXTS.has(srcExt)) {
+          try {
+            await runCmd('inkscape', [inputPath, `--export-filename=${outputPath}`]);
+          } catch {
+            await runCmd('ebook-convert', [inputPath, outputPath]);
+          }
         } else if (NICHE_EBOOK_EXTS.has(srcExt) || NICHE_EBOOK_EXTS.has(dstExt)) {
           const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
           const cleanStr = (v, m = 160) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, m) : '';
@@ -350,9 +360,15 @@ const server = http.createServer(async (req, res) => {
           const ebTitle = cleanStr(opts.ebookTitle);
           const ebAuthor = cleanStr(opts.ebookAuthor);
           const ebLang = cleanStr(opts.ebookLanguage, 16);
+          const ebPublisher = cleanStr(opts.ebookPublisher, 160);
+          const ebIsbn = cleanStr(opts.ebookIsbn, 32);
+          const ebDesc = cleanStr(opts.ebookDescription, 400);
           if (ebTitle) ebArgs.push('--title', ebTitle);
           if (ebAuthor) ebArgs.push('--authors', ebAuthor);
           if (ebLang && /^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$/.test(ebLang)) ebArgs.push('--language', ebLang);
+          if (ebPublisher) ebArgs.push('--publisher', ebPublisher);
+          if (ebIsbn && /^[0-9Xx\- ]{8,24}$/.test(ebIsbn)) ebArgs.push('--isbn', ebIsbn);
+          if (ebDesc) ebArgs.push('--comments', ebDesc);
           await runCmd('ebook-convert', ebArgs);
         } else {
           await runCmd('ebook-convert', [inputPath, outputPath]);

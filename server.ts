@@ -91,6 +91,7 @@ import {
   DEFAULT_MULTIPART_CHUNK_BYTES,
   verifySignedUploadSessionToken,
 } from './src/utils/r2MultipartAndStream';
+import { handleDocumentTranslateRequest } from './src/utils/serverTranslateHandler';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -1753,6 +1754,47 @@ async function startServer() {
     }
     shareStore.delete(token);
     res.json({ deleted: true, token });
+  });
+
+  // ── 2-Mode Document / PDF Text Translate (Free No-Key & BYOK HTTPS Anti-SSRF) ──
+  app.post('/api/v1/translate', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`translate:${clientIp}`, 40, 60_000)) {
+      res.status(429).json({ error: 'Terlalu banyak permintaan terjemahan. Silakan tunggu sebentar.' });
+      return;
+    }
+    const outcome = await handleDocumentTranslateRequest(
+      (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>
+    );
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      translatedText: outcome.translatedText,
+      engine: outcome.engine,
+    });
+  });
+
+  // ── Cross-Extension Batch Merge (Video / Audio / Archive -> CF Container Pool) ──
+  app.post('/api/v1/convert/batch-merge', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`batch_merge:${clientIp}`, 20, 60_000)) {
+      res.status(429).json({ error: 'Batas antrean penggabungan tercapai. Coba lagi sebentar.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const targetFormat = normalizeExtension(String(body.targetFormat || ''));
+    if (targetFormat === 'rar' || targetFormat === 'cbr') {
+      res.status(400).json({ error: 'Format .rar hanya didukung sebagai input/ekstrak, bukan format keluaran.' });
+      return;
+    }
+    const kind = String(body.kind || 'video');
+    res.status(501).json({
+      error: `Penggabungan cloud lintas ekstensi (${kind} → .${targetFormat || 'out'}) aktif penuh pada Cloudflare Containers produksi (MediaFfmpegContainer / AssetRawArchiveContainer).`,
+    });
   });
 
   // ── Vite Middleware (Dev) or Static Dist + Dynamic SEO (Prod) ──────────

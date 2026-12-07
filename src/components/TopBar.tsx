@@ -88,7 +88,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           ) : (
             <Download className="w-3.5 h-3.5 shrink-0" />
           )}
-          <span>
+          <span className="hidden sm:inline">
             {!canSupportOfflinePwa
               ? lang === 'id'
                 ? 'PWA Nonaktif'
@@ -108,6 +108,9 @@ export const TopBar: React.FC<TopBarProps> = ({
               : lang === 'id'
               ? 'Instal PWA'
               : 'Install PWA'}
+          </span>
+          <span className="sm:hidden">
+            {effectiveIsOffline ? 'Offline' : 'PWA'}
           </span>
         </button>
 

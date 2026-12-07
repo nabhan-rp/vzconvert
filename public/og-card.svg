@@ -19,14 +19,14 @@
     <path d="M14 27L23 53L32 27" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
     <path d="M38 30H56L38 53H57" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
     <text x="92" y="34" fill="#F8FAFC" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="28" font-weight="700">VZ Convert</text>
-    <text x="92" y="60" fill="#60A5FA" font-family="'JetBrains Mono', monospace" font-size="18" font-weight="500">convert.vz.gay · v0.6.0-dev · Galbay SSO</text>
+    <text x="92" y="60" fill="#60A5FA" font-family="'JetBrains Mono', monospace" font-size="18" font-weight="500">convert.vz.gay · v0.8.0-dev · Galbay SSO</text>
   </g>
-  <text x="88" y="236" fill="#FFFFFF" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="46" font-weight="700">Konverter File Multi-Ekstensi &amp; OCR</text>
-  <text x="88" y="288" fill="#94A3B8" font-family="'DM Sans', system-ui, sans-serif" font-size="23" font-weight="400">245 Format · 12 Kategori · 4-Tier Cloud Engine · Auto-Hapus R2 3 Jam</text>
+  <text x="88" y="236" fill="#FFFFFF" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="46" font-weight="700">Konverter File Multi-Ekstensi &amp; OCR 2-Mode</text>
+  <text x="88" y="288" fill="#94A3B8" font-family="'DM Sans', system-ui, sans-serif" font-size="23" font-weight="400">286 Format · 12 Kategori · Adobe &amp; Corel · Hybrid 4-Pool CF ↔ Azure · Auto-Hapus 3 Jam</text>
   <g transform="translate(88, 326)">
     <rect x="0" y="0" width="1024" height="72" rx="12" fill="#181C24" stroke="#2A303E" />
-    <text x="24" y="29" fill="#60A5FA" font-family="'JetBrains Mono', monospace" font-size="14" font-weight="600">245 EKSTENSI · 12 KATEGORI · REST API V1</text>
-    <text x="24" y="54" fill="#E2E8F0" font-family="'DM Sans', system-ui, sans-serif" font-size="17" font-weight="500">Terintegrasi dengan VZ Desk, VZ Builder, VZ Work &amp; VZ Files</text>
+    <text x="24" y="29" fill="#60A5FA" font-family="'JetBrains Mono', monospace" font-size="14" font-weight="600">286 EKSTENSI · 12 KATEGORI · REST API V1 · 50:50 HYBRID</text>
+    <text x="24" y="54" fill="#E2E8F0" font-family="'DM Sans', system-ui, sans-serif" font-size="17" font-weight="500">Terintegrasi dengan VZ Desk, VZ Forms, VZ Builder, VZ Work &amp; VZ Files</text>
   </g>
   <g transform="translate(88, 416)">
     <rect x="0" y="0" width="244" height="84" rx="12" fill="#151922" stroke="#232732" />
