@@ -465,6 +465,8 @@ test('v0.4.0-dev SSO Auth0 security hardening enforces SHA-256 session cache evi
   const csp = buildContentSecurityPolicyHeader(false);
   assert.ok(csp.includes("default-src 'self'"));
   assert.ok(csp.includes('https://accounts.vz.gay'));
+  assert.ok(csp.includes("frame-src 'self' https://accounts.vz.gay https://*.vz.gay https://*.auth0.com"));
+  assert.ok(csp.includes("form-action 'self' https://accounts.vz.gay https://*.vz.gay"));
   assert.ok(csp.includes("object-src 'none'"));
 
   // CSRF mutation guard rejects forged cross-site Origin

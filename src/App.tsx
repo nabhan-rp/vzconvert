@@ -77,6 +77,7 @@ import {
   planMediaSplitSegments,
   splitWavIntoZip,
 } from './utils/mediaSplitMergeEngine';
+import { validateInputFormatExtension } from './utils/remoteUrlIngestion';
 
 function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';
@@ -496,6 +497,13 @@ export default function App() {
           continue;
         }
 
+        const formatCheck = validateInputFormatExtension(file.name);
+        if (!formatCheck.allowed) {
+          const msg = lang === 'id' ? formatCheck.reasonId : formatCheck.reasonEn;
+          if (msg) notices.push(msg);
+          continue;
+        }
+
         const check = validateFileAgainstQuota(file.name, file.size, authUser.isAuthenticated, policy);
         if (!check.allowed) {
           const msg = lang === 'id' ? check.reasonId : check.reasonEn;
@@ -552,6 +560,106 @@ export default function App() {
       setQueue((prev) => [...nextItems, ...prev]);
     },
     [authUser.isAuthenticated, queue.length, lang, preferredSourceExt, preferredTargetExt, seoPairBanner]
+  );
+
+  const handleAddUrlsFromServer = useCallback(
+    async (urls: string[]) => {
+      if (!urls || urls.length === 0) return;
+      const res = await fetch('/api/v1/convert/from-url', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+        },
+        body: JSON.stringify({
+          urls,
+          targetFormat: preferredTargetExt || 'pdf',
+          preferredSourceExt: preferredSourceExt !== 'auto' ? preferredSourceExt : undefined,
+          existingQueueCount: queue.length,
+        }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        results?: Array<{
+          url: string;
+          ok: boolean;
+          provider?: string;
+          providerLabel?: string;
+          fileName?: string;
+          sourceExt?: string;
+          targetExt?: string;
+          inputBytes?: number;
+          job?: ServerConversionJob;
+          error?: string;
+        }>;
+      };
+
+      if (!res.ok && (!data.results || data.results.length === 0)) {
+        throw new Error(
+          data.error ||
+            (lang === 'id'
+              ? 'Gagal memproses konversi dari tautan URL di sisi server.'
+              : 'Failed to process server-side URL conversion.')
+        );
+      }
+
+      const notices: string[] = [];
+      const createdQueueItems: ConversionQueueItem[] = [];
+
+      for (const item of data.results || []) {
+        if (!item.ok || !item.job) {
+          if (item.error) {
+            notices.push(`${item.url} — ${item.error}`);
+          }
+          continue;
+        }
+        const job = item.job;
+        const sourceExt = item.sourceExt || job.sourceFormat || 'pdf';
+        const targetExt = item.targetExt || job.targetFormat || preferredTargetExt || 'pdf';
+        const inputBytes = item.inputBytes ?? job.inputBytes ?? 0;
+        const fileName = item.fileName || job.inputFileName || `remote.${sourceExt}`;
+        const isCompleted = job.status === 'completed';
+        const isFailed = job.status === 'failed';
+
+        createdQueueItems.push({
+          id: `q_url_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          file: new File([], fileName),
+          sourceExt,
+          targetExt,
+          status: isCompleted ? 'offloaded' : isFailed ? 'error' : 'converting',
+          lifecyclePhase: isCompleted ? 'completed' : isFailed ? 'process_failed' : 'queued',
+          progress: isCompleted ? 100 : isFailed ? 0 : 60,
+          uploadedBytes: inputBytes,
+          totalUploadBytes: inputBytes,
+          remoteJobId: job.id,
+          error: item.error,
+          tier: resolveExecutionTier(sourceExt, targetExt, inputBytes),
+          options: {
+            quality: 88,
+            delimiter: ',',
+            prettyJson: true,
+            pageSize: 'A4',
+            sheetName: 'VZ Convert',
+          },
+        });
+      }
+
+      if (notices.length > 0) {
+        setQuotaNotices(notices);
+      } else {
+        setQuotaNotices([]);
+      }
+
+      if (createdQueueItems.length > 0) {
+        setQueue((prev) => [...createdQueueItems, ...prev]);
+        await Promise.all([fetchJobs(), fetchQueueStatus()]);
+      } else if (notices.length > 0) {
+        throw new Error(notices[0]);
+      }
+    },
+    [authBearerToken, preferredTargetExt, preferredSourceExt, queue.length, lang, fetchJobs, fetchQueueStatus]
   );
 
   const handleApplyTargetToAll = useCallback((targetExt: string) => {
@@ -1696,6 +1804,7 @@ export default function App() {
                   queue={queue}
                   fileInputRef={fileInputRef}
                   onAddFiles={handleAddFiles}
+                  onAddUrls={handleAddUrlsFromServer}
                   onLoadSample={handleLoadSample}
                   onUpdateTarget={handleUpdateTarget}
                   onUpdateOptions={handleUpdateOptions}
@@ -1738,6 +1847,9 @@ export default function App() {
                   effectiveIsOffline={pwa.effectiveIsOffline}
                   isPwaInstalled={pwa.isPwaInstalled}
                   onRequirePwaInstall={() => setPwaModalOpen(true)}
+                  isAuthenticated={authUser.isAuthenticated}
+                  authBearerToken={authBearerToken}
+                  onOpenAuthModal={() => setAuthModalOpen(true)}
                 />
               ) : null}
 
@@ -1748,6 +1860,9 @@ export default function App() {
                   effectiveIsOffline={pwa.effectiveIsOffline}
                   isPwaInstalled={pwa.isPwaInstalled}
                   onRequirePwaInstall={() => setPwaModalOpen(true)}
+                  isAuthenticated={authUser.isAuthenticated}
+                  authBearerToken={authBearerToken}
+                  onOpenAuthModal={() => setAuthModalOpen(true)}
                 />
               ) : null}
 

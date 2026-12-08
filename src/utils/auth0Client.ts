@@ -3,7 +3,7 @@
  * Configured with Galbay SSO tenant `accounts.vz.gay` and Client ID `PqjsixbM2v5m1x9BWakveyXx8GuXj0Im`.
  * Strict client-side guard: never references browser `window` when imported on the server.
  */
-import { createAuth0Client, type Auth0Client, type User } from '@auth0/auth0-spa-js';
+import { Auth0Client, type User } from '@auth0/auth0-spa-js';
 
 export interface VzAuth0Config {
   domain: string;
@@ -15,6 +15,8 @@ export interface VzAuth0Config {
 export const DEFAULT_AUTH0_DOMAIN = 'accounts.vz.gay';
 export const DEFAULT_AUTH0_CLIENT_ID = 'PqjsixbM2v5m1x9BWakveyXx8GuXj0Im';
 export const CANONICAL_CONVERT_ORIGIN = 'https://convert.vz.gay';
+const AUTH0_TX_PREFIX = 'a0.spajs.txs.';
+const VZ_SSO_OPT_IN_KEY = 'vz_sso_opt_in';
 
 export function resolveVzAuth0Config(runtimeOrigin?: string): VzAuth0Config {
   const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
@@ -32,6 +34,147 @@ export function resolveVzAuth0Config(runtimeOrigin?: string): VzAuth0Config {
     canonicalOrigin: CANONICAL_CONVERT_ORIGIN,
     redirectUri: origin,
   };
+}
+
+/**
+ * Strict open-redirect guard for post-login `returnTo` paths (aligned with vzrtc/src/utils/ssoSecurity.ts).
+ * Rejects protocol-relative URLs (`//evil.com`), external origins, `javascript:`/`data:` schemes,
+ * backslash tricks (`/\evil.com`), and control characters.
+ */
+export function sanitizeSsoReturnTo(
+  rawReturnTo: string | null | undefined,
+  currentOrigin = CANONICAL_CONVERT_ORIGIN
+): string {
+  if (!rawReturnTo || typeof rawReturnTo !== 'string') return '/';
+  const trimmed = rawReturnTo.trim();
+  if (!trimmed) return '/';
+
+  if (/[\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return '/';
+  }
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+    return '/';
+  }
+
+  try {
+    const base = new URL(currentOrigin);
+    const resolved = new URL(trimmed, base);
+    if (resolved.origin !== base.origin) {
+      return '/';
+    }
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return '/';
+    }
+    const cleanPath = stripAuth0CallbackParamsFromUrl(resolved.pathname, resolved.search, resolved.hash);
+    return cleanPath.startsWith('/') && !cleanPath.startsWith('//') ? cleanPath : '/';
+  } catch {
+    return '/';
+  }
+}
+
+/**
+ * Prunes stale or orphaned Auth0 PKCE transaction entries (`a0.spajs.txs.*` and `_legacy_a0.spajs.txs.*`)
+ * from sessionStorage, localStorage, and first-party cookies so leftover transaction states never collide.
+ */
+export function pruneStaleAuth0Transactions(clientId = DEFAULT_AUTH0_CLIENT_ID): number {
+  if (typeof window === 'undefined') return 0;
+  let removed = 0;
+
+  const cleanStorage = (storage: Storage | undefined) => {
+    if (!storage) return;
+    try {
+      const keysToDelete: string[] = [];
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key && (key.startsWith(AUTH0_TX_PREFIX) || key.startsWith(`_legacy_${AUTH0_TX_PREFIX}`))) {
+          keysToDelete.push(key);
+        }
+      }
+      for (const key of keysToDelete) {
+        storage.removeItem(key);
+        removed += 1;
+      }
+    } catch {
+      // Ignore storage access errors in restricted privacy contexts
+    }
+  };
+
+  cleanStorage(window.sessionStorage);
+  cleanStorage(window.localStorage);
+
+  if (typeof document !== 'undefined' && typeof document.cookie === 'string') {
+    try {
+      const cookies = document.cookie.split(';');
+      for (const entry of cookies) {
+        const eqIdx = entry.indexOf('=');
+        const rawName = (eqIdx >= 0 ? entry.slice(0, eqIdx) : entry).trim();
+        if (
+          rawName.startsWith(AUTH0_TX_PREFIX) ||
+          rawName.startsWith(`_legacy_${AUTH0_TX_PREFIX}`) ||
+          rawName === `${AUTH0_TX_PREFIX}${clientId}`
+        ) {
+          document.cookie = `${rawName}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+          removed += 1;
+        }
+      }
+    } catch {
+      // Ignore cookie access errors
+    }
+  }
+
+  return removed;
+}
+
+function hasAuth0SessionHintCookie(clientId = DEFAULT_AUTH0_CLIENT_ID): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  try {
+    const cookieStr = document.cookie || '';
+    if (
+      cookieStr.includes(`auth0.${clientId}.is.authenticated=true`) ||
+      cookieStr.includes(`_legacy_auth0.${clientId}.is.authenticated=true`) ||
+      cookieStr.includes('auth0.is.authenticated=true')
+    ) {
+      return true;
+    }
+    return window.localStorage?.getItem(VZ_SSO_OPT_IN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function clearAuth0SessionHint(clientId = DEFAULT_AUTH0_CLIENT_ID): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.removeItem(VZ_SSO_OPT_IN_KEY);
+  } catch {
+    // Ignore
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      document.cookie = `auth0.${clientId}.is.authenticated=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+      document.cookie = `_legacy_auth0.${clientId}.is.authenticated=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label = 'Auth0 operation timed out'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(label));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 export function isLocalPreviewHostAllowed(options?: {
@@ -110,7 +253,12 @@ export function resetAuth0InitForTest(): void {
   lastConsumedCallbackKey = null;
 }
 
-async function getOrCreateAuth0Client(): Promise<Auth0Client | null> {
+/**
+ * Synchronously constructs (or returns the cached) `Auth0Client` instance WITHOUT calling
+ * `createAuth0Client()` (which internally runs `await client.checkSession()` and can block for 60s
+ * before returning the client instance). Matches `vzdesk`, `vzrtc`, `vzbuilder`, and `vzfithealth`.
+ */
+function getOrCreateAuth0ClientSync(): Auth0Client | null {
   if (typeof window === 'undefined') {
     return null;
   }
@@ -118,12 +266,16 @@ async function getOrCreateAuth0Client(): Promise<Auth0Client | null> {
     return auth0ClientSingleton;
   }
   const cfg = resolveVzAuth0Config();
-  auth0ClientSingleton = await createAuth0Client({
+  auth0ClientSingleton = new Auth0Client({
     domain: cfg.domain,
     clientId: cfg.clientId,
     cacheLocation: 'memory',
+    useRefreshTokens: true,
+    useRefreshTokensFallback: true,
+    authorizeTimeoutInSeconds: 6,
     authorizationParams: {
       redirect_uri: window.location.origin,
+      scope: 'openid profile email',
     },
   });
   return auth0ClientSingleton;
@@ -146,10 +298,11 @@ export interface Auth0InitResult {
 
 export interface Auth0InitRuntimeDeps {
   getClient?: () => Promise<{
-    handleRedirectCallback: () => Promise<unknown>;
+    handleRedirectCallback: (url?: string) => Promise<unknown>;
     isAuthenticated: () => Promise<boolean>;
     getUser: () => Promise<User | undefined>;
     getTokenSilently: () => Promise<string>;
+    checkSession?: () => Promise<void>;
   } | null>;
   getLocation?: () => { pathname: string; search: string; hash: string; origin: string };
   replaceUrl?: (nextUrl: string) => void;
@@ -160,11 +313,10 @@ export function shouldAutoOpenAuthModal(result: Pick<Auth0InitResult, 'error' | 
 }
 
 /**
- * Initializes the Auth0 SPA client on the browser, processes `error=` or `code=` & `state=`
- * redirect callbacks with a single-flight lock (React StrictMode safe), ALWAYS cleans callback
- * parameters from the URL via `history.replaceState` in a `finally` block (both success & error),
+ * Initializes the Auth0 SPA client on the browser, synchronously scrubs `error=`, `code=`, and `state=`
+ * from the browser address bar on millisecond 0 BEFORE any async operation, passes the captured
+ * callback URL explicitly to `client.handleRedirectCallback(fullCallbackUrl)` with a single-flight lock,
  * and returns session status.
- * Never performs silent cross-subdomain auto-login (`getTokenSilently`/`checkSession`) when unauthenticated.
  */
 export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Auth0InitResult> {
   if (!deps && typeof window === 'undefined') {
@@ -184,6 +336,8 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
           hash: window.location.hash,
           origin: window.location.origin,
         };
+
+    const fullCallbackUrl = `${loc.origin}${loc.pathname || '/'}${loc.search || ''}${loc.hash || ''}`;
 
     const replaceUrl =
       deps?.replaceUrl ||
@@ -211,10 +365,15 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
       }
     };
 
+    // CRITICAL: Scrub ?code=&state=, ?error=, or orphan ?code= synchronously on millisecond 0
+    // before ANY async call so callback parameters never remain stuck in the browser address bar.
+    if (cb.hasAnyCallbackParam) {
+      ensureUrlCleaned();
+    }
+
     try {
-      // Immediately scrub ?error= or orphaned ?code= without waiting for network
       if (cb.hasError) {
-        ensureUrlCleaned();
+        pruneStaleAuth0Transactions();
         return {
           isAuthenticated: false,
           user: null,
@@ -226,11 +385,10 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
       }
 
       if (cb.hasOrphanCode) {
-        // Stale or truncated ?code= without state: scrub cleanly without popping an error modal
-        ensureUrlCleaned();
+        pruneStaleAuth0Transactions();
       }
 
-      const client = deps?.getClient ? await deps.getClient() : await getOrCreateAuth0Client();
+      const client = deps?.getClient ? await deps.getClient() : getOrCreateAuth0ClientSync();
       if (!client) {
         return {
           isAuthenticated: false,
@@ -248,15 +406,43 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
           lastConsumedCallbackKey = callbackKey;
           handlingExplicitCallback = true;
           try {
-            await client.handleRedirectCallback();
+            await withTimeout(
+              client.handleRedirectCallback(fullCallbackUrl),
+              10_000,
+              'Pertukaran token callback Galbay SSO melampaui batas waktu.'
+            );
+            try {
+              if (typeof window !== 'undefined') {
+                window.localStorage?.setItem(VZ_SSO_OPT_IN_KEY, '1');
+              }
+            } catch {
+              // Ignore storage quota errors
+            }
+          } catch (cbErr) {
+            pruneStaleAuth0Transactions();
+            // Attempt fast silent session recovery in case accounts.vz.gay already established an active session
+            if (typeof client.checkSession === 'function') {
+              try {
+                await withTimeout(client.checkSession(), 4500, 'Silent session recovery timed out');
+              } catch {
+                // Ignore silent recovery error
+              }
+            }
+            const recovered = await client.isAuthenticated();
+            if (!recovered) {
+              throw cbErr;
+            }
           } finally {
-            // CRITICAL: Always strip ?code=&state= even if handleRedirectCallback throws
-            // so the user never gets stuck in an infinite ?code= loop on reload.
             ensureUrlCleaned();
           }
           handlingExplicitCallback = false;
-        } else {
-          ensureUrlCleaned();
+        }
+      } else if (!deps?.getClient && hasAuth0SessionHintCookie() && typeof client.checkSession === 'function') {
+        // Restore active Galbay SSO session on normal page load with a strict 4.5s timeout guard
+        try {
+          await withTimeout(client.checkSession(), 4500, 'Pemeriksaan sesi Galbay SSO melampaui batas waktu.');
+        } catch {
+          clearAuth0SessionHint();
         }
       }
 
@@ -275,7 +461,7 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
       const user = (await client.getUser()) || null;
       let accessToken: string | null = null;
       try {
-        const token = await client.getTokenSilently();
+        const token = await withTimeout(client.getTokenSilently(), 4500, 'Pengambilan token gagal.');
         accessToken = token || null;
       } catch {
         accessToken = null;
@@ -291,11 +477,9 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
       };
     } catch (err) {
       ensureUrlCleaned();
-      // If callback exchange failed (e.g. expired code or stale state), double-check whether
-      // the SDK still has a valid active session before surfacing an error.
       const rawMsg = err instanceof Error ? err.message : 'Gagal menginisialisasi sesi Auth0.';
       const friendlyMsg =
-        /invalid state|missing transaction/i.test(rawMsg)
+        /invalid state|missing transaction|state_mismatch/i.test(rawMsg)
           ? 'Sesi callback Galbay SSO sudah kedaluwarsa atau terbuka di tab lain. Silakan klik Masuk kembali.'
           : rawMsg;
       return {
@@ -323,24 +507,44 @@ export async function initVzAuth0Client(deps?: Auth0InitRuntimeDeps): Promise<Au
 
 export async function loginWithAuth0Redirect(options?: {
   screenHint?: 'login' | 'signup';
+  returnTo?: string;
 }): Promise<void> {
   if (typeof window === 'undefined') return;
-  const client = await getOrCreateAuth0Client();
+  pruneStaleAuth0Transactions();
+  const client = getOrCreateAuth0ClientSync();
   if (!client) {
     throw new Error('Klien Galbay SSO tidak tersedia di browser ini.');
   }
 
+  try {
+    window.localStorage?.setItem(VZ_SSO_OPT_IN_KEY, '1');
+  } catch {
+    // Ignore storage errors
+  }
+
+  const safeReturnTo = sanitizeSsoReturnTo(
+    options?.returnTo || `${window.location.pathname}${window.location.search}${window.location.hash}`,
+    window.location.origin
+  );
+
   await client.loginWithRedirect({
+    appState: { returnTo: safeReturnTo },
     authorizationParams: {
       redirect_uri: window.location.origin,
+      scope: 'openid profile email',
       ...(options?.screenHint ? { screen_hint: options.screenHint } : {}),
+    },
+    openUrl: (url: string) => {
+      window.location.assign(url);
     },
   });
 }
 
 export async function logoutFromAuth0(): Promise<void> {
   if (typeof window === 'undefined') return;
-  const client = await getOrCreateAuth0Client();
+  pruneStaleAuth0Transactions();
+  clearAuth0SessionHint();
+  const client = getOrCreateAuth0ClientSync();
   if (!client) return;
 
   await client.logout({

@@ -117,6 +117,17 @@ import {
   verifySignedUploadSessionToken,
   type UploadedMultipartPart,
 } from '../src/utils/r2MultipartAndStream';
+import {
+  BLOCKED_MALICIOUS_INPUT_EXTENSIONS,
+  getSupportedInputFormatCatalog,
+  openGuardedRemoteUrlStream,
+  parseAndValidateUrlBatch,
+  resolveCloudProviderUrl,
+  validateConversionPairForUrl,
+  VZ_DESK_17_APP_SUBDOMAINS,
+} from '../src/utils/remoteUrlIngestion';
+import { inspectVzOrZipArchive } from '../src/utils/vzPackageEngine';
+import { getSupportedTargets } from '../src/data/formats';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -2249,6 +2260,388 @@ async function handleWorkerFetch(
       return jsonResponse({ job: safeJob }, 202, origin);
     }
 
+    // ── Input Format Truth Table (`supportsInput: true`) & VZ Desk 17-App DLP Catalog ──
+    if (url.pathname === '/api/v1/formats/input-truth-table' && request.method === 'GET') {
+      const catalog = getSupportedInputFormatCatalog();
+      return jsonResponse(
+        {
+          ...catalog,
+          blockedMaliciousExtensions: Array.from(BLOCKED_MALICIOUS_INPUT_EXTENSIONS),
+          vzDeskSubdomains: VZ_DESK_17_APP_SUBDOMAINS,
+        },
+        200,
+        origin
+      );
+    }
+
+    // ── Zero-Client-Bandwidth Server-Side Multi-URL Conversion (`POST /api/v1/convert/from-url`) ──
+    if (url.pathname === '/api/v1/convert/from-url' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(
+        env.CONVERT_KV,
+        `url_convert:${getClientIp(request)}`,
+        30,
+        60
+      );
+      if (!allowedRate) {
+        return jsonResponse(
+          { error: 'Batas permintaan konversi tautan sementara tercapai (rate limit).' },
+          429,
+          origin
+        );
+      }
+
+      const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+
+      const policy = resolveQuotaPolicy({
+        MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
+        MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
+        MAX_MB_ARCHIVE_SSO: env.MAX_MB_ARCHIVE_SSO,
+        MAX_MB_MEDIA_SSO: env.MAX_MB_MEDIA_SSO,
+        GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
+      });
+
+      const rawUrlsInput = Array.isArray(body.urls)
+        ? body.urls.map((u) => String(u || ''))
+        : typeof body.urls === 'string'
+          ? body.urls
+          : typeof body.url === 'string'
+            ? body.url
+            : '';
+      const existingQueueCount = Math.max(0, Math.floor(Number(body.existingQueueCount || 0)));
+
+      const batchValidation = parseAndValidateUrlBatch({
+        rawMultilineText: rawUrlsInput,
+        existingQueueCount,
+        isAuthenticated: session.isAuthenticated,
+        quotaPolicy: policy,
+        allowLocalDev: false,
+      });
+
+      if (!batchValidation.allowed) {
+        return jsonResponse(
+          {
+            error: batchValidation.reasonId,
+            maxBatchAllowed: batchValidation.maxBatchAllowed,
+            existingQueueCount: batchValidation.existingQueueCount,
+            requestedUrlCount: batchValidation.requestedUrlCount,
+            remainingSlots: batchValidation.remainingSlots,
+          },
+          batchValidation.requestedUrlCount === 0 ? 400 : 413,
+          origin
+        );
+      }
+
+      const requestedTarget = body.targetFormat
+        ? normalizeExtension(String(body.targetFormat))
+        : '';
+      const preferredSourceExt = body.preferredSourceExt
+        ? normalizeExtension(String(body.preferredSourceExt))
+        : null;
+      const ocrEnabled = Boolean(body.ocrEnabled);
+      const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+      const ocrLanguage: OcrLanguageCode | null = ocrEnabled
+        ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+          ? rawOcrLang
+          : 'ind+eng'
+        : null;
+      const sanitizedOptions = sanitizeConversionOptions(body.options);
+      const sourceAppRaw = String(
+        request.headers.get('X-VZ-Source-App') || body.sourceApp || 'portal'
+      ) as EcosystemSourceApp;
+      const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(sourceAppRaw)
+        ? sourceAppRaw
+        : 'portal';
+      const retentionSeconds = Math.max(
+        300,
+        Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS)
+      );
+
+      const results: Array<Record<string, unknown>> = [];
+      let acceptedCount = 0;
+      let rejectedCount = 0;
+
+      for (const entry of batchValidation.entries) {
+        const providerPreview = entry.resolved || resolveCloudProviderUrl(entry.rawUrl);
+        if (!entry.safety.valid) {
+          rejectedCount++;
+          results.push({
+            url: entry.rawUrl,
+            ok: false,
+            provider: providerPreview.provider,
+            providerLabel: providerPreview.providerLabel,
+            error: entry.safety.reasonId || 'Tautan URL tidak aman.',
+          });
+          continue;
+        }
+
+        if (entry.extensionCheck && !entry.extensionCheck.allowed) {
+          rejectedCount++;
+          results.push({
+            url: entry.rawUrl,
+            ok: false,
+            provider: providerPreview.provider,
+            providerLabel: providerPreview.providerLabel,
+            error: entry.extensionCheck.reasonId,
+          });
+          continue;
+        }
+
+        try {
+          const guarded = await openGuardedRemoteUrlStream({
+            rawUrl: entry.rawUrl,
+            isAuthenticated: session.isAuthenticated,
+            preferredSourceExt,
+            quotaPolicy: policy,
+            allowLocalDev: false,
+          });
+
+          const supportedTargets = getSupportedTargets(guarded.sourceExt);
+          const resolvedTargetExt =
+            requestedTarget && supportedTargets.includes(requestedTarget)
+              ? requestedTarget
+              : supportedTargets[0] || 'pdf';
+
+          const pairValidation = validateConversionPairForUrl(
+            guarded.sourceExt,
+            resolvedTargetExt
+          );
+          if (!pairValidation.forwardAllowed) {
+            try {
+              await guarded.stream.cancel();
+            } catch {
+              // ignore
+            }
+            throw new Error(
+              pairValidation.reasonId ||
+                `Konversi dari .${guarded.sourceExt.toUpperCase()} ke .${resolvedTargetExt.toUpperCase()} tidak didukung.`
+            );
+          }
+
+          const jobId = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+          const confinedInputKey = buildSafeTempR2InputKey(
+            jobId,
+            guarded.fileName,
+            guarded.sourceExt
+          );
+
+          let ingestedBytes = guarded.declaredBytes || 0;
+          if (env.CONVERT_TEMP_R2) {
+            const r2Res = await streamReadableToR2Multipart({
+              bucket: env.CONVERT_TEMP_R2,
+              r2Key: confinedInputKey,
+              stream: guarded.stream,
+              partSizeBytes: DIRECT_STREAM_PART_BYTES,
+              customMetadata: {
+                jobId,
+                sourceUrlHost: entry.safety.hostname || 'remote',
+                provider: guarded.provider,
+                sourceFormat: guarded.sourceExt,
+                targetFormat: resolvedTargetExt,
+                expiresAt: new Date(Date.now() + retentionSeconds * 1000).toISOString(),
+              },
+            });
+            ingestedBytes = r2Res.totalBytes;
+          } else {
+            // Drain stream to validate magic bytes & quota cutoff when R2 binding is absent
+            const reader = guarded.stream.getReader();
+            let total = 0;
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value) total += value.byteLength;
+            }
+            ingestedBytes = total;
+          }
+
+          const job = await enqueueConversionJobRecord(env, {
+            jobIdOverride: jobId,
+            sourceApp,
+            actorEmail: session.email,
+            inputFileName: guarded.fileName,
+            sourceFormat: guarded.sourceExt,
+            targetFormat: resolvedTargetExt,
+            inputBytes: ingestedBytes,
+            ocrEnabled,
+            ocrLanguage,
+            r2InputKey: env.CONVERT_TEMP_R2 ? confinedInputKey : null,
+            options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
+            notesPrefix: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus ${Math.round(retentionSeconds / 3600)} jam`,
+          });
+
+          const safeJob =
+            !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
+          acceptedCount++;
+          results.push({
+            url: entry.rawUrl,
+            ok: true,
+            provider: guarded.provider,
+            providerLabel: guarded.providerLabel,
+            fileName: guarded.fileName,
+            sourceFormat: guarded.sourceExt,
+            targetFormat: resolvedTargetExt,
+            inputBytes: ingestedBytes,
+            job: safeJob,
+          });
+        } catch (err) {
+          rejectedCount++;
+          results.push({
+            url: entry.rawUrl,
+            ok: false,
+            provider: providerPreview.provider,
+            providerLabel: providerPreview.providerLabel,
+            error: err instanceof Error ? err.message : 'Gagal mengambil berkas dari tautan.',
+          });
+        }
+      }
+
+      const status = acceptedCount > 0 ? 202 : 400;
+      return jsonResponse(
+        {
+          acceptedCount,
+          rejectedCount,
+          maxBatchAllowed: batchValidation.maxBatchAllowed,
+          isAuthenticated: session.isAuthenticated,
+          results,
+        },
+        status,
+        origin
+      );
+    }
+
+    // ── Server-Side Guarded URL File Fetch & Inspection (`POST /api/v1/url/fetch-file`) ──
+    if (url.pathname === '/api/v1/url/fetch-file' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(
+        env.CONVERT_KV,
+        `url_fetch:${getClientIp(request)}`,
+        30,
+        60
+      );
+      if (!allowedRate) {
+        return jsonResponse(
+          { error: 'Batas pengambilan tautan sementara tercapai (rate limit).' },
+          429,
+          origin
+        );
+      }
+
+      const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+      const rawUrl = String(body.url || '').trim();
+      const mode = String(body.mode || 'raw'); // 'raw' | 'inspect_package' | 'pdf_studio'
+
+      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
+        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+        auth0Audience: env.AUTH0_AUDIENCE,
+        adminEmails: env.ADMIN_EMAILS,
+        allowLocalDevFallback: false,
+      });
+
+      const policy = resolveQuotaPolicy({
+        MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
+        MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
+        MAX_MB_ARCHIVE_SSO: env.MAX_MB_ARCHIVE_SSO,
+        MAX_MB_MEDIA_SSO: env.MAX_MB_MEDIA_SSO,
+        GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
+      });
+
+      try {
+        const guarded = await openGuardedRemoteUrlStream({
+          rawUrl,
+          isAuthenticated: session.isAuthenticated,
+          preferredSourceExt: body.preferredSourceExt ? String(body.preferredSourceExt) : null,
+          quotaPolicy: policy,
+          allowLocalDev: false,
+        });
+
+        if (mode === 'pdf_studio') {
+          const allowedPdfStudioExts = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
+          if (!allowedPdfStudioExts.has(guarded.sourceExt)) {
+            try {
+              await guarded.stream.cancel();
+            } catch {
+              // ignore
+            }
+            return jsonResponse(
+              {
+                error: `PDF Studio & OCR hanya menerima tautan berkas PDF atau gambar (.PDF, .PNG, .JPG, .WEBP), sedangkan tautan ini adalah .${guarded.sourceExt.toUpperCase()}.`,
+              },
+              400,
+              origin
+            );
+          }
+        }
+
+        if (mode === 'inspect_package') {
+          const reader = guarded.stream.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              total += value.byteLength;
+            }
+          }
+          const combined = new Uint8Array(total);
+          let offset = 0;
+          for (const c of chunks) {
+            combined.set(c, offset);
+            offset += c.byteLength;
+          }
+          const inspection = await inspectVzOrZipArchive(guarded.fileName, combined);
+          return jsonResponse(
+            {
+              ok: true,
+              fileName: guarded.fileName,
+              sourceFormat: guarded.sourceExt,
+              provider: guarded.provider,
+              providerLabel: guarded.providerLabel,
+              inputBytes: total,
+              inspection,
+            },
+            200,
+            origin
+          );
+        }
+
+        // Stream validated bytes with metadata headers
+        const headers = buildSecurityHeaders(origin, true);
+        headers.set('Content-Type', guarded.spec.mimeType || 'application/octet-stream');
+        headers.set('X-VZ-File-Name', encodeURIComponent(guarded.fileName));
+        headers.set('X-VZ-Source-Ext', guarded.sourceExt);
+        headers.set('X-VZ-Provider-Label', encodeURIComponent(guarded.providerLabel));
+        return new Response(guarded.stream, {
+          status: 200,
+          headers,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal mengambil berkas dari tautan.';
+        const status = msg.includes('privasi dokumen VZ Desk') ? 403 : 400;
+        return jsonResponse({ error: msg }, status, origin);
+      }
+    }
+
     if (url.pathname === '/api/v1/upload/multipart/abort' && request.method === 'POST') {
       const parsed = await readJsonBody<Record<string, unknown>>(request, 65_536);
       if (!parsed.ok) {
@@ -3292,6 +3685,14 @@ async function handleWorkerFetch(
     securedHeaders.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     securedHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     securedHeaders.set('Content-Security-Policy', buildContentSecurityPolicyHeader(false));
+    if (
+      rewroteHtml ||
+      contentType.toLowerCase().includes('text/html') ||
+      url.pathname === '/sw.js' ||
+      url.pathname === '/registerSW.js'
+    ) {
+      securedHeaders.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    }
     if (sharePathToken) {
       securedHeaders.set('X-Robots-Tag', 'noindex, nofollow');
       securedHeaders.set('Cache-Control', 'no-store');

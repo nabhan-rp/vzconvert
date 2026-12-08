@@ -305,6 +305,7 @@ export function buildContentSecurityPolicyHeader(allowLocalDev = false): string 
     "'self'",
     'https://accounts.vz.gay',
     'https://*.vz.gay',
+    'https://*.auth0.com',
     'https://convert.vz.cdn.jajanserver.biz.id',
     'https://*.r2.cloudflarestorage.com',
   ];
@@ -318,11 +319,12 @@ export function buildContentSecurityPolicyHeader(allowLocalDev = false): string 
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https://*.vz.gay https://*.gravatar.com https://*.wp.com",
     `connect-src ${connectSources.join(' ')}`,
+    "frame-src 'self' https://accounts.vz.gay https://*.vz.gay https://*.auth0.com",
     "media-src 'self' blob: data:",
     "worker-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'self'",
-    "form-action 'self'",
+    "form-action 'self' https://accounts.vz.gay https://*.vz.gay",
   ].join('; ');
 }
 

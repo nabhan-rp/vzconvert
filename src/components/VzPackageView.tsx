@@ -5,11 +5,13 @@ import {
   Download,
   FileArchive,
   FilePlus2,
+  Link2,
   Loader2,
   Package,
   ShieldCheck,
 } from 'lucide-react';
 import type { Language, VzPackageInspection } from '../types/converter';
+import { UrlIngestPanel } from './UrlIngestPanel';
 import {
   createSampleFile,
   executeClientConversion,
@@ -35,6 +37,9 @@ interface VzPackageViewProps {
   effectiveIsOffline?: boolean;
   isPwaInstalled?: boolean;
   onRequirePwaInstall?: () => void;
+  isAuthenticated?: boolean;
+  authBearerToken?: string | null;
+  onOpenAuthModal?: () => void;
 }
 
 export const VzPackageView: React.FC<VzPackageViewProps> = ({
@@ -43,6 +48,9 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
   effectiveIsOffline = false,
   isPwaInstalled = false,
   onRequirePwaInstall,
+  isAuthenticated = false,
+  authBearerToken = null,
+  onOpenAuthModal,
 }) => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [inspection, setInspection] = useState<VzPackageInspection | null>(null);
@@ -50,6 +58,7 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [converting, setConverting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showUrlPanel, setShowUrlPanel] = useState(false);
   const [convertedInfo, setConvertedInfo] = useState<{
     blob: Blob;
     fileName: string;
@@ -96,6 +105,36 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleInspectFromUrl = async (rawUrl: string) => {
+    setError(null);
+    const res = await fetch('/api/v1/url/fetch-file', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+      },
+      body: JSON.stringify({ url: rawUrl, mode: 'raw' }),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        errBody.error ||
+          (lang === 'id'
+            ? 'Gagal menarik paket .vz* / arsip dari tautan URL di sisi server.'
+            : 'Failed to pull .vz* package / archive from remote URL on the server.')
+      );
+    }
+    const rawNameHeader = res.headers.get('X-VZ-File-Name');
+    const decodedName = rawNameHeader ? decodeURIComponent(rawNameHeader) : 'remote-package.vzdoc';
+    const blob = await res.blob();
+    const fetchedFile = new File([blob], decodedName, {
+      type: res.headers.get('Content-Type') || 'application/zip',
+    });
+    setShowUrlPanel(false);
+    await runInspection(fetchedFile);
   };
 
   const handleLoadSampleVzDoc = async () => {
@@ -234,6 +273,23 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setShowUrlPanel((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+              showUrlPanel
+                ? 'border-[#2563EB] bg-blue-50 dark:bg-blue-500/15 text-[#2563EB] dark:text-blue-400'
+                : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
+            }`}
+          >
+            <Link2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
+            <span>
+              {lang === 'id'
+                ? 'Inspeksi dari Tautan (URL / VZ Desk)'
+                : 'Inspect from Link (URL / VZ Desk)'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleLoadSampleVzDoc}
             className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-[#2A303E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] cursor-pointer"
           >
@@ -250,6 +306,17 @@ export const VzPackageView: React.FC<VzPackageViewProps> = ({
             <span>{lang === 'id' ? 'Kemas Berkas ke ZIP' : 'Pack Files into ZIP'}</span>
           </button>
         </div>
+
+        {showUrlPanel ? (
+          <UrlIngestPanel
+            lang={lang}
+            mode="vz_package"
+            isAuthenticated={isAuthenticated}
+            onOpenAuthModal={onOpenAuthModal}
+            onSubmitSingleUrl={handleInspectFromUrl}
+            onClose={() => setShowUrlPanel(false)}
+          />
+        ) : null}
 
         {busy ? (
           <div className="flex items-center gap-2 text-xs text-[#2563EB]">

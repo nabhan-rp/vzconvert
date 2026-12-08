@@ -92,6 +92,17 @@ import {
   verifySignedUploadSessionToken,
 } from './src/utils/r2MultipartAndStream';
 import { handleDocumentTranslateRequest } from './src/utils/serverTranslateHandler';
+import {
+  BLOCKED_MALICIOUS_INPUT_EXTENSIONS,
+  getSupportedInputFormatCatalog,
+  openGuardedRemoteUrlStream,
+  parseAndValidateUrlBatch,
+  resolveCloudProviderUrl,
+  validateConversionPairForUrl,
+  VZ_DESK_17_APP_SUBDOMAINS,
+} from './src/utils/remoteUrlIngestion';
+import { inspectVzOrZipArchive } from './src/utils/vzPackageEngine';
+import { getSupportedTargets } from './src/data/formats';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -1218,6 +1229,309 @@ async function startServer() {
       ...(initialTelemetry ? { queueTelemetry: initialTelemetry } : {}),
       ...(outputPreview ? { outputPreview } : {}),
     });
+  });
+
+  // ── Input Format Truth Table (`supportsInput: true`) & VZ Desk 17-App DLP Catalog ──
+  app.get('/api/v1/formats/input-truth-table', (_req, res) => {
+    const catalog = getSupportedInputFormatCatalog();
+    res.json({
+      ...catalog,
+      blockedMaliciousExtensions: Array.from(BLOCKED_MALICIOUS_INPUT_EXTENSIONS),
+      vzDeskSubdomains: VZ_DESK_17_APP_SUBDOMAINS,
+    });
+  });
+
+  // ── Zero-Client-Bandwidth Server-Side Multi-URL Conversion (`POST /api/v1/convert/from-url`) ──
+  app.post('/api/v1/convert/from-url', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`url_convert:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Batas permintaan konversi tautan sementara tercapai (rate limit).' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
+
+    const rawUrlsInput = Array.isArray(body.urls)
+      ? body.urls.map((u) => String(u || ''))
+      : typeof body.urls === 'string'
+        ? body.urls
+        : typeof body.url === 'string'
+          ? body.url
+          : '';
+    const existingQueueCount = Math.max(0, Math.floor(Number(body.existingQueueCount || 0)));
+
+    const batchValidation = parseAndValidateUrlBatch({
+      rawMultilineText: rawUrlsInput,
+      existingQueueCount,
+      isAuthenticated: session.isAuthenticated,
+      quotaPolicy: policy,
+      allowLocalDev: false,
+    });
+
+    if (!batchValidation.allowed) {
+      res.status(batchValidation.requestedUrlCount === 0 ? 400 : 413).json({
+        error: batchValidation.reasonId,
+        maxBatchAllowed: batchValidation.maxBatchAllowed,
+        existingQueueCount: batchValidation.existingQueueCount,
+        requestedUrlCount: batchValidation.requestedUrlCount,
+        remainingSlots: batchValidation.remainingSlots,
+      });
+      return;
+    }
+
+    const requestedTarget = body.targetFormat ? normalizeExtension(String(body.targetFormat)) : '';
+    const preferredSourceExt = body.preferredSourceExt
+      ? normalizeExtension(String(body.preferredSourceExt))
+      : null;
+    const ocrEnabled = Boolean(body.ocrEnabled);
+    const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+    const ocrLanguage: OcrLanguageCode | null = ocrEnabled
+      ? ALLOWED_OCR_LANGS.has(rawOcrLang)
+        ? rawOcrLang
+        : 'ind+eng'
+      : null;
+    const sourceAppRaw = String(req.headers['x-vz-source-app'] || body.sourceApp || 'portal') as EcosystemSourceApp;
+    const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
+
+    const results: Array<Record<string, unknown>> = [];
+    let acceptedCount = 0;
+    let rejectedCount = 0;
+
+    for (const entry of batchValidation.entries) {
+      const providerPreview = entry.resolved || resolveCloudProviderUrl(entry.rawUrl);
+      if (!entry.safety.valid) {
+        rejectedCount++;
+        results.push({
+          url: entry.rawUrl,
+          ok: false,
+          provider: providerPreview.provider,
+          providerLabel: providerPreview.providerLabel,
+          error: entry.safety.reasonId || 'Tautan URL tidak aman.',
+        });
+        continue;
+      }
+
+      if (entry.extensionCheck && !entry.extensionCheck.allowed) {
+        rejectedCount++;
+        results.push({
+          url: entry.rawUrl,
+          ok: false,
+          provider: providerPreview.provider,
+          providerLabel: providerPreview.providerLabel,
+          error: entry.extensionCheck.reasonId,
+        });
+        continue;
+      }
+
+      try {
+        const guarded = await openGuardedRemoteUrlStream({
+          rawUrl: entry.rawUrl,
+          isAuthenticated: session.isAuthenticated,
+          preferredSourceExt,
+          quotaPolicy: policy,
+          allowLocalDev: false,
+        });
+
+        const supportedTargets = getSupportedTargets(guarded.sourceExt);
+        const resolvedTargetExt =
+          requestedTarget && supportedTargets.includes(requestedTarget)
+            ? requestedTarget
+            : supportedTargets[0] || 'pdf';
+
+        const pairValidation = validateConversionPairForUrl(
+          guarded.sourceExt,
+          resolvedTargetExt
+        );
+        if (!pairValidation.forwardAllowed) {
+          try {
+            await guarded.stream.cancel();
+          } catch {
+            // ignore
+          }
+          throw new Error(
+            pairValidation.reasonId ||
+              `Konversi dari .${guarded.sourceExt.toUpperCase()} ke .${resolvedTargetExt.toUpperCase()} tidak didukung.`
+          );
+        }
+
+        // Drain through the quota & magic-byte guarded stream
+        const reader = guarded.stream.getReader();
+        let ingestedBytes = 0;
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) ingestedBytes += value.byteLength;
+        }
+
+        const id = `vzc_${crypto.randomBytes(5).toString('hex')}`;
+        const now = new Date().toISOString();
+        const expiresAt = new Date(Date.now() + TEMP_FILE_RETENTION_MS).toISOString();
+        const r2InputKey = buildSafeTempR2InputKey(id, guarded.fileName, guarded.sourceExt);
+        const r2OutputKey = buildSafeTempR2OutputKey(id, guarded.fileName, resolvedTargetExt);
+        const tier = resolveExecutionTier(guarded.sourceExt, resolvedTargetExt, ingestedBytes, ocrEnabled);
+        const poolKey = resolvePoolKeyForJob(tier, guarded.sourceExt);
+        const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
+
+        const job: ServerConversionJob = {
+          id,
+          sourceApp,
+          actorEmail: session.email,
+          inputFileName: guarded.fileName,
+          sourceFormat: guarded.sourceExt,
+          targetFormat: resolvedTargetExt,
+          inputBytes: ingestedBytes,
+          outputBytes: poolKey ? null : Math.max(256, Math.round(ingestedBytes * 0.85)),
+          executionTier: tier,
+          status: poolKey ? 'queued' : 'completed',
+          priorityTier,
+          poolKey,
+          assignedSlot: null,
+          ocrEnabled,
+          ocrLanguage,
+          r2InputKey,
+          r2OutputKey,
+          durationMs: poolKey ? null : 25,
+          notes: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus 3 jam`,
+          expiresAt,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        jobsStore.unshift(job);
+        if (jobsStore.length > 200) jobsStore.length = 200;
+
+        let queueTelemetry = undefined;
+        if (poolKey && job.status === 'queued') {
+          devPoolCoordinator.enqueueJob({
+            jobId: job.id,
+            poolKey,
+            priorityTier,
+            inputBytes: ingestedBytes,
+          });
+          pumpDevPool(poolKey);
+          queueTelemetry = devPoolCoordinator.getJobTelemetry(job.id, poolKey) ?? undefined;
+        }
+
+        acceptedCount++;
+        results.push({
+          url: entry.rawUrl,
+          ok: true,
+          provider: guarded.provider,
+          providerLabel: guarded.providerLabel,
+          fileName: guarded.fileName,
+          sourceFormat: guarded.sourceExt,
+          targetFormat: resolvedTargetExt,
+          inputBytes: ingestedBytes,
+          job,
+          ...(queueTelemetry ? { queueTelemetry } : {}),
+        });
+      } catch (err) {
+        rejectedCount++;
+        results.push({
+          url: entry.rawUrl,
+          ok: false,
+          provider: providerPreview.provider,
+          providerLabel: providerPreview.providerLabel,
+          error: err instanceof Error ? err.message : 'Gagal mengambil berkas dari tautan.',
+        });
+      }
+    }
+
+    const status = acceptedCount > 0 ? 202 : 400;
+    res.status(status).json({
+      acceptedCount,
+      rejectedCount,
+      maxBatchAllowed: batchValidation.maxBatchAllowed,
+      isAuthenticated: session.isAuthenticated,
+      results,
+    });
+  });
+
+  // ── Server-Side Guarded URL File Fetch & Inspection (`POST /api/v1/url/fetch-file`) ──
+  app.post('/api/v1/url/fetch-file', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`url_fetch:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Batas pengambilan tautan sementara tercapai (rate limit).' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawUrl = String(body.url || '').trim();
+    const mode = String(body.mode || 'raw');
+
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
+
+    try {
+      const guarded = await openGuardedRemoteUrlStream({
+        rawUrl,
+        isAuthenticated: session.isAuthenticated,
+        preferredSourceExt: body.preferredSourceExt ? String(body.preferredSourceExt) : null,
+        quotaPolicy: policy,
+        allowLocalDev: false,
+      });
+
+      if (mode === 'pdf_studio') {
+        const allowedPdfStudioExts = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
+        if (!allowedPdfStudioExts.has(guarded.sourceExt)) {
+          try {
+            await guarded.stream.cancel();
+          } catch {
+            // ignore
+          }
+          res.status(400).json({
+            error: `PDF Studio & OCR hanya menerima tautan berkas PDF atau gambar (.PDF, .PNG, .JPG, .WEBP), sedangkan tautan ini adalah .${guarded.sourceExt.toUpperCase()}.`,
+          });
+          return;
+        }
+      }
+
+      const reader = guarded.stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      }
+      const combined = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        combined.set(c, offset);
+        offset += c.byteLength;
+      }
+
+      if (mode === 'inspect_package') {
+        const inspection = await inspectVzOrZipArchive(guarded.fileName, combined);
+        res.json({
+          ok: true,
+          fileName: guarded.fileName,
+          sourceFormat: guarded.sourceExt,
+          provider: guarded.provider,
+          providerLabel: guarded.providerLabel,
+          inputBytes: total,
+          inspection,
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', guarded.spec.mimeType || 'application/octet-stream');
+      res.setHeader('X-VZ-File-Name', encodeURIComponent(guarded.fileName));
+      res.setHeader('X-VZ-Source-Ext', guarded.sourceExt);
+      res.setHeader('X-VZ-Provider-Label', encodeURIComponent(guarded.providerLabel));
+      res.send(Buffer.from(combined));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengambil berkas dari tautan.';
+      const status = msg.includes('privasi dokumen VZ Desk') ? 403 : 400;
+      res.status(status).json({ error: msg });
+    }
   });
 
   app.delete('/api/v1/convert/jobs/:id', async (req, res) => {

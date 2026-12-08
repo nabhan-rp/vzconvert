@@ -13,6 +13,7 @@ import {
   FileText,
   Image as ImageIcon,
   Layers,
+  Link2,
   Loader2,
   Package,
   Play,
@@ -47,6 +48,7 @@ import type {
 } from '../types/converter';
 import { LiveQueueStatusCard } from './LiveQueueStatusCard';
 import { FileAdvancedOptionsPanel } from './FileAdvancedOptionsPanel';
+import { UrlIngestPanel } from './UrlIngestPanel';
 import { getAdvancedOptionsCapabilities } from '../utils/advancedOptionsMatrix';
 import { resolvePoolKeyForJob } from '../utils/containerPoolScheduler';
 import { resolveQueueItemPublicLifecycle } from '../utils/r2MultipartAndStream';
@@ -67,6 +69,7 @@ interface ConverterWorkspaceProps {
   queue: ConversionQueueItem[];
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   onAddFiles: (files: FileList | File[]) => void;
+  onAddUrls?: (urls: string[]) => Promise<void>;
   onLoadSample: (kind: SampleFileKind) => Promise<void>;
   onUpdateTarget: (id: string, targetExt: string) => void;
   onUpdateOptions: (id: string, patch: Partial<ConversionOptions>) => void;
@@ -138,6 +141,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   queue,
   fileInputRef,
   onAddFiles,
+  onAddUrls,
   onLoadSample,
   onUpdateTarget,
   onUpdateOptions,
@@ -165,6 +169,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
 }) => {
   const t = COPY[lang];
   const [isDragging, setIsDragging] = useState(false);
+  const [showUrlPanel, setShowUrlPanel] = useState(false);
   const [loadingSample, setLoadingSample] = useState<SampleFileKind | null>(null);
   const [openOptionsId, setOpenOptionsId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<ConversionQueueItem | null>(null);
@@ -639,7 +644,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 })}
               </div>
 
-              <div className="mt-5">
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
@@ -648,8 +653,35 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                   <Upload className="w-4 h-4" />
                   <span>{t.dropzone.browseBtn}</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowUrlPanel((prev) => !prev)}
+                  className={`inline-flex items-center gap-2 h-10 px-4 rounded-lg border text-sm font-medium transition-colors cursor-pointer ${
+                    showUrlPanel
+                      ? 'border-[#2563EB] bg-blue-50 dark:bg-blue-500/15 text-[#2563EB] dark:text-blue-400'
+                      : 'border-slate-300 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:bg-slate-50 dark:hover:bg-[#1E2430] text-slate-800 dark:text-slate-100'
+                  }`}
+                >
+                  <Link2 className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                  <span>
+                    {lang === 'id' ? 'Konversi dari Tautan (URL)' : 'Convert from Link (URL)'}
+                  </span>
+                </button>
               </div>
             </div>
+
+            {showUrlPanel ? (
+              <UrlIngestPanel
+                lang={lang}
+                mode="converter_batch"
+                isAuthenticated={authUser.isAuthenticated}
+                existingQueueCount={queue.length}
+                targetFormat={preferredTargetExt}
+                onOpenAuthModal={onOpenAuthModal}
+                onSubmitBatchUrls={onAddUrls}
+                onClose={() => setShowUrlPanel(false)}
+              />
+            ) : null}
 
             {/* Active Quota Tier Bar (Guest ÷ 4 vs Galbay SSO) */}
             <div className="mt-6 pt-4 border-t border-slate-200 dark:border-[#232732] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">

@@ -77,20 +77,12 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
   const portalUrl = `https://${auth0Config.domain}`;
   const activeError = localError || authError;
 
-  const runRedirectWithTimeout = async (
+  const runRedirectFlow = async (
     kind: 'login' | 'signup',
     fn: () => Promise<void>
   ) => {
     setLocalError(null);
     setLoading(kind);
-    const guardTimer = window.setTimeout(() => {
-      setLoading((prev) => (prev === kind ? null : prev));
-      setLocalError(
-        isId
-          ? 'Pengalihan ke accounts.vz.gay memakan waktu terlalu lama. Periksa pemblokir pop-up/konten atau coba klik lagi.'
-          : 'Redirecting to accounts.vz.gay took too long. Check content blockers or try clicking again.'
-      );
-    }, 10000);
     try {
       await fn();
     } catch (err) {
@@ -102,17 +94,15 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
             : 'Failed to redirect to Galbay SSO.'
       );
       setLoading(null);
-    } finally {
-      window.clearTimeout(guardTimer);
     }
   };
 
   const handleAuth0Login = async () => {
-    await runRedirectWithTimeout('login', onLoginWithAuth0);
+    await runRedirectFlow('login', onLoginWithAuth0);
   };
 
   const handleAuth0Signup = async () => {
-    await runRedirectWithTimeout('signup', onSignupWithAuth0);
+    await runRedirectFlow('signup', onSignupWithAuth0);
   };
 
   const handlePreviewSignIn = async () => {

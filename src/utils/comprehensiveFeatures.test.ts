@@ -5,7 +5,9 @@ import JSZip from 'jszip';
 import {
   hasAuth0CallbackParams,
   initVzAuth0Client,
+  pruneStaleAuth0Transactions,
   resetAuth0InitForTest,
+  sanitizeSsoReturnTo,
   stripAuth0CallbackParamsFromUrl,
 } from './auth0Client';
 import {
@@ -237,6 +239,61 @@ describe('1. Galbay SSO (?code= stuck loop fix & URL scrubbing)', () => {
     assert.equal(res.isCallbackError, false);
     assert.equal(silentTokenCalled, false);
     assert.deepEqual(replaced, ['/']);
+  });
+
+  it('scrubs ?code=&state= synchronously on millisecond 0 BEFORE getClient/handleRedirectCallback resolves, passes fullCallbackUrl, and recovers active session on Invalid state', async () => {
+    const timeline: string[] = [];
+    let receivedCallbackUrl: string | undefined;
+
+    const res = await initVzAuth0Client({
+      getLocation: () => ({
+        pathname: '/',
+        search: '?code=cqU2NQ4hoVjQjElySQBYCMKxixTTmJg99i9ItGcN4UQzd&state=eVhJdVh4dC0xT3JaLkQuQk1BTC1URGFXTi1kS',
+        hash: '',
+        origin: 'https://convert.vz.gay',
+      }),
+      replaceUrl: (next) => {
+        timeline.push(`replaceUrl:${next}`);
+      },
+      getClient: async () => {
+        timeline.push('getClient');
+        return {
+          handleRedirectCallback: async (url?: string) => {
+            receivedCallbackUrl = url;
+            timeline.push('handleRedirectCallback');
+            throw new Error('Invalid state');
+          },
+          checkSession: async () => {
+            timeline.push('checkSessionRecovery');
+          },
+          isAuthenticated: async () => true,
+          getUser: async () => ({ email: 'recovered@vz.gay', name: 'Recovered User' }),
+          getTokenSilently: async () => 'recovered-jwt-token',
+        };
+      },
+    });
+
+    assert.equal(timeline[0], 'replaceUrl:/', 'URL must be scrubbed synchronously BEFORE getClient() or handleRedirectCallback()');
+    assert.equal(
+      receivedCallbackUrl,
+      'https://convert.vz.gay/?code=cqU2NQ4hoVjQjElySQBYCMKxixTTmJg99i9ItGcN4UQzd&state=eVhJdVh4dC0xT3JaLkQuQk1BTC1URGFXTi1kS'
+    );
+    assert.equal(res.isAuthenticated, true);
+    assert.equal(res.error, null);
+    assert.equal(res.isCallbackError, false);
+    assert.equal(res.accessToken, 'recovered-jwt-token');
+  });
+
+  it('sanitizes SSO returnTo paths against open redirects and prunes stale transaction keys', () => {
+    assert.equal(sanitizeSsoReturnTo('//evil.example/phish', 'https://convert.vz.gay'), '/');
+    assert.equal(sanitizeSsoReturnTo('https://evil.example/phish', 'https://convert.vz.gay'), '/');
+    assert.equal(sanitizeSsoReturnTo('javascript:alert(1)', 'https://convert.vz.gay'), '/');
+    assert.equal(sanitizeSsoReturnTo('/\\evil.example', 'https://convert.vz.gay'), '/');
+    assert.equal(
+      sanitizeSsoReturnTo('/pdf-studio?code=old&state=st&tab=ocr#top', 'https://convert.vz.gay'),
+      '/pdf-studio?tab=ocr#top'
+    );
+    assert.equal(typeof pruneStaleAuth0Transactions(), 'number');
   });
 });
 

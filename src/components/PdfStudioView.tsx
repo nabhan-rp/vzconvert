@@ -13,6 +13,7 @@ import {
   Languages,
   LayoutGrid,
   Layers,
+  Link2,
   Loader2,
   Lock,
   Maximize2,
@@ -25,6 +26,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { ConversionOptions, Language, OcrLanguageCode } from '../types/converter';
+import { UrlIngestPanel } from './UrlIngestPanel';
 import {
   createSampleFile,
   formatBytes,
@@ -104,6 +106,9 @@ interface PdfStudioViewProps {
   effectiveIsOffline?: boolean;
   isPwaInstalled?: boolean;
   onRequirePwaInstall?: () => void;
+  isAuthenticated?: boolean;
+  authBearerToken?: string | null;
+  onOpenAuthModal?: () => void;
 }
 
 interface StudioOutput {
@@ -129,10 +134,14 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
   effectiveIsOffline = false,
   isPwaInstalled = false,
   onRequirePwaInstall,
+  isAuthenticated = false,
+  authBearerToken = null,
+  onOpenAuthModal,
 }) => {
   const isId = lang === 'id';
   const [tab, setTab] = useState<StudioTab>('merge');
   const [files, setFiles] = useState<File[]>([]);
+  const [showUrlPanel, setShowUrlPanel] = useState(false);
   // Split / Reorder / Delete
   const [splitRange, setSplitRange] = useState('1');
   // Rotate, Watermark & Page Numbers
@@ -196,6 +205,44 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
     } catch {
       setMetaPageCount(null);
     }
+  };
+
+  const handleFetchFileFromUrl = async (rawUrl: string) => {
+    setError(null);
+    const res = await fetch('/api/v1/url/fetch-file', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+      },
+      body: JSON.stringify({ url: rawUrl, mode: 'pdf_studio' }),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        errBody.error ||
+          (isId
+            ? 'Gagal mengambil berkas dari tautan URL di sisi server.'
+            : 'Failed to pull file from remote URL on the server.')
+      );
+    }
+    const rawNameHeader = res.headers.get('X-VZ-File-Name');
+    const decodedName = rawNameHeader ? decodeURIComponent(rawNameHeader) : 'remote-document.pdf';
+    const blob = await res.blob();
+    const fetchedFile = new File([blob], decodedName, {
+      type: res.headers.get('Content-Type') || 'application/pdf',
+    });
+    const nextFiles =
+      tab === 'merge' || tab === 'images-to-pdf' || tab === 'compare'
+        ? [...files, fetchedFile]
+        : [fetchedFile];
+    setFiles(nextFiles);
+    setOutput(null);
+    if (tab === 'metadata') {
+      await loadMetadataFromFile(fetchedFile);
+    }
+    setShowUrlPanel(false);
   };
 
   const resetForTab = (next: StudioTab) => {
@@ -974,6 +1021,18 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setShowUrlPanel((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                showUrlPanel
+                  ? 'border-[#2563EB] bg-blue-50 dark:bg-blue-500/15 text-[#2563EB] dark:text-blue-400'
+                  : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
+              <span>{isId ? 'Ambil dari Tautan (URL)' : 'Pull from Link (URL)'}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleLoadSamplePdfs()}
               className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-[#2A303E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] cursor-pointer"
             >
@@ -1017,6 +1076,18 @@ export const PdfStudioView: React.FC<PdfStudioViewProps> = ({
             </button>
           ) : null}
         </div>
+
+        {showUrlPanel ? (
+          <UrlIngestPanel
+            lang={lang}
+            mode="pdf_studio"
+            isAuthenticated={isAuthenticated}
+            existingQueueCount={files.length}
+            onOpenAuthModal={onOpenAuthModal}
+            onSubmitSingleUrl={handleFetchFileFromUrl}
+            onClose={() => setShowUrlPanel(false)}
+          />
+        ) : null}
 
         {/* File List */}
         {files.length > 0 ? (

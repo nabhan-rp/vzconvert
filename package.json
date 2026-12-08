@@ -42,5 +42,9 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vite-plugin-pwa": "^2.0.0"
+  },
+  "overrides": {
+    "glob": "^15.0.2",
+    "minimatch": "^11.0.11"
   }
 }
