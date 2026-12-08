@@ -95,8 +95,11 @@ import { handleDocumentTranslateRequest } from './src/utils/serverTranslateHandl
 import {
   BLOCKED_MALICIOUS_INPUT_EXTENSIONS,
   getSupportedInputFormatCatalog,
+  normalizeUrlConversionItems,
   openGuardedRemoteUrlStream,
   parseAndValidateUrlBatch,
+  pickSmartDefaultTarget,
+  probeRemoteUrlMetadata,
   resolveCloudProviderUrl,
   validateConversionPairForUrl,
   VZ_DESK_17_APP_SUBDOMAINS,
@@ -1241,6 +1244,59 @@ async function startServer() {
     });
   });
 
+  // ── Lightweight Server-Side URL Metadata Probe (`POST /api/v1/url/probe`) ──
+  // Resolves filename, real extension, byte size, and VZ Desk 4-matrix DLP without downloading the full file body.
+  app.post('/api/v1/url/probe', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`url_probe:${clientIp}`, 60, 60_000)) {
+      res.status(429).json({ error: 'Batas pemeriksaan metadata tautan sementara tercapai (rate limit).' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const actor = await resolveRequestActor(req);
+    const session = actor.user;
+    const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
+    const rawUrls = Array.isArray(body.urls)
+      ? body.urls.map((u) => String(u || '').trim()).filter(Boolean)
+      : typeof body.url === 'string' && body.url.trim()
+        ? [body.url.trim()]
+        : [];
+
+    const maxAllowed = session.isAuthenticated ? policy.maxBatchFilesSso : policy.maxBatchFilesGuest;
+    const cappedUrls = rawUrls.slice(0, maxAllowed);
+    if (cappedUrls.length === 0) {
+      res.status(400).json({ error: 'Daftar tautan URL tidak boleh kosong.' });
+      return;
+    }
+
+    const concurrency = 5;
+    const probeResults: Array<Awaited<ReturnType<typeof probeRemoteUrlMetadata>>> = new Array(cappedUrls.length);
+    let cursor = 0;
+
+    const runWorker = async () => {
+      while (cursor < cappedUrls.length) {
+        const idx = cursor++;
+        probeResults[idx] = await probeRemoteUrlMetadata({
+          rawUrl: cappedUrls[idx],
+          isAuthenticated: session.isAuthenticated,
+          quotaPolicy: policy,
+          allowLocalDev: false,
+        });
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, cappedUrls.length) }, () => runWorker())
+    );
+
+    res.json({
+      isAuthenticated: session.isAuthenticated,
+      maxBatchAllowed: maxAllowed,
+      results: probeResults,
+    });
+  });
+
   // ── Zero-Client-Bandwidth Server-Side Multi-URL Conversion (`POST /api/v1/convert/from-url`) ──
   app.post('/api/v1/convert/from-url', async (req, res) => {
     const clientIp = req.ip || 'local';
@@ -1254,17 +1310,11 @@ async function startServer() {
     const session = actor.user;
     const policy = resolveQuotaPolicy(process.env as Record<string, string | undefined>);
 
-    const rawUrlsInput = Array.isArray(body.urls)
-      ? body.urls.map((u) => String(u || ''))
-      : typeof body.urls === 'string'
-        ? body.urls
-        : typeof body.url === 'string'
-          ? body.url
-          : '';
+    const { urls: normalizedUrls, perUrlSpec } = normalizeUrlConversionItems(body);
     const existingQueueCount = Math.max(0, Math.floor(Number(body.existingQueueCount || 0)));
 
     const batchValidation = parseAndValidateUrlBatch({
-      rawMultilineText: rawUrlsInput,
+      rawMultilineText: normalizedUrls,
       existingQueueCount,
       isAuthenticated: session.isAuthenticated,
       quotaPolicy: policy,
@@ -1282,17 +1332,8 @@ async function startServer() {
       return;
     }
 
-    const requestedTarget = body.targetFormat ? normalizeExtension(String(body.targetFormat)) : '';
-    const preferredSourceExt = body.preferredSourceExt
-      ? normalizeExtension(String(body.preferredSourceExt))
-      : null;
-    const ocrEnabled = Boolean(body.ocrEnabled);
-    const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
-    const ocrLanguage: OcrLanguageCode | null = ocrEnabled
-      ? ALLOWED_OCR_LANGS.has(rawOcrLang)
-        ? rawOcrLang
-        : 'ind+eng'
-      : null;
+    const globalOcrEnabled = Boolean(body.ocrEnabled);
+    const globalOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
     const sourceAppRaw = String(req.headers['x-vz-source-app'] || body.sourceApp || 'portal') as EcosystemSourceApp;
     const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
 
@@ -1302,6 +1343,18 @@ async function startServer() {
 
     for (const entry of batchValidation.entries) {
       const providerPreview = entry.resolved || resolveCloudProviderUrl(entry.rawUrl);
+      const itemSpec = perUrlSpec.get(entry.rawUrl);
+      const itemOptions = itemSpec?.options || (body.options && typeof body.options === 'object' ? (body.options as Record<string, unknown>) : undefined);
+      const itemRequestedTarget = itemSpec?.targetFormat || '';
+      const itemPreferredSource = itemSpec?.preferredSourceExt || null;
+      const itemOcrEnabled = Boolean(itemOptions?.ocrEnabled ?? globalOcrEnabled);
+      const rawItemOcrLang = String(itemOptions?.ocrLanguage || globalOcrLang || 'ind+eng') as OcrLanguageCode;
+      const itemOcrLanguage: OcrLanguageCode | null = itemOcrEnabled
+        ? ALLOWED_OCR_LANGS.has(rawItemOcrLang)
+          ? rawItemOcrLang
+          : 'ind+eng'
+        : null;
+
       if (!entry.safety.valid) {
         rejectedCount++;
         results.push({
@@ -1330,16 +1383,16 @@ async function startServer() {
         const guarded = await openGuardedRemoteUrlStream({
           rawUrl: entry.rawUrl,
           isAuthenticated: session.isAuthenticated,
-          preferredSourceExt,
+          preferredSourceExt: itemPreferredSource,
           quotaPolicy: policy,
           allowLocalDev: false,
         });
 
         const supportedTargets = getSupportedTargets(guarded.sourceExt);
         const resolvedTargetExt =
-          requestedTarget && supportedTargets.includes(requestedTarget)
-            ? requestedTarget
-            : supportedTargets[0] || 'pdf';
+          itemRequestedTarget && supportedTargets.includes(itemRequestedTarget)
+            ? itemRequestedTarget
+            : pickSmartDefaultTarget(guarded.sourceExt);
 
         const pairValidation = validateConversionPairForUrl(
           guarded.sourceExt,
@@ -1371,7 +1424,7 @@ async function startServer() {
         const expiresAt = new Date(Date.now() + TEMP_FILE_RETENTION_MS).toISOString();
         const r2InputKey = buildSafeTempR2InputKey(id, guarded.fileName, guarded.sourceExt);
         const r2OutputKey = buildSafeTempR2OutputKey(id, guarded.fileName, resolvedTargetExt);
-        const tier = resolveExecutionTier(guarded.sourceExt, resolvedTargetExt, ingestedBytes, ocrEnabled);
+        const tier = resolveExecutionTier(guarded.sourceExt, resolvedTargetExt, ingestedBytes, itemOcrEnabled);
         const poolKey = resolvePoolKeyForJob(tier, guarded.sourceExt);
         const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
 
@@ -1389,8 +1442,8 @@ async function startServer() {
           priorityTier,
           poolKey,
           assignedSlot: null,
-          ocrEnabled,
-          ocrLanguage,
+          ocrEnabled: itemOcrEnabled,
+          ocrLanguage: itemOcrLanguage,
           r2InputKey,
           r2OutputKey,
           durationMs: poolKey ? null : 25,

@@ -48,7 +48,7 @@ import type {
 } from '../types/converter';
 import { LiveQueueStatusCard } from './LiveQueueStatusCard';
 import { FileAdvancedOptionsPanel } from './FileAdvancedOptionsPanel';
-import { UrlIngestPanel } from './UrlIngestPanel';
+import { UrlIngestPanel, type QueuedRemoteUrlDraft } from './UrlIngestPanel';
 import { getAdvancedOptionsCapabilities } from '../utils/advancedOptionsMatrix';
 import { resolvePoolKeyForJob } from '../utils/containerPoolScheduler';
 import { resolveQueueItemPublicLifecycle } from '../utils/r2MultipartAndStream';
@@ -69,7 +69,9 @@ interface ConverterWorkspaceProps {
   queue: ConversionQueueItem[];
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   onAddFiles: (files: FileList | File[]) => void;
-  onAddUrls?: (urls: string[]) => Promise<void>;
+  onQueueRemoteUrls?: (items: QueuedRemoteUrlDraft[]) => void;
+  onConvertUrlsNow?: (items: QueuedRemoteUrlDraft[]) => Promise<void>;
+  authBearerToken?: string | null;
   onLoadSample: (kind: SampleFileKind) => Promise<void>;
   onUpdateTarget: (id: string, targetExt: string) => void;
   onUpdateOptions: (id: string, patch: Partial<ConversionOptions>) => void;
@@ -141,7 +143,9 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   queue,
   fileInputRef,
   onAddFiles,
-  onAddUrls,
+  onQueueRemoteUrls,
+  onConvertUrlsNow,
+  authBearerToken,
   onLoadSample,
   onUpdateTarget,
   onUpdateOptions,
@@ -675,10 +679,12 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 lang={lang}
                 mode="converter_batch"
                 isAuthenticated={authUser.isAuthenticated}
+                authBearerToken={authBearerToken}
                 existingQueueCount={queue.length}
                 targetFormat={preferredTargetExt}
                 onOpenAuthModal={onOpenAuthModal}
-                onSubmitBatchUrls={onAddUrls}
+                onQueueBatchUrls={onQueueRemoteUrls}
+                onConvertBatchUrlsNow={onConvertUrlsNow}
                 onClose={() => setShowUrlPanel(false)}
               />
             ) : null}
@@ -943,13 +949,15 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
               const groupedTargets = getGroupedSupportedTargets(item.sourceExt);
               const ocrEligible = supportsOcrForFormat(item.sourceExt);
               const ocrOn = Boolean(item.options.ocrEnabled);
+              const effectiveItemBytes = item.remoteProbedSizeBytes ?? item.file.size;
               const liveTier = resolveExecutionTier(
                 item.sourceExt,
                 item.targetExt,
-                item.file.size,
+                effectiveItemBytes,
                 ocrOn
               );
               const isCloudOnly =
+                Boolean(item.remoteSourceUrl) ||
                 liveTier === 'azure_media_worker' ||
                 liveTier === 'cf_container' ||
                 liveTier === 'cf_niche_container';
@@ -979,7 +987,13 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       />
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-medium text-sm text-slate-900 dark:text-slate-100 truncate">
+                          {item.remoteSourceUrl ? (
+                            <Link2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                          ) : null}
+                          <span
+                            title={item.remoteSourceUrl || item.file.name}
+                            className="font-medium text-sm text-slate-900 dark:text-slate-100 truncate"
+                          >
                             {item.file.name}
                           </span>
                         </div>
@@ -989,8 +1003,20 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                         </span>
                         <span>·</span>
                         <span>
-                          {formatBytes(item.file.size)} / {itemMaxMb} MB
+                          {item.remoteSourceUrl && item.remoteProbedSizeBytes == null
+                            ? lang === 'id'
+                              ? `Tautan Server-ke-R2 (Maks ${itemMaxMb} MB)`
+                              : `Server-to-R2 Link (Max ${itemMaxMb} MB)`
+                            : `${formatBytes(effectiveItemBytes)} / ${itemMaxMb} MB`}
                         </span>
+                        {item.remoteSourceUrl ? (
+                          <>
+                            <span>·</span>
+                            <span className="font-sans text-[#2563EB] dark:text-blue-400">
+                              {item.remoteProviderLabel || 'URL'} · 0 B {lang === 'id' ? 'Kuota Klien' : 'Client Quota'}
+                            </span>
+                          </>
+                        ) : null}
                         <span>·</span>
                         <span
                           className={`font-sans font-medium ${

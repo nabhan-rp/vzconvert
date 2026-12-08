@@ -120,8 +120,11 @@ import {
 import {
   BLOCKED_MALICIOUS_INPUT_EXTENSIONS,
   getSupportedInputFormatCatalog,
+  normalizeUrlConversionItems,
   openGuardedRemoteUrlStream,
   parseAndValidateUrlBatch,
+  pickSmartDefaultTarget,
+  probeRemoteUrlMetadata,
   resolveCloudProviderUrl,
   validateConversionPairForUrl,
   VZ_DESK_17_APP_SUBDOMAINS,
@@ -2274,6 +2277,94 @@ async function handleWorkerFetch(
       );
     }
 
+    // ── Lightweight Server-Side URL Metadata Probe (`POST /api/v1/url/probe`) ──
+    if (url.pathname === '/api/v1/url/probe' && request.method === 'POST') {
+      const allowedRate = await checkKvRateLimit(
+        env.CONVERT_KV,
+        `url_probe:${getClientIp(request)}`,
+        60,
+        60
+      );
+      if (!allowedRate) {
+        return jsonResponse(
+          { error: 'Batas pemeriksaan metadata tautan sementara tercapai (rate limit).' },
+          429,
+          origin
+        );
+      }
+
+      const parsed = await readJsonBody<Record<string, unknown>>(request, MAX_JSON_BODY_BYTES);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const body = parsed.data;
+
+      const adminCheck = await verifyAdminAccess({
+        authHeader: request.headers.get('Authorization'),
+        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
+        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        authOptions: {
+          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
+          auth0Audience: env.AUTH0_AUDIENCE,
+          adminEmails: env.ADMIN_EMAILS,
+          allowLocalDevFallback: false,
+        },
+      });
+      const session = adminCheck.user;
+      const policy = resolveQuotaPolicy({
+        MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
+        MAX_MB_OFFICE_SSO: env.MAX_MB_OFFICE_SSO,
+        MAX_MB_ARCHIVE_SSO: env.MAX_MB_ARCHIVE_SSO,
+        MAX_MB_MEDIA_SSO: env.MAX_MB_MEDIA_SSO,
+        GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
+      });
+
+      const rawUrls = Array.isArray(body.urls)
+        ? body.urls.map((u) => String(u || '').trim()).filter(Boolean)
+        : typeof body.url === 'string' && body.url.trim()
+          ? [body.url.trim()]
+          : [];
+      const maxAllowed = session.isAuthenticated
+        ? policy.maxBatchFilesSso
+        : policy.maxBatchFilesGuest;
+      const cappedUrls = rawUrls.slice(0, maxAllowed);
+      if (cappedUrls.length === 0) {
+        return jsonResponse({ error: 'Daftar tautan URL tidak boleh kosong.' }, 400, origin);
+      }
+
+      const concurrency = 5;
+      const probeResults: Array<Awaited<ReturnType<typeof probeRemoteUrlMetadata>>> = new Array(
+        cappedUrls.length
+      );
+      let cursor = 0;
+
+      const runWorker = async () => {
+        while (cursor < cappedUrls.length) {
+          const idx = cursor++;
+          probeResults[idx] = await probeRemoteUrlMetadata({
+            rawUrl: cappedUrls[idx],
+            isAuthenticated: session.isAuthenticated,
+            quotaPolicy: policy,
+            allowLocalDev: false,
+          });
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, cappedUrls.length) }, () => runWorker())
+      );
+
+      return jsonResponse(
+        {
+          isAuthenticated: session.isAuthenticated,
+          maxBatchAllowed: maxAllowed,
+          results: probeResults,
+        },
+        200,
+        origin
+      );
+    }
+
     // ── Zero-Client-Bandwidth Server-Side Multi-URL Conversion (`POST /api/v1/convert/from-url`) ──
     if (url.pathname === '/api/v1/convert/from-url' && request.method === 'POST') {
       const allowedRate = await checkKvRateLimit(
@@ -2317,17 +2408,11 @@ async function handleWorkerFetch(
         GUEST_QUOTA_DIVISOR: env.GUEST_QUOTA_DIVISOR,
       });
 
-      const rawUrlsInput = Array.isArray(body.urls)
-        ? body.urls.map((u) => String(u || ''))
-        : typeof body.urls === 'string'
-          ? body.urls
-          : typeof body.url === 'string'
-            ? body.url
-            : '';
+      const { urls: normalizedUrls, perUrlSpec } = normalizeUrlConversionItems(body);
       const existingQueueCount = Math.max(0, Math.floor(Number(body.existingQueueCount || 0)));
 
       const batchValidation = parseAndValidateUrlBatch({
-        rawMultilineText: rawUrlsInput,
+        rawMultilineText: normalizedUrls,
         existingQueueCount,
         isAuthenticated: session.isAuthenticated,
         quotaPolicy: policy,
@@ -2348,20 +2433,9 @@ async function handleWorkerFetch(
         );
       }
 
-      const requestedTarget = body.targetFormat
-        ? normalizeExtension(String(body.targetFormat))
-        : '';
-      const preferredSourceExt = body.preferredSourceExt
-        ? normalizeExtension(String(body.preferredSourceExt))
-        : null;
-      const ocrEnabled = Boolean(body.ocrEnabled);
-      const rawOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
-      const ocrLanguage: OcrLanguageCode | null = ocrEnabled
-        ? ALLOWED_OCR_LANGS.has(rawOcrLang)
-          ? rawOcrLang
-          : 'ind+eng'
-        : null;
-      const sanitizedOptions = sanitizeConversionOptions(body.options);
+      const globalOcrEnabled = Boolean(body.ocrEnabled);
+      const globalOcrLang = String(body.ocrLanguage || 'ind+eng') as OcrLanguageCode;
+      const globalSanitizedOptions = sanitizeConversionOptions(body.options);
       const sourceAppRaw = String(
         request.headers.get('X-VZ-Source-App') || body.sourceApp || 'portal'
       ) as EcosystemSourceApp;
@@ -2379,6 +2453,24 @@ async function handleWorkerFetch(
 
       for (const entry of batchValidation.entries) {
         const providerPreview = entry.resolved || resolveCloudProviderUrl(entry.rawUrl);
+        const itemSpec = perUrlSpec.get(entry.rawUrl);
+        const itemSanitizedOptions = itemSpec?.options
+          ? sanitizeConversionOptions(itemSpec.options)
+          : globalSanitizedOptions;
+        const itemRequestedTarget = itemSpec?.targetFormat || '';
+        const itemPreferredSource = itemSpec?.preferredSourceExt || null;
+        const itemOcrEnabled = Boolean(
+          itemSpec?.options?.ocrEnabled ?? globalOcrEnabled
+        );
+        const rawItemOcrLang = String(
+          itemSpec?.options?.ocrLanguage || globalOcrLang || 'ind+eng'
+        ) as OcrLanguageCode;
+        const itemOcrLanguage: OcrLanguageCode | null = itemOcrEnabled
+          ? ALLOWED_OCR_LANGS.has(rawItemOcrLang)
+            ? rawItemOcrLang
+            : 'ind+eng'
+          : null;
+
         if (!entry.safety.valid) {
           rejectedCount++;
           results.push({
@@ -2407,16 +2499,16 @@ async function handleWorkerFetch(
           const guarded = await openGuardedRemoteUrlStream({
             rawUrl: entry.rawUrl,
             isAuthenticated: session.isAuthenticated,
-            preferredSourceExt,
+            preferredSourceExt: itemPreferredSource,
             quotaPolicy: policy,
             allowLocalDev: false,
           });
 
           const supportedTargets = getSupportedTargets(guarded.sourceExt);
           const resolvedTargetExt =
-            requestedTarget && supportedTargets.includes(requestedTarget)
-              ? requestedTarget
-              : supportedTargets[0] || 'pdf';
+            itemRequestedTarget && supportedTargets.includes(itemRequestedTarget)
+              ? itemRequestedTarget
+              : pickSmartDefaultTarget(guarded.sourceExt);
 
           const pairValidation = validateConversionPairForUrl(
             guarded.sourceExt,
@@ -2478,10 +2570,10 @@ async function handleWorkerFetch(
             sourceFormat: guarded.sourceExt,
             targetFormat: resolvedTargetExt,
             inputBytes: ingestedBytes,
-            ocrEnabled,
-            ocrLanguage,
+            ocrEnabled: itemOcrEnabled,
+            ocrLanguage: itemOcrLanguage,
             r2InputKey: env.CONVERT_TEMP_R2 ? confinedInputKey : null,
-            options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
+            options: Object.keys(itemSanitizedOptions).length > 0 ? itemSanitizedOptions : undefined,
             notesPrefix: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus ${Math.round(retentionSeconds / 3600)} jam`,
           });
 

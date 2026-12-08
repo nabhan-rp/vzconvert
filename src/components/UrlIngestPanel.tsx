@@ -1,48 +1,118 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
   Globe,
   Link2,
+  ListPlus,
   Loader2,
+  Play,
+  RefreshCw,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { Language } from '../types/converter';
+import {
+  ALL_FORMATS,
+  FORMAT_CATEGORIES,
+  getGroupedSupportedTargets,
+  getSupportedTargets,
+} from '../data/formats';
+import type { FormatCategory, Language } from '../types/converter';
+import { formatBytes } from '../utils/browserMediaEngine';
+import { resolveQuotaPolicy } from '../utils/quotaConfig';
 import {
   parseAndValidateUrlBatch,
+  pickSmartDefaultTarget,
   type ParsedBatchUrlEntry,
+  type RemoteUrlProbeResult,
 } from '../utils/remoteUrlIngestion';
-import { resolveQuotaPolicy } from '../utils/quotaConfig';
+
+export interface QueuedRemoteUrlDraft {
+  url: string;
+  fileName: string;
+  sourceExt: string;
+  targetExt: string;
+  provider: string;
+  providerLabel: string;
+  sizeBytes: number | null;
+}
 
 export interface UrlIngestPanelProps {
   lang: Language;
   mode: 'converter_batch' | 'pdf_studio' | 'vz_package';
   isAuthenticated: boolean;
+  authBearerToken?: string | null;
   existingQueueCount?: number;
   targetFormat?: string;
   onOpenAuthModal?: () => void;
+  onQueueBatchUrls?: (items: QueuedRemoteUrlDraft[]) => void;
+  onConvertBatchUrlsNow?: (items: QueuedRemoteUrlDraft[]) => Promise<void>;
   onSubmitBatchUrls?: (urls: string[]) => Promise<void>;
   onSubmitSingleUrl?: (url: string) => Promise<void>;
   onClose?: () => void;
 }
 
+const UNIVERSAL_FALLBACK_TARGETS = [
+  'pdf',
+  'docx',
+  'txt',
+  'md',
+  'webp',
+  'png',
+  'jpg',
+  'svg',
+  'xlsx',
+  'csv',
+  'json',
+  'pptx',
+  'epub',
+  'mp4',
+  'webm',
+  'mp3',
+  'wav',
+  'zip',
+  '7z',
+];
+
+const SUPPORTED_INPUTS_BY_CATEGORY: Array<{ category: FormatCategory; extensions: string[] }> =
+  FORMAT_CATEGORIES.map((cat) => ({
+    category: cat.id,
+    extensions: ALL_FORMATS.filter((f) => f.supportsInput && f.category === cat.id).map(
+      (f) => f.ext
+    ),
+  })).filter((g) => g.extensions.length > 0);
+
 export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
   lang,
   mode,
   isAuthenticated,
+  authBearerToken,
   existingQueueCount = 0,
-  targetFormat = 'pdf',
+  targetFormat,
   onOpenAuthModal,
+  onQueueBatchUrls,
+  onConvertBatchUrlsNow,
   onSubmitBatchUrls,
   onSubmitSingleUrl,
   onClose,
 }) => {
   const isId = lang === 'id';
   const [rawText, setRawText] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingMode, setSubmittingMode] = useState<'queue' | 'convert' | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
+
+  // Server-side auto-probe cache keyed by normalized rawUrl
+  const [probeMap, setProbeMap] = useState<Record<string, RemoteUrlProbeResult>>({});
+  const [probingUrls, setProbingUrls] = useState<Record<string, boolean>>({});
+  const [probeNonce, setProbeNonce] = useState(0);
+  const probeAbortRef = useRef<AbortController | null>(null);
+
+  // Per-URL user-selected source override & target format
+  const [perUrlSourceOverride, setPerUrlSourceOverride] = useState<Record<string, string>>({});
+  const [perUrlTargetExt, setPerUrlTargetExt] = useState<Record<string, string>>({});
+  const [bulkTargetChoice, setBulkTargetChoice] = useState<string>('');
 
   const quotaPolicy = useMemo(() => resolveQuotaPolicy(), []);
   const batchCheck = useMemo(
@@ -56,24 +126,248 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
     [rawText, existingQueueCount, mode, isAuthenticated, quotaPolicy]
   );
 
-  const validEntries = useMemo(
+  const getCategoryLabel = (catId: FormatCategory): string => {
+    const found = FORMAT_CATEGORIES.find((c) => c.id === catId);
+    return found ? found.label[lang] : catId.toUpperCase();
+  };
+
+  // URLs eligible for automatic server-side metadata probing
+  const probeableUrlList = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const entry of batchCheck.entries) {
+      if (!entry.safety.valid) continue;
+      if (entry.extensionCheck && !entry.extensionCheck.allowed) continue;
+      if (!seen.has(entry.rawUrl)) {
+        seen.add(entry.rawUrl);
+        list.push(entry.rawUrl);
+      }
+    }
+    return list;
+  }, [batchCheck.entries]);
+
+  const probeableKey = probeableUrlList.join('\n');
+
+  // Debounced auto-probe whenever pasted URLs change (or user clicks Re-probe)
+  useEffect(() => {
+    if (probeableUrlList.length === 0) return;
+
+    const urlsToProbe =
+      probeNonce > 0
+        ? probeableUrlList
+        : probeableUrlList.filter((u) => !probeMap[u]);
+
+    if (urlsToProbe.length === 0) return;
+
+    const timer = setTimeout(async () => {
+      if (probeAbortRef.current) {
+        probeAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      probeAbortRef.current = controller;
+
+      setProbingUrls((prev) => {
+        const next = { ...prev };
+        for (const u of urlsToProbe) next[u] = true;
+        return next;
+      });
+
+      try {
+        const res = await fetch('/api/v1/url/probe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
+          body: JSON.stringify({ urls: urlsToProbe }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          results?: RemoteUrlProbeResult[];
+        };
+        if (!Array.isArray(data.results)) return;
+
+        setProbeMap((prev) => {
+          const next = { ...prev };
+          for (const item of data.results || []) {
+            if (item?.url) {
+              next[item.url] = item;
+            }
+          }
+          return next;
+        });
+
+        // Initialize smart per-link target formats for newly probed links (only if user hasn't picked one yet)
+        setPerUrlTargetExt((prev) => {
+          const next = { ...prev };
+          for (const item of data.results || []) {
+            if (!item?.url || !item.ok || !item.sourceExt) continue;
+            const current = next[item.url];
+            const validTargets =
+              item.supportedTargets.length > 0
+                ? item.supportedTargets
+                : getSupportedTargets(item.sourceExt);
+            if (!current || !validTargets.includes(current)) {
+              next[item.url] =
+                item.defaultTargetExt || pickSmartDefaultTarget(item.sourceExt, targetFormat);
+            }
+          }
+          return next;
+        });
+      } catch {
+        // Ignore abort / transient probe failures; user can still select formats manually
+      } finally {
+        setProbingUrls((prev) => {
+          const next = { ...prev };
+          for (const u of urlsToProbe) delete next[u];
+          return next;
+        });
+      }
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [probeableKey, probeNonce, authBearerToken]);
+
+  // Resolve effective sourceExt, fileName, and targetExt for a given parsed entry
+  const resolveEntryConfig = (entry: ParsedBatchUrlEntry) => {
+    const probed = probeMap[entry.rawUrl];
+    const isProbing = Boolean(probingUrls[entry.rawUrl]);
+    const userSource = perUrlSourceOverride[entry.rawUrl];
+    const detectedSource =
+      userSource ||
+      (probed?.ok && probed.sourceExt ? probed.sourceExt : null) ||
+      entry.resolved?.inferredExtension ||
+      null;
+
+    const effectiveSourceExt = detectedSource || '';
+    const groupedTargets = effectiveSourceExt
+      ? getGroupedSupportedTargets(effectiveSourceExt)
+      : [];
+    const flatTargets = effectiveSourceExt
+      ? getSupportedTargets(effectiveSourceExt)
+      : UNIVERSAL_FALLBACK_TARGETS;
+
+    const userTarget = perUrlTargetExt[entry.rawUrl];
+    const defaultTarget = effectiveSourceExt
+      ? pickSmartDefaultTarget(effectiveSourceExt, targetFormat)
+      : targetFormat && UNIVERSAL_FALLBACK_TARGETS.includes(targetFormat)
+        ? targetFormat
+        : 'pdf';
+    const effectiveTargetExt =
+      userTarget && flatTargets.includes(userTarget) ? userTarget : defaultTarget;
+
+    const inferredFallbackName = (() => {
+      if (probed?.fileName) return probed.fileName;
+      if (entry.resolved?.inferredFileName) return entry.resolved.inferredFileName;
+      try {
+        const u = new URL(entry.rawUrl);
+        const hash = u.searchParams.get('f') || u.searchParams.get('id');
+        const stem = hash
+          ? `${entry.resolved?.provider || 'link'}-${hash}`
+          : u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+        return effectiveSourceExt ? `${stem}.${effectiveSourceExt}` : stem;
+      } catch {
+        return effectiveSourceExt ? `remote-file.${effectiveSourceExt}` : 'remote-file';
+      }
+    })();
+
+    const probeBlockedHard = Boolean(
+      probed &&
+        !probed.ok &&
+        probed.probedVia !== 'error'
+    );
+    const probeWarningOnly = Boolean(
+      probed && !probed.ok && probed.probedVia === 'error'
+    );
+
+    const isInvalid =
+      !entry.safety.valid ||
+      Boolean(entry.extensionCheck && !entry.extensionCheck.allowed) ||
+      probeBlockedHard;
+
+    return {
+      probed,
+      isProbing,
+      effectiveSourceExt,
+      groupedTargets,
+      flatTargets,
+      effectiveTargetExt,
+      fileName: inferredFallbackName,
+      sizeBytes: probed?.sizeBytes ?? null,
+      provider: probed?.provider || entry.resolved?.provider || 'direct_http',
+      providerLabel: probed?.providerLabel || entry.resolved?.providerLabel || 'URL',
+      probeBlockedHard,
+      probeWarningOnly,
+      isInvalid,
+    };
+  };
+
+  const resolvedRows = useMemo(
     () =>
-      batchCheck.entries.filter(
-        (e) => e.safety.valid && (!e.extensionCheck || e.extensionCheck.allowed)
-      ),
-    [batchCheck.entries]
+      batchCheck.entries.map((entry) => ({
+        entry,
+        config: resolveEntryConfig(entry),
+      })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [batchCheck.entries, probeMap, probingUrls, perUrlSourceOverride, perUrlTargetExt, targetFormat]
   );
 
-  const invalidEntries = useMemo(
-    () =>
-      batchCheck.entries.filter(
-        (e) => !e.safety.valid || (e.extensionCheck && !e.extensionCheck.allowed)
-      ),
-    [batchCheck.entries]
+  const validRows = useMemo(
+    () => resolvedRows.filter((r) => !r.config.isInvalid),
+    [resolvedRows]
+  );
+  const invalidRows = useMemo(
+    () => resolvedRows.filter((r) => r.config.isInvalid),
+    [resolvedRows]
+  );
+  const anyProbing = useMemo(
+    () => Object.keys(probingUrls).length > 0,
+    [probingUrls]
   );
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // Common target formats available across valid links for the optional "Setel Semua ke:" helper
+  const bulkTargetOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of validRows) {
+      for (const ext of row.config.flatTargets) {
+        counts.set(ext, (counts.get(ext) || 0) + 1);
+      }
+    }
+    return UNIVERSAL_FALLBACK_TARGETS.filter((ext) => (counts.get(ext) || 0) > 0);
+  }, [validRows]);
+
+  const handleApplyBulkTarget = (nextTarget: string) => {
+    setBulkTargetChoice(nextTarget);
+    if (!nextTarget) return;
+    setPerUrlTargetExt((prev) => {
+      const next = { ...prev };
+      for (const row of validRows) {
+        if (row.config.flatTargets.includes(nextTarget)) {
+          next[row.entry.rawUrl] = nextTarget;
+        }
+      }
+      return next;
+    });
+  };
+
+  const buildDraftItems = (): QueuedRemoteUrlDraft[] =>
+    validRows.map(({ entry, config }) => ({
+      url: entry.rawUrl,
+      fileName: config.fileName,
+      sourceExt: config.effectiveSourceExt || 'pdf',
+      targetExt: config.effectiveTargetExt,
+      provider: config.provider,
+      providerLabel: config.providerLabel,
+      sizeBytes: config.sizeBytes,
+    }));
+
+  const validateBeforeAction = (): boolean => {
     setLocalError(null);
     setLocalSuccess(null);
 
@@ -83,7 +377,7 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
           ? 'Tempelkan minimal 1 tautan URL berkas terlebih dahulu.'
           : 'Please paste at least 1 file URL first.'
       );
-      return;
+      return false;
     }
 
     if (!batchCheck.allowed) {
@@ -91,34 +385,73 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
         (isId ? batchCheck.reasonId : batchCheck.reasonEn) ||
           (isId ? 'Melebihi batas kuota URL.' : 'URL quota limit exceeded.')
       );
-      return;
+      return false;
     }
 
-    if (validEntries.length === 0) {
-      const firstErr = invalidEntries[0];
+    if (validRows.length === 0) {
+      const firstErr = invalidRows[0];
       setLocalError(
-        firstErr?.extensionCheck?.reasonId ||
-          firstErr?.safety.reasonId ||
+        firstErr?.config.probed?.error ||
+          firstErr?.entry.extensionCheck?.reasonId ||
+          firstErr?.entry.safety.reasonId ||
           (isId
-            ? 'Semua tautan yang dimasukkan tidak valid atau menggunakan ekstensi yang dilarang.'
-            : 'All entered links are invalid or use blocked extensions.')
+            ? 'Semua tautan yang dimasukkan tidak valid atau diblokir demi keamanan.'
+            : 'All entered links are invalid or blocked for security.')
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const handleAddToQueue = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!validateBeforeAction()) return;
+
+    if (mode === 'converter_batch' && onQueueBatchUrls) {
+      const drafts = buildDraftItems();
+      onQueueBatchUrls(drafts);
+      setRawText('');
+      setPerUrlSourceOverride({});
+      setPerUrlTargetExt({});
+      setBulkTargetChoice('');
+      setLocalSuccess(
+        isId
+          ? `${drafts.length} tautan ditambahkan ke Antrean Konversi Aktif (0 B kuota perangkat terpakai). Anda masih dapat mengatur target atau Opsi Lanjutan per tautan sebelum klik Konversi.`
+          : `${drafts.length} link(s) added to Active Conversion Queue (0 B device bandwidth used). You can adjust target formats or Advanced Options per link before clicking Convert.`
       );
       return;
     }
 
-    setSubmitting(true);
+    void handleDirectServerAction();
+  };
+
+  const handleDirectServerAction = async () => {
+    if (!validateBeforeAction()) return;
+    setSubmittingMode('convert');
     try {
-      if (mode === 'converter_batch' && onSubmitBatchUrls) {
-        await onSubmitBatchUrls(batchCheck.entries.map((entry) => entry.rawUrl));
+      const drafts = buildDraftItems();
+      if (mode === 'converter_batch' && onConvertBatchUrlsNow) {
+        await onConvertBatchUrlsNow(drafts);
+        setRawText('');
+        setPerUrlSourceOverride({});
+        setPerUrlTargetExt({});
+        setBulkTargetChoice('');
+        setLocalSuccess(
+          isId
+            ? `${drafts.length} tautan dikirim langsung ke server dengan format tujuan masing-masing (0 B kuota unduhan perangkat).`
+            : `${drafts.length} link(s) dispatched directly to server with individual target formats (0 B client bandwidth).`
+        );
+      } else if (mode === 'converter_batch' && onSubmitBatchUrls) {
+        await onSubmitBatchUrls(drafts.map((d) => d.url));
         setRawText('');
         setLocalSuccess(
           isId
-            ? `${validEntries.length} tautan dikirim ke server (0 B kuota unduhan perangkat terpakai).`
-            : `${validEntries.length} link(s) dispatched to server (0 B client download bandwidth used).`
+            ? `${drafts.length} tautan dikirim ke server (0 B kuota unduhan perangkat terpakai).`
+            : `${drafts.length} link(s) dispatched to server (0 B client download bandwidth used).`
         );
       } else if (onSubmitSingleUrl) {
-        for (const entry of validEntries) {
-          await onSubmitSingleUrl(entry.rawUrl);
+        for (const item of drafts) {
+          await onSubmitSingleUrl(item.url);
         }
         setRawText('');
         setLocalSuccess(
@@ -136,42 +469,8 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
             : 'Failed to process link on server.'
       );
     } finally {
-      setSubmitting(false);
+      setSubmittingMode(null);
     }
-  };
-
-  const renderEntryStatus = (entry: ParsedBatchUrlEntry) => {
-    if (!entry.safety.valid) {
-      return (
-        <span className="text-red-600 dark:text-red-400">
-          {isId ? entry.safety.reasonId : entry.safety.reasonEn}
-        </span>
-      );
-    }
-    if (entry.extensionCheck && !entry.extensionCheck.allowed) {
-      return (
-        <span className="text-red-600 dark:text-red-400">
-          {isId ? entry.extensionCheck.reasonId : entry.extensionCheck.reasonEn}
-        </span>
-      );
-    }
-    const providerLabel = entry.resolved?.providerLabel || 'URL';
-    const extLabel = entry.resolved?.inferredExtension
-      ? `.${entry.resolved.inferredExtension.toUpperCase()}`
-      : isId
-        ? 'Deteksi Server'
-        : 'Server Auto-Detect';
-    const dlpTag = entry.resolved?.requiresVzDeskDlpCheck
-      ? isId
-        ? ' · Cek 4-Matriks DLP VZ Desk'
-        : ' · VZ Desk 4-Matrix DLP Check'
-      : '';
-    return (
-      <span className="text-slate-600 dark:text-slate-300">
-        {providerLabel} · <strong className="font-mono">{extLabel}</strong>
-        {dlpTag}
-      </span>
-    );
   };
 
   return (
@@ -199,8 +498,8 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
           </div>
           <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
             {isId
-              ? 'Mendukung seluruh 286 format input resmi (mengecualikan .exe, .php, .sh, .bat & kode berbahaya). Otomatis mengenali VZ Desk (desk.vz.gay/s/$slug & 17 subdomain aplikasi dengan verifikasi 4-matriks izin privasi), VZ Files (files.vz.gay), Google Drive/Docs, Dropbox, OneDrive, Box, GitHub, GitLab, Nextcloud self-hosted, pCloud, dan Yandex Disk.'
-              : 'Supports all 286 official input formats (strictly blocking .exe, .php, .sh, .bat & malicious payloads). Auto-resolves VZ Desk (desk.vz.gay/s/$slug & 17 app subdomains with 4-matrix DLP verification), VZ Files (files.vz.gay), Google Drive/Docs, Dropbox, OneDrive, Box, GitHub, GitLab, self-hosted Nextcloud, pCloud, and Yandex Disk.'}
+              ? 'Mendukung seluruh 286 format input resmi (mengecualikan .exe, .php, .sh, .bat & kode berbahaya). Server otomatis memeriksa metadata (nama, ekstensi asli, ukuran & 4-matriks DLP VZ Desk) tanpa mengunduh isi berkas, sehingga Anda dapat memilih format tujuan berbeda untuk setiap tautan.'
+              : 'Supports all 286 official input formats (strictly blocking .exe, .php, .sh, .bat & malicious payloads). The server automatically probes metadata (name, true extension, size & VZ Desk 4-matrix DLP) without downloading file bodies, letting you choose an individual target format for each link.'}
           </p>
         </div>
 
@@ -228,7 +527,7 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
         </div>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-3">
+      <form onSubmit={handleAddToQueue} className="space-y-3">
         <div>
           <label
             htmlFor={`url-ingest-textarea-${mode}`}
@@ -236,8 +535,8 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
           >
             {mode === 'converter_batch'
               ? isId
-                ? 'Tempelkan satu atau beberapa URL (satu tautan per baris):'
-                : 'Paste one or multiple URLs (one link per line):'
+                ? 'Tempelkan satu atau beberapa URL (satu tautan per baris — setiap tautan dapat diatur ke format tujuan berbeda):'
+                : 'Paste one or multiple URLs (one link per line — each link can be set to a different target format):'
               : isId
                 ? 'Tempelkan tautan URL berkas:'
                 : 'Paste file URL link:'}
@@ -256,45 +555,279 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
                 ? 'https://docs.vz.gay/s/contoh-dokumen\nhttps://desk.vz.gay/s/laporan-keuangan\nhttps://files.vz.gay/?f=hash123'
                 : mode === 'pdf_studio'
                   ? 'https://drive.google.com/file/d/.../view\nhttps://cloud.domain-anda.id/s/token123\nhttps://files.vz.gay/api/assets/dokumen.pdf'
-                  : 'https://docs.vz.gay/s/proposal-2026\nhttps://files.vz.gay/?f=abc123xyz\nhttps://drive.google.com/file/d/.../view\nhttps://github.com/org/repo/blob/main/README.md'
+                  : 'https://files.vz.gay/?f=03Py8PJGBM\nhttps://files.vz.gay/?f=t9I7VzxIbc\nhttps://docs.vz.gay/s/proposal-2026\nhttps://drive.google.com/file/d/.../view'
             }
             className="w-full rounded-lg border border-slate-300 dark:border-[#2A303E] bg-white dark:bg-[#141821] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40"
           />
         </div>
 
-        {/* Live Per-URL Resolution & Security Preview */}
-        {batchCheck.entries.length > 0 ? (
-          <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#141821] px-3 py-2 space-y-1.5 max-h-40 overflow-y-auto">
-            <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-between">
-              <span>
-                {isId
-                  ? `Pratinjau Deteksi Penyedia & Keamanan (${validEntries.length} valid · ${invalidEntries.length} ditolak)`
-                  : `Provider & Security Detection Preview (${validEntries.length} valid · ${invalidEntries.length} rejected)`}
-              </span>
-              {!batchCheck.allowed ? (
-                <span className="text-amber-600 dark:text-amber-400 font-mono tabular-nums">
-                  {isId ? 'Melebihi Kuota Antrean' : 'Exceeds Queue Quota'}
+        {/* Live Per-URL Auto-Probe & Independent Target Format Matrix */}
+        {resolvedRows.length > 0 ? (
+          <div
+            data-testid="url-per-link-preview"
+            className="rounded-lg border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#141821] overflow-hidden"
+          >
+            {/* Preview Header + Optional Bulk Target Helper + Re-probe */}
+            <div className="px-3 py-2 border-b border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#10141C] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                <span>
+                  {isId
+                    ? `Pratinjau & Format Target Per-Tautan (${validRows.length} valid · ${invalidRows.length} ditolak)`
+                    : `Per-Link Preview & Target Format (${validRows.length} valid · ${invalidRows.length} rejected)`}
                 </span>
-              ) : null}
-            </div>
-            <ul className="space-y-1 text-[11px] font-mono">
-              {batchCheck.entries.slice(0, 12).map((entry) => (
-                <li
-                  key={`${entry.lineNumber}-${entry.rawUrl}`}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 border-t border-slate-100 dark:border-[#1E232E] pt-1 first:border-t-0 first:pt-0"
-                >
-                  <span className="truncate max-w-md text-slate-800 dark:text-slate-200">
-                    #{entry.lineNumber} {entry.rawUrl}
+                {anyProbing ? (
+                  <span className="inline-flex items-center gap-1 font-normal text-[#2563EB] dark:text-blue-400">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>{isId ? 'Memeriksa metadata server...' : 'Probing server metadata...'}</span>
                   </span>
-                  <span className="font-sans text-[11px] shrink-0">{renderEntryStatus(entry)}</span>
-                </li>
-              ))}
-              {batchCheck.entries.length > 12 ? (
-                <li className="text-slate-500 dark:text-slate-400 pt-1">
-                  +{batchCheck.entries.length - 12}{' '}
-                  {isId ? 'tautan lainnya dalam batch ini' : 'more links in this batch'}
-                </li>
-              ) : null}
+                ) : null}
+                {!batchCheck.allowed ? (
+                  <span className="text-amber-600 dark:text-amber-400 font-mono tabular-nums">
+                    · {isId ? 'Melebihi Kuota Antrean' : 'Exceeds Queue Quota'}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {mode === 'converter_batch' && validRows.length >= 2 && bulkTargetOptions.length > 0 ? (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                    <span>{isId ? 'Setel semua ke:' : 'Set all to:'}</span>
+                    <select
+                      aria-label={isId ? 'Setel format tujuan semua tautan' : 'Set target format for all links'}
+                      value={bulkTargetChoice}
+                      onChange={(e) => handleApplyBulkTarget(e.target.value)}
+                      className="h-6 px-1.5 rounded border border-slate-300 dark:border-[#2A303E] bg-white dark:bg-[#181C24] font-mono text-[11px] uppercase font-semibold text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="">{isId ? '— Pilih massal —' : '— Bulk set —'}</option>
+                      {bulkTargetOptions.map((ext) => (
+                        <option key={ext} value={ext}>
+                          .{ext.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+
+                {probeableUrlList.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={anyProbing}
+                    onClick={() => setProbeNonce((n) => n + 1)}
+                    className="inline-flex items-center gap-1 h-6 px-2 rounded border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:bg-slate-100 dark:hover:bg-[#1E2430] text-[11px] text-slate-600 dark:text-slate-300 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${anyProbing ? 'animate-spin' : ''}`} />
+                    <span>{isId ? 'Cek Ulang' : 'Re-probe'}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <ul className="divide-y divide-slate-100 dark:divide-[#1E232E] max-h-64 overflow-y-auto">
+              {resolvedRows.map(({ entry, config }) => {
+                const rowError = !entry.safety.valid
+                  ? isId
+                    ? entry.safety.reasonId
+                    : entry.safety.reasonEn
+                  : entry.extensionCheck && !entry.extensionCheck.allowed
+                    ? isId
+                      ? entry.extensionCheck.reasonId
+                      : entry.extensionCheck.reasonEn
+                    : config.probeBlockedHard
+                      ? config.probed?.error
+                      : null;
+
+                return (
+                  <li
+                    key={`${entry.lineNumber}-${entry.rawUrl}`}
+                    data-testid={`url-preview-row-${entry.lineNumber}`}
+                    className="px-3 py-2 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs"
+                  >
+                    {/* Left: Row index, probed filename / URL, inline zero-pill metadata */}
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+                          #{entry.lineNumber}
+                        </span>
+                        <span
+                          title={entry.rawUrl}
+                          className="font-mono text-xs font-medium text-slate-900 dark:text-slate-100 truncate"
+                        >
+                          {config.probed?.fileName
+                            ? config.probed.fileName
+                            : entry.rawUrl}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        {rowError ? (
+                          <span className="text-red-600 dark:text-red-400 font-medium">
+                            {config.sizeBytes !== null && !/\(\d+(?:\.\d+)?\s*(?:MB|KB|GB|B)\)/i.test(rowError)
+                              ? `${formatBytes(config.sizeBytes)} · `
+                              : ''}
+                            {rowError}
+                          </span>
+                        ) : (
+                          <>
+                            <span>{config.providerLabel}</span>
+                            {config.probed?.ok && config.probed.fileName ? (
+                              <>
+                                <span>·</span>
+                                <span className="font-mono truncate max-w-[220px]" title={entry.rawUrl}>
+                                  {entry.rawUrl}
+                                </span>
+                              </>
+                            ) : null}
+                            {config.sizeBytes !== null ? (
+                              <>
+                                <span>·</span>
+                                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                  {formatBytes(config.sizeBytes)}
+                                  {config.probed?.maxAllowedMb
+                                    ? ` / ${config.probed.maxAllowedMb} MB`
+                                    : ''}
+                                </span>
+                              </>
+                            ) : null}
+                            {config.isProbing ? (
+                              <>
+                                <span>·</span>
+                                <span className="inline-flex items-center gap-1 text-[#2563EB] dark:text-blue-400">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  {isId ? 'Mendeteksi ekstensi asli...' : 'Probing real extension...'}
+                                </span>
+                              </>
+                            ) : config.probed?.ok ? (
+                              <>
+                                <span>·</span>
+                                <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                  {config.probed.vzDeskDlpMatrix
+                                    ? isId
+                                      ? '4-Matriks DLP Lolos'
+                                      : '4-Matrix DLP Passed'
+                                    : isId
+                                      ? 'Metadata Terverifikasi'
+                                      : 'Metadata Verified'}
+                                </span>
+                              </>
+                            ) : config.probeWarningOnly ? (
+                              <>
+                                <span>·</span>
+                                <span className="text-amber-600 dark:text-amber-400">
+                                  {isId
+                                    ? 'Pilih format sumber/tujuan manual atau deteksi saat konversi'
+                                    : 'Pick source/target manually or auto-detect on convert'}
+                                </span>
+                              </>
+                            ) : entry.resolved?.requiresVzDeskDlpCheck ? (
+                              <>
+                                <span>·</span>
+                                <span>
+                                  {isId ? 'Cek 4-Matriks DLP VZ Desk' : 'VZ Desk 4-Matrix DLP Check'}
+                                </span>
+                              </>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right: Per-Link Source Format + Arrow + Independent Target Format Dropdown */}
+                    {!rowError && mode === 'converter_batch' ? (
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <select
+                          aria-label={
+                            isId
+                              ? `Format sumber untuk tautan #${entry.lineNumber}`
+                              : `Source format for link #${entry.lineNumber}`
+                          }
+                          value={config.effectiveSourceExt}
+                          onChange={(e) => {
+                            const nextSrc = e.target.value;
+                            setPerUrlSourceOverride((prev) => ({
+                              ...prev,
+                              [entry.rawUrl]: nextSrc,
+                            }));
+                            if (nextSrc) {
+                              const validNextTargets = getSupportedTargets(nextSrc);
+                              const curTgt = perUrlTargetExt[entry.rawUrl];
+                              if (!curTgt || !validNextTargets.includes(curTgt)) {
+                                setPerUrlTargetExt((prev) => ({
+                                  ...prev,
+                                  [entry.rawUrl]: pickSmartDefaultTarget(nextSrc, targetFormat),
+                                }));
+                              }
+                            }
+                          }}
+                          className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#181C24] font-mono text-[11px] font-semibold uppercase text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40"
+                        >
+                          <option value="">
+                            {isId ? 'AUTO (SERVER)' : 'AUTO (SERVER)'}
+                          </option>
+                          {SUPPORTED_INPUTS_BY_CATEGORY.map((grp) => (
+                            <optgroup
+                              key={grp.category}
+                              label={`${getCategoryLabel(grp.category)} (${grp.extensions.length})`}
+                            >
+                              {grp.extensions.map((ext) => (
+                                <option key={ext} value={ext}>
+                                  .{ext.toUpperCase()}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+
+                        <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+
+                        <select
+                          data-testid={`url-target-select-${entry.lineNumber}`}
+                          aria-label={
+                            isId
+                              ? `Format tujuan untuk tautan #${entry.lineNumber}`
+                              : `Target format for link #${entry.lineNumber}`
+                          }
+                          value={config.effectiveTargetExt}
+                          onChange={(e) => {
+                            setBulkTargetChoice('');
+                            setPerUrlTargetExt((prev) => ({
+                              ...prev,
+                              [entry.rawUrl]: e.target.value,
+                            }));
+                          }}
+                          className="h-7 px-2 rounded-md border border-[#2563EB]/50 dark:border-blue-500/40 bg-white dark:bg-[#181C24] font-mono text-[11px] font-semibold uppercase text-[#1D4ED8] dark:text-blue-300 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/40"
+                        >
+                          {config.groupedTargets.length > 0
+                            ? config.groupedTargets.map((grp) => (
+                                <optgroup
+                                  key={grp.category}
+                                  label={`${getCategoryLabel(grp.category)} (${grp.extensions.length})`}
+                                >
+                                  {grp.extensions.map((ext) => (
+                                    <option key={ext} value={ext}>
+                                      → .{ext.toUpperCase()}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))
+                            : UNIVERSAL_FALLBACK_TARGETS.map((ext) => (
+                                <option key={ext} value={ext}>
+                                  → .{ext.toUpperCase()}
+                                </option>
+                              ))}
+                        </select>
+                      </div>
+                    ) : !rowError ? (
+                      <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                        {config.effectiveSourceExt
+                          ? `.${config.effectiveSourceExt.toUpperCase()}`
+                          : isId
+                            ? 'Deteksi Server'
+                            : 'Server Auto-Detect'}
+                      </span>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         ) : null}
@@ -322,8 +855,8 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             {isId
-              ? 'Server-to-R2 Stream ($0 Ingress) · Proteksi SSRF & Magic-Byte Aktif'
-              : 'Server-to-R2 Stream ($0 Ingress) · SSRF & Magic-Byte Guard Active'}
+              ? 'Server-to-R2 Stream ($0 Ingress) · Auto-Probe Metadata & Proteksi SSRF/Magic-Byte Aktif'
+              : 'Server-to-R2 Stream ($0 Ingress) · Auto-Probe Metadata & SSRF/Magic-Byte Guard Active'}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -338,28 +871,53 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
               </button>
             ) : null}
 
+            {mode === 'converter_batch' && onConvertBatchUrlsNow ? (
+              <button
+                type="button"
+                disabled={submittingMode !== null || validRows.length === 0}
+                onClick={() => void handleDirectServerAction()}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-300 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:bg-slate-100 dark:hover:bg-[#1E2430] disabled:opacity-50 text-xs font-medium text-slate-800 dark:text-slate-100 transition-colors cursor-pointer"
+              >
+                {submittingMode === 'convert' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
+                )}
+                <span>
+                  {isId ? 'Konversi Langsung' : 'Convert Now'}
+                </span>
+              </button>
+            ) : null}
+
             <button
               type="submit"
-              disabled={submitting || batchCheck.entries.length === 0}
+              data-testid="url-ingest-submit-btn"
+              disabled={submittingMode !== null || validRows.length === 0}
               className="inline-flex items-center gap-1.5 h-8 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-medium transition-colors cursor-pointer"
             >
-              {submitting ? (
+              {submittingMode !== null ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : mode === 'converter_batch' && onQueueBatchUrls ? (
+                <ListPlus className="w-3.5 h-3.5" />
               ) : (
                 <Link2 className="w-3.5 h-3.5" />
               )}
               <span>
-                {mode === 'converter_batch'
+                {mode === 'converter_batch' && onQueueBatchUrls
                   ? isId
-                    ? `Proses Tautan di Server (→ .${targetFormat.toUpperCase()})`
-                    : `Process Links on Server (→ .${targetFormat.toUpperCase()})`
-                  : mode === 'pdf_studio'
+                    ? `Tambahkan ke Antrean (${validRows.length} Tautan)`
+                    : `Add to Queue (${validRows.length} Link${validRows.length === 1 ? '' : 's'})`
+                  : mode === 'converter_batch'
                     ? isId
-                      ? 'Ambil ke PDF Studio via Server'
-                      : 'Pull into PDF Studio via Server'
-                    : isId
-                      ? 'Inspeksi Paket dari Tautan via Server'
-                      : 'Inspect Package from Link via Server'}
+                      ? `Proses ${validRows.length} Tautan di Server`
+                      : `Process ${validRows.length} Links on Server`
+                    : mode === 'pdf_studio'
+                      ? isId
+                        ? 'Ambil ke PDF Studio via Server'
+                        : 'Pull into PDF Studio via Server'
+                      : isId
+                        ? 'Inspeksi Paket dari Tautan via Server'
+                        : 'Inspect Package from Link via Server'}
               </span>
             </button>
           </div>

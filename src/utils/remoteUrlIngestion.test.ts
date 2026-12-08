@@ -14,10 +14,14 @@ import {
   inspectMagicBytesForMaliciousPayload,
   isSupportedInputFormatExtension,
   isSupportedOutputFormatExtension,
+  normalizeUrlConversionItems,
   openGuardedRemoteUrlStream,
   parseAndValidateUrlBatch,
+  pickSmartDefaultTarget,
+  probeRemoteUrlMetadata,
   resolveCloudProviderUrl,
   serializeVzDeskDocumentToPackage,
+  sniffExtensionFromMagicBytes,
   validateConversionPairForUrl,
   validateInputFormatExtension,
   validatePublicRemoteFetchUrl,
@@ -586,3 +590,153 @@ test('7. Red-Team SSRF Guard, Redirect-Hop Re-Validation & Guest vs SSO Quota Bo
   assert.ok(serializedPkg.fileName.endsWith('.vzdoc'));
   assert.ok(serializedPkg.bytes.byteLength > 100);
 });
+
+test('8. Lightweight Server-Side Auto-Probe Metadata (Extensionless VZ Files, Google Drive, Magic-Byte Sniff, VZ Desk 4-Matrix DLP)', async () => {
+  // 8a. Extensionless VZ Files (`files.vz.gay/?f=03Py8PJGBM` -> .png, `files.vz.gay/?f=t9I7VzxIbc` -> .mp4)
+  // VikingFile `/api/check-file` returns a JSON array: `[{ exist, hash, name, size }]`
+  const mockVikingFetch: typeof fetch = async (input) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('vikingfile.com/api/check-file')) {
+      return new Response(
+        JSON.stringify([{ exist: true, hash: '03Py8PJGBM', name: 'banner-kampanye.png', size: 2_450_000 }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const probePng = await probeRemoteUrlMetadata({
+    rawUrl: 'https://files.vz.gay/?f=03Py8PJGBM',
+    isAuthenticated: false,
+    fetchImpl: mockVikingFetch,
+  });
+  assert.equal(probePng.ok, true);
+  assert.equal(probePng.probedVia, 'viking_api');
+  assert.equal(probePng.fileName, 'banner-kampanye.png');
+  assert.equal(probePng.sourceExt, 'png');
+  assert.equal(probePng.sizeBytes, 2_450_000);
+  assert.equal(probePng.defaultTargetExt, 'webp', 'PNG should default to .webp rather than forcing .pdf');
+  assert.ok(probePng.supportedTargets.includes('jpg') && probePng.supportedTargets.includes('pdf'));
+
+  const mockVikingVideoFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({ exist: true, name: 'presentasi-produk.mp4', size: 15_000_000 }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  const probeMp4 = await probeRemoteUrlMetadata({
+    rawUrl: 'https://files.vz.gay/?f=t9I7VzxIbc',
+    isAuthenticated: false,
+    fetchImpl: mockVikingVideoFetch,
+  });
+  assert.equal(probeMp4.ok, true);
+  assert.equal(probeMp4.sourceExt, 'mp4');
+  assert.equal(probeMp4.defaultTargetExt, 'webm', 'MP4 should default to .webm rather than .pdf');
+  assert.ok(probeMp4.supportedTargets.includes('mp3'));
+
+  // 8b. Extensionless Google Drive link resolved via Range: bytes=0-511 + Content-Disposition
+  const mockDriveFetch: typeof fetch = async (_input, init) => {
+    const rangeHeader = new Headers(init?.headers).get('range');
+    assert.equal(rangeHeader, 'bytes=0-511', 'Probe must only request first 512 bytes');
+    const docxZipHead = new Uint8Array([0x50, 0x4b, 0x03, 0x04, ...new TextEncoder().encode('word/document.xml')]);
+    return new Response(docxZipHead, {
+      status: 206,
+      headers: {
+        'Content-Disposition': 'attachment; filename="laporan-keuangan-q4.docx"',
+        'Content-Range': 'bytes 0-511/420000',
+        'Content-Type': 'application/octet-stream',
+      },
+    });
+  };
+
+  const probeDrive = await probeRemoteUrlMetadata({
+    rawUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/view',
+    isAuthenticated: false,
+    fetchImpl: mockDriveFetch,
+  });
+  assert.equal(probeDrive.ok, true);
+  assert.equal(probeDrive.fileName, 'laporan-keuangan-q4.docx');
+  assert.equal(probeDrive.sourceExt, 'docx');
+  assert.equal(probeDrive.sizeBytes, 420000);
+  assert.equal(probeDrive.defaultTargetExt, 'pdf');
+
+  // 8c. Magic-byte sniffer detects real PNG from octet-stream & rejects disguised Windows MZ executable
+  const pngMagic = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(sniffExtensionFromMagicBytes(pngMagic), 'png');
+
+  const exeDisguisedAsPdf: typeof fetch = async () =>
+    new Response(new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]), {
+      status: 206,
+      headers: {
+        'Content-Disposition': 'attachment; filename="invoice.pdf"',
+        'Content-Range': 'bytes 0-511/10240',
+      },
+    });
+  const probeMalware = await probeRemoteUrlMetadata({
+    rawUrl: 'https://cdn.example.com/download/999',
+    isAuthenticated: false,
+    fetchImpl: exeDisguisedAsPdf,
+  });
+  assert.equal(probeMalware.ok, false);
+  assert.match(probeMalware.error || '', /MZ\/PE|binary eksekusi/i);
+
+  // 8d. VZ Desk 4-Matrix DLP check during metadata probe
+  const mockVzDeskBlocked: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        document: {
+          title: 'Dokumen Rahasia',
+          type: 'docs',
+          sharing: {
+            permissions: {
+              allowDownload: true,
+              allowCopy: false, // 1/4 blocked -> must reject!
+              allowShortcut: true,
+              allowPrint: true,
+            },
+          },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  const probeDeskBlocked = await probeRemoteUrlMetadata({
+    rawUrl: 'https://docs.vz.gay/s/rahasia-2026',
+    isAuthenticated: true,
+    fetchImpl: mockVzDeskBlocked,
+  });
+  assert.equal(probeDeskBlocked.ok, false);
+  assert.match(probeDeskBlocked.error || '', /privasi|Salin/i);
+});
+
+test('9. Per-URL Independent Target Normalization & Smart Default Target Selection', () => {
+  // Smart defaults vary per format category instead of forcing everything to PDF
+  assert.equal(pickSmartDefaultTarget('png'), 'webp');
+  assert.equal(pickSmartDefaultTarget('mp4'), 'webm');
+  assert.equal(pickSmartDefaultTarget('wav'), 'mp3');
+  assert.equal(pickSmartDefaultTarget('csv'), 'xlsx');
+  assert.equal(pickSmartDefaultTarget('docx'), 'pdf');
+
+  // Per-item conversion payload keeps independent targetFormat & options for every URL
+  const normalized = normalizeUrlConversionItems({
+    items: [
+      {
+        url: 'https://files.vz.gay/?f=03Py8PJGBM',
+        targetFormat: 'webp',
+        preferredSourceExt: 'png',
+        options: { quality: 92 },
+      },
+      {
+        url: 'https://files.vz.gay/?f=t9I7VzxIbc',
+        targetFormat: 'mp3',
+        preferredSourceExt: 'mp4',
+        options: { audioBitrateKbps: 192 },
+      },
+    ],
+  });
+
+  assert.equal(normalized.urls.length, 2);
+  assert.equal(normalized.perUrlSpec.get('https://files.vz.gay/?f=03Py8PJGBM')?.targetFormat, 'webp');
+  assert.equal(normalized.perUrlSpec.get('https://files.vz.gay/?f=03Py8PJGBM')?.preferredSourceExt, 'png');
+  assert.equal(normalized.perUrlSpec.get('https://files.vz.gay/?f=t9I7VzxIbc')?.targetFormat, 'mp3');
+  assert.equal(normalized.perUrlSpec.get('https://files.vz.gay/?f=t9I7VzxIbc')?.preferredSourceExt, 'mp4');
+});
+

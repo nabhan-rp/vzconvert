@@ -17,6 +17,7 @@ import { ShareLinkModal } from './components/ShareLinkModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { VzPackageView } from './components/VzPackageView';
+import type { QueuedRemoteUrlDraft } from './components/UrlIngestPanel';
 import {
   detectFormatFromFileName,
   getSupportedTargets,
@@ -562,9 +563,73 @@ export default function App() {
     [authUser.isAuthenticated, queue.length, lang, preferredSourceExt, preferredTargetExt, seoPairBanner]
   );
 
+  const handleQueueRemoteUrls = useCallback(
+    (drafts: QueuedRemoteUrlDraft[]) => {
+      if (!drafts || drafts.length === 0) return;
+      const quotaPolicy = resolveQuotaPolicy();
+      const maxBatch = getMaxBatchFiles(authUser.isAuthenticated, quotaPolicy);
+      const remainingSlots = Math.max(0, maxBatch - queue.length);
+      const notices: string[] = [];
+
+      if (remainingSlots <= 0) {
+        setQuotaNotices([
+          lang === 'id'
+            ? `Antrean sudah mencapai batas maksimal (${maxBatch} berkas/tautan).`
+            : `Queue has reached its maximum limit (${maxBatch} files/links).`,
+        ]);
+        return;
+      }
+
+      const acceptedDrafts = drafts.slice(0, remainingSlots);
+      if (drafts.length > remainingSlots) {
+        notices.push(
+          lang === 'id'
+            ? `Sebagian tautan dipotong karena batas antrean maksimal ${maxBatch} item.`
+            : `Some links were truncated due to the maximum queue limit of ${maxBatch} items.`
+        );
+      }
+
+      const nextItems: ConversionQueueItem[] = acceptedDrafts.map((draft) => {
+        const effectiveSize = draft.sizeBytes ?? 0;
+        const supported = getSupportedTargets(draft.sourceExt);
+        const safeTarget =
+          draft.targetExt && supported.includes(draft.targetExt)
+            ? draft.targetExt
+            : supported[0] || 'pdf';
+        return {
+          id: `q_url_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          file: new File([], draft.fileName),
+          sourceExt: draft.sourceExt,
+          targetExt: safeTarget,
+          status: 'ready',
+          lifecyclePhase: 'ready',
+          progress: 0,
+          uploadedBytes: 0,
+          totalUploadBytes: effectiveSize,
+          remoteSourceUrl: draft.url,
+          remoteProvider: draft.provider,
+          remoteProviderLabel: draft.providerLabel,
+          remoteProbedSizeBytes: draft.sizeBytes,
+          tier: resolveExecutionTier(draft.sourceExt, safeTarget, effectiveSize),
+          options: {
+            quality: 88,
+            delimiter: ',',
+            prettyJson: true,
+            pageSize: 'A4',
+            sheetName: 'VZ Convert',
+          },
+        };
+      });
+
+      setQuotaNotices(notices);
+      setQueue((prev) => [...nextItems, ...prev]);
+    },
+    [authUser.isAuthenticated, queue.length, lang]
+  );
+
   const handleAddUrlsFromServer = useCallback(
-    async (urls: string[]) => {
-      if (!urls || urls.length === 0) return;
+    async (drafts: QueuedRemoteUrlDraft[]) => {
+      if (!drafts || drafts.length === 0) return;
       const res = await fetch('/api/v1/convert/from-url', {
         method: 'POST',
         headers: {
@@ -573,9 +638,11 @@ export default function App() {
           ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
         },
         body: JSON.stringify({
-          urls,
-          targetFormat: preferredTargetExt || 'pdf',
-          preferredSourceExt: preferredSourceExt !== 'auto' ? preferredSourceExt : undefined,
+          items: drafts.map((d) => ({
+            url: d.url,
+            targetFormat: d.targetExt,
+            preferredSourceExt: d.sourceExt,
+          })),
           existingQueueCount: queue.length,
         }),
       });
@@ -588,6 +655,8 @@ export default function App() {
           provider?: string;
           providerLabel?: string;
           fileName?: string;
+          sourceFormat?: string;
+          targetFormat?: string;
           sourceExt?: string;
           targetExt?: string;
           inputBytes?: number;
@@ -616,8 +685,8 @@ export default function App() {
           continue;
         }
         const job = item.job;
-        const sourceExt = item.sourceExt || job.sourceFormat || 'pdf';
-        const targetExt = item.targetExt || job.targetFormat || preferredTargetExt || 'pdf';
+        const sourceExt = item.sourceFormat || item.sourceExt || job.sourceFormat || 'pdf';
+        const targetExt = item.targetFormat || item.targetExt || job.targetFormat || preferredTargetExt || 'pdf';
         const inputBytes = item.inputBytes ?? job.inputBytes ?? 0;
         const fileName = item.fileName || job.inputFileName || `remote.${sourceExt}`;
         const isCompleted = job.status === 'completed';
@@ -634,6 +703,10 @@ export default function App() {
           uploadedBytes: inputBytes,
           totalUploadBytes: inputBytes,
           remoteJobId: job.id,
+          remoteSourceUrl: item.url,
+          remoteProvider: item.provider,
+          remoteProviderLabel: item.providerLabel,
+          remoteProbedSizeBytes: inputBytes,
           error: item.error,
           tier: resolveExecutionTier(sourceExt, targetExt, inputBytes),
           options: {
@@ -659,7 +732,7 @@ export default function App() {
         throw new Error(notices[0]);
       }
     },
-    [authBearerToken, preferredTargetExt, preferredSourceExt, queue.length, lang, fetchJobs, fetchQueueStatus]
+    [authBearerToken, preferredTargetExt, queue.length, lang, fetchJobs, fetchQueueStatus]
   );
 
   const handleApplyTargetToAll = useCallback((targetExt: string) => {
@@ -668,6 +741,7 @@ export default function App() {
       prev.map((item) => {
         const supported = getSupportedTargets(item.sourceExt);
         if (!supported.includes(targetExt)) return item;
+        const sizeBytes = item.remoteProbedSizeBytes ?? item.file.size;
         return {
           ...item,
           targetExt,
@@ -679,7 +753,7 @@ export default function App() {
           tier: resolveExecutionTier(
             item.sourceExt,
             targetExt,
-            item.file.size,
+            sizeBytes,
             Boolean(item.options.ocrEnabled)
           ),
         };
@@ -697,20 +771,25 @@ export default function App() {
 
   const handleUpdateTarget = useCallback((id: string, targetExt: string) => {
     setQueue((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              targetExt,
-              status: 'ready',
-              lifecyclePhase: 'ready',
-              uploadedBytes: 0,
-              result: undefined,
-              error: undefined,
-              tier: resolveExecutionTier(item.sourceExt, targetExt, item.file.size),
-            }
-          : item
-      )
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        const sizeBytes = item.remoteProbedSizeBytes ?? item.file.size;
+        return {
+          ...item,
+          targetExt,
+          status: 'ready',
+          lifecyclePhase: 'ready',
+          uploadedBytes: 0,
+          result: undefined,
+          error: undefined,
+          tier: resolveExecutionTier(
+            item.sourceExt,
+            targetExt,
+            sizeBytes,
+            Boolean(item.options.ocrEnabled)
+          ),
+        };
+      })
     );
   }, []);
 
@@ -719,13 +798,14 @@ export default function App() {
       prev.map((item) => {
         if (item.id !== id) return item;
         const nextOpts = { ...item.options, ...patch };
+        const sizeBytes = item.remoteProbedSizeBytes ?? item.file.size;
         return {
           ...item,
           options: nextOpts,
           tier: resolveExecutionTier(
             item.sourceExt,
             item.targetExt,
-            item.file.size,
+            sizeBytes,
             Boolean(nextOpts.ocrEnabled)
           ),
         };
@@ -893,16 +973,285 @@ export default function App() {
       const abortController = new AbortController();
       activeUploadControllersRef.current.set(id, abortController);
 
+      const effectiveFileBytes = targetItem.remoteProbedSizeBytes ?? targetItem.file.size;
       const tier = resolveExecutionTier(
         targetItem.sourceExt,
         targetItem.targetExt,
-        targetItem.file.size,
+        effectiveFileBytes,
         Boolean(targetItem.options.ocrEnabled)
       );
 
       const isAbortError = (err: unknown) =>
         abortController.signal.aborted ||
         (err instanceof Error && (err.name === 'AbortError' || /dibatalkan|abort/i.test(err.message)));
+
+      // Remote URL-backed queue item: pull directly server-to-R2 (0 B client download) using item's own targetExt & options
+      if (targetItem.remoteSourceUrl) {
+        if (pwa.effectiveIsOffline) {
+          const msg =
+            lang === 'id'
+              ? 'Item berbasis tautan URL memerlukan koneksi internet agar server dapat menarik berkas langsung ke R2.'
+              : 'URL-backed queue items require an internet connection so the server can pull the file directly to R2.';
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'error', lifecyclePhase: 'process_failed', progress: 0, error: msg }
+                : item
+            )
+          );
+          return;
+        }
+
+        const startedRemoteAt = performance.now();
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.id === id
+              ? {
+                  ...item,
+                  status: 'converting',
+                  lifecyclePhase: 'processing',
+                  progress: 25,
+                  error: undefined,
+                }
+              : item
+          )
+        );
+
+        try {
+          const res = await fetch('/api/v1/convert/from-url', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+            },
+            body: JSON.stringify({
+              items: [
+                {
+                  url: targetItem.remoteSourceUrl,
+                  targetFormat: targetItem.targetExt,
+                  preferredSourceExt: targetItem.sourceExt,
+                  options: targetItem.options,
+                },
+              ],
+              ocrEnabled: Boolean(targetItem.options.ocrEnabled),
+              ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
+            }),
+            signal: abortController.signal,
+          });
+
+          const data = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            results?: Array<{
+              ok: boolean;
+              fileName?: string;
+              sourceFormat?: string;
+              targetFormat?: string;
+              inputBytes?: number;
+              job?: ServerConversionJob;
+              queueTelemetry?: JobQueueTelemetry;
+              error?: string;
+            }>;
+          };
+
+          const firstRes = data.results?.[0];
+          if (!firstRes || !firstRes.ok || !firstRes.job) {
+            throw new Error(
+              firstRes?.error ||
+                data.error ||
+                (lang === 'id'
+                  ? 'Gagal menarik dan mengonversi berkas dari tautan di server.'
+                  : 'Failed to pull and convert file from link on server.')
+            );
+          }
+
+          const createdJob = firstRes.job;
+          const actualInputBytes = firstRes.inputBytes ?? createdJob.inputBytes ?? effectiveFileBytes;
+          const actualSourceExt = firstRes.sourceFormat || createdJob.sourceFormat || targetItem.sourceExt;
+          const actualTargetExt = firstRes.targetFormat || createdJob.targetFormat || targetItem.targetExt;
+          const actualFileName = firstRes.fileName || createdJob.inputFileName || targetItem.file.name;
+
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    file: new File([], actualFileName),
+                    sourceExt: actualSourceExt,
+                    targetExt: actualTargetExt,
+                    status:
+                      createdJob.status === 'queued' || createdJob.status === 'processing'
+                        ? 'converting'
+                        : 'offloaded',
+                    lifecyclePhase:
+                      createdJob.status === 'processing'
+                        ? 'processing'
+                        : createdJob.status === 'queued'
+                          ? 'queued'
+                          : 'completed',
+                    uploadedBytes: actualInputBytes,
+                    totalUploadBytes: actualInputBytes,
+                    remoteProbedSizeBytes: actualInputBytes,
+                    progress: createdJob.status === 'completed' ? 100 : 65,
+                    remoteJobId: createdJob.id,
+                    queueTelemetry: firstRes.queueTelemetry ?? item.queueTelemetry,
+                  }
+                : item
+            )
+          );
+          await Promise.all([fetchJobs(), fetchQueueStatus([createdJob.id])]);
+
+          const authHeaders: Record<string, string> = authBearerToken
+            ? { Authorization: `Bearer ${authBearerToken}` }
+            : {};
+
+          let finishedJob: ServerConversionJob | null =
+            createdJob.status === 'completed' || createdJob.status === 'failed' ? createdJob : null;
+
+          if (!finishedJob) {
+            for (let attempt = 0; attempt < 90; attempt++) {
+              if (abortController.signal.aborted) {
+                throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
+              }
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+              if (abortController.signal.aborted) {
+                throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
+              }
+              const pollRes = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}`, {
+                headers: authHeaders,
+                signal: abortController.signal,
+              });
+              const pollParsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
+                pollRes,
+                lang
+              );
+              if (!pollParsed.ok || !pollParsed.data?.job) continue;
+              const latest = pollParsed.data.job;
+              if (latest.status === 'processing' || latest.status === 'queued') {
+                setQueue((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          lifecyclePhase: latest.status === 'processing' ? 'processing' : 'queued',
+                        }
+                      : item
+                  )
+                );
+              }
+              if (latest.status === 'completed' || latest.status === 'failed' || latest.status === 'offloaded') {
+                finishedJob = latest;
+                break;
+              }
+            }
+          }
+
+          if (finishedJob?.status === 'failed') {
+            throw new Error(
+              finishedJob.notes ||
+                (lang === 'id'
+                  ? 'Konversi tautan di server gagal diproses.'
+                  : 'Server-side link conversion failed.')
+            );
+          }
+
+          if (finishedJob?.status === 'completed') {
+            try {
+              const dlRes = await fetch(
+                `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
+                { headers: authHeaders, signal: abortController.signal }
+              );
+              if (dlRes.ok) {
+                const outBlob = await dlRes.blob();
+                const baseStem = actualFileName.replace(/\.[^/.]+$/, '') || 'converted';
+                const outputFileName = `${baseStem}.${actualTargetExt}`;
+                setQueue((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          status: 'completed',
+                          lifecyclePhase: 'completed',
+                          progress: 100,
+                          remoteJobId: createdJob.id,
+                          result: {
+                            blob: outBlob,
+                            outputFileName,
+                            outputMime: outBlob.type || 'application/octet-stream',
+                            outputBytes: outBlob.size,
+                            durationMs:
+                              finishedJob!.durationMs ??
+                              Math.max(1, Math.round(performance.now() - startedRemoteAt)),
+                            tier: finishedJob!.executionTier || tier,
+                          },
+                        }
+                      : item
+                  )
+                );
+                await fetchJobs();
+                return;
+              }
+            } catch {
+              // Fall back to offloaded completed state
+            }
+          }
+
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: 'offloaded',
+                    lifecyclePhase: finishedJob?.status === 'completed' ? 'completed' : 'queued',
+                    progress: 100,
+                    remoteJobId: createdJob.id,
+                  }
+                : item
+            )
+          );
+          await fetchJobs();
+        } catch (err) {
+          if (isAbortError(err)) {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: 'ready',
+                      lifecyclePhase: 'cancelled',
+                      progress: 0,
+                      error: undefined,
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: 'error',
+                    lifecyclePhase: 'process_failed',
+                    progress: 0,
+                    error:
+                      err instanceof Error
+                        ? err.message
+                        : lang === 'id'
+                          ? 'Gagal memproses tautan di server.'
+                          : 'Failed to process link on server.',
+                  }
+                : item
+            )
+          );
+        } finally {
+          if (activeUploadControllersRef.current.get(id) === abortController) {
+            activeUploadControllersRef.current.delete(id);
+          }
+        }
+        return;
+      }
 
       const runCloudContainerUpload = async () => {
         const startedCloudAt = performance.now();
@@ -1804,7 +2153,9 @@ export default function App() {
                   queue={queue}
                   fileInputRef={fileInputRef}
                   onAddFiles={handleAddFiles}
-                  onAddUrls={handleAddUrlsFromServer}
+                  onQueueRemoteUrls={handleQueueRemoteUrls}
+                  onConvertUrlsNow={handleAddUrlsFromServer}
+                  authBearerToken={authBearerToken}
                   onLoadSample={handleLoadSample}
                   onUpdateTarget={handleUpdateTarget}
                   onUpdateOptions={handleUpdateOptions}

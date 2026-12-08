@@ -312,6 +312,10 @@ export interface ConversionQueueItem {
   result?: ConversionResultPayload;
   shareLink?: ShareLinkRecord;
   remoteJobId?: string;
+  remoteSourceUrl?: string;
+  remoteProvider?: string;
+  remoteProviderLabel?: string;
+  remoteProbedSizeBytes?: number | null;
   queueTelemetry?: JobQueueTelemetry;
   error?: string;
 }

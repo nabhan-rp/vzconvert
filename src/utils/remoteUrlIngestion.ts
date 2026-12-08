@@ -1999,9 +1999,40 @@ export async function openGuardedRemoteUrlStream(params: {
     };
   }
 
-  // Path B: Pre-resolve JSON API providers (Yandex Disk, pCloud)
-  let targetFetchUrl = resolved.resolvedFetchUrl;
-  if (resolved.requiresApiPreResolution === 'yandex_disk') {
+  // Path B: Pre-resolve JSON API providers (Yandex Disk, pCloud) & VZ Files metadata
+  const candidateUrls: string[] = [resolved.resolvedFetchUrl, ...resolved.fallbackFetchUrls];
+  let vikingDetectedName: string | null = null;
+
+  if (resolved.provider === 'vz_files' && resolved.vzFilesInfo?.kind === 'viking_hash') {
+    const checkUrl = resolved.vzFilesInfo.vikingCheckUrl || 'https://vikingfile.com/api/check-file';
+    const checkSafety = validatePublicRemoteFetchUrl(checkUrl, {
+      allowLocalDev: params.allowLocalDev,
+    });
+    if (checkSafety.valid && checkSafety.normalizedUrl) {
+      try {
+        const res = await fetchFn(checkSafety.normalizedUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+            'User-Agent': 'VZConvert-ServerIngestion/0.8 (+https://convert.vz.gay)',
+          },
+          body: new URLSearchParams({ hash: resolved.vzFilesInfo.hashOrKey }).toString(),
+        });
+        if (res.ok) {
+          const rawJson = await res.json().catch(() => null);
+          const data = (Array.isArray(rawJson) ? rawJson[0] : rawJson) as {
+            name?: string;
+            filename?: string;
+          } | null;
+          const nm = String(data?.name || data?.filename || '').trim();
+          if (nm) vikingDetectedName = nm;
+        }
+      } catch {
+        // ignore metadata fallback errors
+      }
+    }
+  } else if (resolved.requiresApiPreResolution === 'yandex_disk') {
     const apiRes = await fetchFn(resolved.resolvedFetchUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
@@ -2009,7 +2040,7 @@ export async function openGuardedRemoteUrlStream(params: {
     if (apiRes.ok) {
       const data = (await apiRes.json().catch(() => null)) as { href?: string } | null;
       if (data?.href) {
-        targetFetchUrl = data.href;
+        candidateUrls.unshift(data.href);
       }
     }
   } else if (resolved.requiresApiPreResolution === 'pcloud') {
@@ -2023,59 +2054,86 @@ export async function openGuardedRemoteUrlStream(params: {
         path?: string;
       } | null;
       if (Array.isArray(data?.hosts) && data.hosts[0] && data?.path) {
-        targetFetchUrl = `https://${data.hosts[0]}${data.path}`;
+        candidateUrls.unshift(`https://${data.hosts[0]}${data.path}`);
       }
     }
   }
 
   // Path C: Manual Redirect-Hop Loop (max 5 hops) with SSRF Re-Validation on every hop
   const maxRedirects = 5;
-  let currentUrl = targetFetchUrl;
+  let currentUrl = candidateUrls[0];
   let response: Response | null = null;
+  let lastStatus = 0;
 
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const hopSafety = validatePublicRemoteFetchUrl(currentUrl, {
-      allowLocalDev: params.allowLocalDev,
-    });
-    if (!hopSafety.valid || !hopSafety.normalizedUrl) {
-      throw new Error(
-        hopSafety.reasonId || `Pengalihan tautan (redirect #${hop}) diblokir karena mengarah ke alamat tidak aman.`
-      );
+  for (const startUrl of candidateUrls) {
+    currentUrl = startUrl;
+    let candidateRes: Response | null = null;
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const hopSafety = validatePublicRemoteFetchUrl(currentUrl, {
+        allowLocalDev: params.allowLocalDev,
+      });
+      if (!hopSafety.valid || !hopSafety.normalizedUrl) {
+        throw new Error(
+          hopSafety.reasonId || `Pengalihan tautan (redirect #${hop}) diblokir karena mengarah ke alamat tidak aman.`
+        );
+      }
+
+      const res = await fetchFn(hopSafety.normalizedUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'VZConvert-ServerIngestion/0.8 (+https://convert.vz.gay)',
+          Accept: '*/*',
+        },
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const locationHeader = res.headers.get('location');
+        if (!locationHeader) {
+          throw new Error(`Tautan mengembalikan pengalihan HTTP ${res.status} tanpa header Location.`);
+        }
+        if (hop === maxRedirects) {
+          throw new Error('Tautan terlalu banyak melakukan pengalihan (maksimal 5 redirect).');
+        }
+        currentUrl = new URL(locationHeader, hopSafety.normalizedUrl).toString();
+        continue;
+      }
+
+      candidateRes = res;
+      lastStatus = res.status;
+      break;
     }
 
-    const res = await fetchFn(hopSafety.normalizedUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        'User-Agent': 'VZConvert-ServerIngestion/0.8 (+https://convert.vz.gay)',
-        Accept: '*/*',
-      },
-    });
-
-    if (res.status >= 300 && res.status < 400) {
-      const locationHeader = res.headers.get('location');
-      if (!locationHeader) {
-        throw new Error(`Tautan mengembalikan pengalihan HTTP ${res.status} tanpa header Location.`);
-      }
-      if (hop === maxRedirects) {
-        throw new Error('Tautan terlalu banyak melakukan pengalihan (maksimal 5 redirect).');
-      }
-      currentUrl = new URL(locationHeader, hopSafety.normalizedUrl).toString();
-      continue;
+    if (candidateRes && candidateRes.ok) {
+      response = candidateRes;
+      break;
     }
-
-    response = res;
-    break;
+    try {
+      await candidateRes?.body?.cancel();
+    } catch {
+      // ignore
+    }
   }
 
   if (!response || !response.ok) {
     throw new Error(
-      `Gagal mengambil berkas dari tautan (${resolved.providerLabel}, HTTP ${response?.status || 502}). Pastikan tautan bersifat publik.`
+      `Gagal mengambil berkas dari tautan (${resolved.providerLabel}, HTTP ${lastStatus || 502}). Pastikan tautan bersifat publik.`
     );
   }
 
+  const enrichedResolved: ResolvedCloudUrlTarget = vikingDetectedName
+    ? {
+        ...resolved,
+        inferredFileName: vikingDetectedName,
+        inferredExtension: vikingDetectedName.includes('.')
+          ? detectFormatFromFileName(vikingDetectedName)
+          : resolved.inferredExtension,
+      }
+    : resolved;
+
   const { fileName, extension } = resolveFileNameAndExtensionFromResponse({
-    resolvedTarget: resolved,
+    resolvedTarget: enrichedResolved,
     finalUrl: currentUrl,
     contentDisposition: response.headers.get('content-disposition'),
     contentType: response.headers.get('content-type'),
@@ -2147,3 +2205,888 @@ export async function openGuardedRemoteUrlStream(params: {
     maxAllowedMb: quotaValidation.maxAllowedMb,
   };
 }
+
+// ── 8. Lightweight Server-Side Metadata Probe (0-Byte Client Quota, No Full Download) ──
+
+/**
+ * Sniffs a canonical supported input extension from the first 512 bytes of a stream
+ * when an extensionless URL (e.g. `files.vz.gay/?f=...` or Google Drive) serves
+ * `application/octet-stream` without a `Content-Disposition` filename.
+ */
+export function sniffExtensionFromMagicBytes(firstBytes: Uint8Array): string | null {
+  if (!firstBytes || firstBytes.byteLength < 4) return null;
+  const b = firstBytes;
+
+  // PDF: %PDF-
+  if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';
+  // PNG: 89 50 4E 47
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'png';
+  // JPEG: FF D8 FF
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpg';
+  // GIF: GIF8
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'gif';
+  // RIFF container (WEBP / WAV / AVI)
+  if (b.byteLength >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) {
+    const fourcc = String.fromCharCode(b[8], b[9], b[10], b[11]);
+    if (fourcc === 'WEBP') return 'webp';
+    if (fourcc === 'WAVE') return 'wav';
+    if (fourcc === 'AVI ') return 'avi';
+  }
+  // BMP: BM
+  if (b[0] === 0x42 && b[1] === 0x4d) return 'bmp';
+  // TIFF: II*\0 or MM\0*
+  if (
+    (b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a && b[3] === 0x00) ||
+    (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0x00 && b[3] === 0x2a)
+  ) {
+    return 'tiff';
+  }
+  // PSD: 8BPS
+  if (b[0] === 0x38 && b[1] === 0x42 && b[2] === 0x50 && b[3] === 0x53) return 'psd';
+  // ICO: 00 00 01 00
+  if (b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00) return 'ico';
+  // 7z: 37 7A BC AF 27 1C
+  if (
+    b.byteLength >= 6 &&
+    b[0] === 0x37 &&
+    b[1] === 0x7a &&
+    b[2] === 0xbc &&
+    b[3] === 0xaf &&
+    b[4] === 0x27 &&
+    b[5] === 0x1c
+  ) {
+    return '7z';
+  }
+  // RAR: Rar!
+  if (b[0] === 0x52 && b[1] === 0x61 && b[2] === 0x72 && b[3] === 0x21) return 'rar';
+  // GZIP: 1F 8B
+  if (b[0] === 0x1f && b[1] === 0x8b) return 'gz';
+  // Zstandard: 28 B5 2F FD
+  if (b[0] === 0x28 && b[1] === 0xb5 && b[2] === 0x2f && b[3] === 0xfd) return 'zst';
+  // BZip2: BZh
+  if (b[0] === 0x42 && b[1] === 0x5a && b[2] === 0x68) return 'bz2';
+  // XZ: FD 37 7A 58 5A 00
+  if (
+    b.byteLength >= 6 &&
+    b[0] === 0xfd &&
+    b[1] === 0x37 &&
+    b[2] === 0x7a &&
+    b[3] === 0x58 &&
+    b[4] === 0x5a &&
+    b[5] === 0x00
+  ) {
+    return 'xz';
+  }
+  // FLAC: fLaC
+  if (b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43) return 'flac';
+  // OGG: OggS
+  if (b[0] === 0x4f && b[1] === 0x67 && b[2] === 0x67 && b[3] === 0x53) return 'ogg';
+  // MP3: ID3 or frame sync
+  if (
+    (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) ||
+    (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)
+  ) {
+    return 'mp3';
+  }
+  // EBML (Matroska / WebM): 1A 45 DF A3
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) {
+    const headAscii = new TextDecoder('latin1').decode(b.subarray(0, Math.min(b.byteLength, 64)));
+    return headAscii.includes('webm') ? 'webm' : 'mkv';
+  }
+  // ISO Base Media (MP4 / MOV / M4A / HEIC / AVIF): ....ftyp
+  if (b.byteLength >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+    const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+    if (brand === 'avif' || brand === 'avis') return 'avif';
+    if (brand === 'heic' || brand === 'heix' || brand === 'mif1' || brand === 'msf1') return 'heic';
+    if (brand === 'qt  ') return 'mov';
+    if (brand === 'm4a ' || brand === 'm4b ') return 'm4a';
+    return 'mp4';
+  }
+  // WOFF / WOFF2 / OTF / TTF
+  if (b[0] === 0x77 && b[1] === 0x4f && b[2] === 0x46 && b[3] === 0x32) return 'woff2';
+  if (b[0] === 0x77 && b[1] === 0x4f && b[2] === 0x46 && b[3] === 0x46) return 'woff';
+  if (b[0] === 0x4f && b[1] === 0x54 && b[2] === 0x54 && b[3] === 0x4f) return 'otf';
+  if (b[0] === 0x00 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return 'ttf';
+  // OLE2 legacy Office (DOC / XLS / PPT): D0 CF 11 E0
+  if (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) return 'doc';
+  // ZIP-based container (ZIP / DOCX / XLSX / PPTX / EPUB / ODT / VZPKG): PK\x03\x04
+  if (b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) {
+    const snippet = new TextDecoder('latin1').decode(b.subarray(0, Math.min(b.byteLength, 512)));
+    if (snippet.includes('application/epub+zip')) return 'epub';
+    if (snippet.includes('application/vnd.oasis.opendocument.text')) return 'odt';
+    if (snippet.includes('application/vnd.oasis.opendocument.spreadsheet')) return 'ods';
+    if (snippet.includes('application/vnd.oasis.opendocument.presentation')) return 'odp';
+    if (snippet.includes('application/vnd.vzdesk.docs+zip')) return 'vzdoc';
+    if (snippet.includes('application/vnd.vzdesk.sheets+zip')) return 'vzsheet';
+    if (snippet.includes('application/vnd.vzdesk.presentations+zip')) return 'vzslide';
+    if (snippet.includes('word/')) return 'docx';
+    if (snippet.includes('xl/')) return 'xlsx';
+    if (snippet.includes('ppt/')) return 'pptx';
+    return 'zip';
+  }
+
+  // Text-based formats (SVG, XML, JSON, RTF)
+  const headText = new TextDecoder('utf-8', { fatal: false })
+    .decode(b.subarray(0, Math.min(b.byteLength, 256)))
+    .replace(/^\uFEFF/, '')
+    .trimStart();
+  if (headText.startsWith('{\\rtf')) return 'rtf';
+  if (headText.startsWith('<svg') || (headText.startsWith('<?xml') && headText.includes('<svg'))) {
+    return 'svg';
+  }
+  if (headText.startsWith('<?xml')) return 'xml';
+  if (headText.startsWith('{') || headText.startsWith('[')) return 'json';
+
+  return null;
+}
+
+export interface RemoteUrlProbeResult {
+  url: string;
+  ok: boolean;
+  provider: CloudUrlProviderKey;
+  providerLabel: string;
+  fileName: string | null;
+  sourceExt: string | null;
+  category: FormatCategory | null;
+  sizeBytes: number | null;
+  maxAllowedMb: number | null;
+  supportedTargets: string[];
+  defaultTargetExt: string | null;
+  probedVia: 'viking_api' | 'vz_desk_api' | 'http_range' | 'http_head' | 'url_inferred' | 'error';
+  vzDeskDlpMatrix?: VzDeskPermissionMatrixState;
+  error?: string;
+}
+
+function parseTotalSizeFromHeaders(headers: Headers): number | null {
+  const contentRange = headers.get('content-range');
+  if (contentRange) {
+    const match = contentRange.match(/\/\s*(\d+)\s*$/);
+    if (match && match[1]) {
+      const total = Number(match[1]);
+      if (Number.isFinite(total) && total >= 0) return total;
+    }
+  }
+  const contentLength = headers.get('content-length');
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    const parsed = Number(contentLength.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Picks a sensible default target format for a given source extension when the user
+ * has not chosen one yet (never forcing everything to PDF unless PDF is genuinely ideal).
+ */
+export function pickSmartDefaultTarget(sourceExt: string, preferredTarget?: string | null): string {
+  const targets = getSupportedTargets(sourceExt);
+  if (targets.length === 0) return 'pdf';
+
+  if (preferredTarget) {
+    const prefNorm = normalizeExtension(preferredTarget);
+    if (prefNorm && prefNorm !== sourceExt && targets.includes(prefNorm)) {
+      return prefNorm;
+    }
+  }
+
+  const spec = getFormatSpec(sourceExt);
+  const categoryDefaults: Record<FormatCategory, string[]> = {
+    image: ['webp', 'png', 'jpg', 'pdf'],
+    video: ['mp4', 'webm', 'mp3', 'gif'],
+    audio: ['mp3', 'wav', 'flac', 'm4a'],
+    document: ['pdf', 'docx', 'txt', 'md'],
+    spreadsheet: ['xlsx', 'csv', 'pdf', 'json'],
+    presentation: ['pdf', 'pptx', 'png'],
+    ebook: ['epub', 'pdf', 'txt'],
+    archive: ['zip', '7z', 'tar.gz'],
+    vector: ['svg', 'png', 'pdf'],
+    cad: ['pdf', 'svg', 'png', 'dxf'],
+    font: ['woff2', 'ttf', 'otf'],
+    vz_native: ['pdf', 'docx', 'xlsx', 'md', 'json'],
+  };
+
+  if (spec) {
+    for (const candidate of categoryDefaults[spec.category] || []) {
+      if (candidate !== sourceExt && targets.includes(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  return targets[0];
+}
+
+/**
+ * Performs a lightweight server-side metadata probe for a remote URL WITHOUT downloading
+ * the full file body (0 bytes client bandwidth). Resolves actual filename, extension,
+ * byte size, VZ Desk 4-matrix DLP compliance, and valid N-to-M conversion targets.
+ */
+export async function probeRemoteUrlMetadata(params: {
+  rawUrl: string;
+  isAuthenticated: boolean;
+  quotaPolicy?: VzQuotaPolicy;
+  allowLocalDev?: boolean;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<RemoteUrlProbeResult> {
+  const fetchFn = params.fetchImpl || fetch;
+  const policy = params.quotaPolicy || resolveQuotaPolicy();
+  const timeoutMs = Math.max(1500, Math.min(12000, params.timeoutMs || 7000));
+
+  const safety = validatePublicRemoteFetchUrl(params.rawUrl, {
+    allowLocalDev: params.allowLocalDev,
+  });
+  if (!safety.valid || !safety.normalizedUrl) {
+    return {
+      url: params.rawUrl,
+      ok: false,
+      provider: 'direct_http',
+      providerLabel: 'URL tidak valid',
+      fileName: null,
+      sourceExt: null,
+      category: null,
+      sizeBytes: null,
+      maxAllowedMb: null,
+      supportedTargets: [],
+      defaultTargetExt: null,
+      probedVia: 'error',
+      error: safety.reasonId || 'Tautan URL tidak valid.',
+    };
+  }
+
+  const resolved = resolveCloudProviderUrl(safety.normalizedUrl);
+
+  const fetchWithTimeout = async (url: string, init: RequestInit): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchFn(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const buildValidatedResult = (args: {
+    fileName: string | null;
+    extCandidate: string | null;
+    sizeBytes: number | null;
+    probedVia: RemoteUrlProbeResult['probedVia'];
+    vzDeskDlpMatrix?: VzDeskPermissionMatrixState;
+  }): RemoteUrlProbeResult => {
+    const extCheck = validateInputFormatExtension(args.extCandidate || args.fileName || '');
+    if (!extCheck.allowed || !extCheck.spec) {
+      return {
+        url: params.rawUrl,
+        ok: false,
+        provider: resolved.provider,
+        providerLabel: resolved.providerLabel,
+        fileName: args.fileName,
+        sourceExt: extCheck.normalizedExt || null,
+        category: null,
+        sizeBytes: args.sizeBytes,
+        maxAllowedMb: null,
+        supportedTargets: [],
+        defaultTargetExt: null,
+        probedVia: args.probedVia,
+        error:
+          extCheck.reasonId ||
+          'Ekstensi berkas dari tautan tidak didukung atau diblokir demi keamanan.',
+      };
+    }
+
+    const safeName = args.fileName
+      ? sanitizeShareFileName(args.fileName, extCheck.normalizedExt)
+      : `remote-file.${extCheck.normalizedExt}`;
+
+    const quotaCheck = validateFileAgainstQuota(
+      safeName,
+      args.sizeBytes ?? 0,
+      params.isAuthenticated,
+      policy
+    );
+    if (!quotaCheck.allowed) {
+      return {
+        url: params.rawUrl,
+        ok: false,
+        provider: resolved.provider,
+        providerLabel: resolved.providerLabel,
+        fileName: safeName,
+        sourceExt: extCheck.normalizedExt,
+        category: extCheck.spec.category,
+        sizeBytes: args.sizeBytes,
+        maxAllowedMb: quotaCheck.maxAllowedMb,
+        supportedTargets: [],
+        defaultTargetExt: null,
+        probedVia: args.probedVia,
+        error: quotaCheck.reasonId || 'Ukuran berkas melebihi batas kuota.',
+      };
+    }
+
+    const supportedTargets = getSupportedTargets(extCheck.normalizedExt);
+    return {
+      url: params.rawUrl,
+      ok: true,
+      provider: resolved.provider,
+      providerLabel: resolved.providerLabel,
+      fileName: safeName,
+      sourceExt: extCheck.normalizedExt,
+      category: extCheck.spec.category,
+      sizeBytes: args.sizeBytes,
+      maxAllowedMb: quotaCheck.maxAllowedMb,
+      supportedTargets,
+      defaultTargetExt: pickSmartDefaultTarget(extCheck.normalizedExt),
+      probedVia: args.probedVia,
+      ...(args.vzDeskDlpMatrix ? { vzDeskDlpMatrix: args.vzDeskDlpMatrix } : {}),
+    };
+  };
+
+  try {
+    // Path 1: VZ Desk (`*.vz.gay/s/$slug`) — lightweight JSON metadata + 4-Matrix DLP check
+    if (resolved.provider === 'vz_desk' && resolved.vzDeskInfo) {
+      const candidateApis = [resolved.resolvedFetchUrl, ...resolved.fallbackFetchUrls];
+      let deskJson: Record<string, unknown> | null = null;
+      let lastStatus = 0;
+
+      for (const apiUrl of candidateApis) {
+        const apiSafety = validatePublicRemoteFetchUrl(apiUrl, {
+          allowLocalDev: params.allowLocalDev,
+        });
+        if (!apiSafety.valid) continue;
+        try {
+          const res = await fetchWithTimeout(apiUrl, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'VZConvert-ServerProbe/0.8 (+https://convert.vz.gay)',
+            },
+          });
+          lastStatus = res.status;
+          if (res.ok) {
+            const parsed = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            if (parsed && (parsed.document || parsed.id || parsed.title || parsed.sharing)) {
+              deskJson = parsed;
+              break;
+            }
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+
+      if (!deskJson) {
+        return {
+          url: params.rawUrl,
+          ok: false,
+          provider: 'vz_desk',
+          providerLabel: resolved.providerLabel,
+          fileName: resolved.inferredFileName,
+          sourceExt: resolved.inferredExtension,
+          category: 'vz_native',
+          sizeBytes: null,
+          maxAllowedMb: null,
+          supportedTargets: [],
+          defaultTargetExt: null,
+          probedVia: 'vz_desk_api',
+          error: `Dokumen VZ Desk (${resolved.vzDeskInfo.slug}) tidak ditemukan atau tidak publik (HTTP ${lastStatus || 404}).`,
+        };
+      }
+
+      const dlp = evaluateVzDeskShareDlpPolicy(deskJson);
+      const doc =
+        deskJson.document && typeof deskJson.document === 'object'
+          ? (deskJson.document as Record<string, unknown>)
+          : deskJson;
+      const rawType = String(
+        doc.type || doc.docType || doc.appType || resolved.vzDeskInfo.hostSpec.appType || 'docs'
+      )
+        .toLowerCase()
+        .trim();
+      const nativeExt =
+        VZ_DESK_APPTYPE_TO_EXT[rawType] || resolved.vzDeskInfo.hostSpec.nativeExt || 'vzdoc';
+      const title = String(doc.title || resolved.vzDeskInfo.slug).trim() || resolved.vzDeskInfo.slug;
+      const estSize = new TextEncoder().encode(JSON.stringify(doc)).byteLength;
+
+      if (!dlp.allowed) {
+        return {
+          url: params.rawUrl,
+          ok: false,
+          provider: 'vz_desk',
+          providerLabel: resolved.providerLabel,
+          fileName: sanitizeShareFileName(`${title}.${nativeExt}`, nativeExt),
+          sourceExt: nativeExt,
+          category: 'vz_native',
+          sizeBytes: estSize,
+          maxAllowedMb: null,
+          supportedTargets: [],
+          defaultTargetExt: null,
+          probedVia: 'vz_desk_api',
+          vzDeskDlpMatrix: dlp.matrix,
+          error: dlp.reasonId || 'Konversi diblokir oleh kebijakan 4-matriks izin privasi VZ Desk.',
+        };
+      }
+
+      return buildValidatedResult({
+        fileName: `${title}.${nativeExt}`,
+        extCandidate: nativeExt,
+        sizeBytes: estSize,
+        probedVia: 'vz_desk_api',
+        vzDeskDlpMatrix: dlp.matrix,
+      });
+    }
+
+    // Path 2: VZ Files (`files.vz.gay/?f=<hash>`) — VikingFile `check-file` metadata API (no download!)
+    if (resolved.provider === 'vz_files' && resolved.vzFilesInfo?.kind === 'viking_hash') {
+      const hash = resolved.vzFilesInfo.hashOrKey;
+      const checkUrl = resolved.vzFilesInfo.vikingCheckUrl || 'https://vikingfile.com/api/check-file';
+      const checkSafety = validatePublicRemoteFetchUrl(checkUrl, {
+        allowLocalDev: params.allowLocalDev,
+      });
+      if (checkSafety.valid && checkSafety.normalizedUrl) {
+        try {
+          const formBody = new URLSearchParams({ hash }).toString();
+          const res = await fetchWithTimeout(checkSafety.normalizedUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+              'User-Agent': 'VZConvert-ServerProbe/0.8 (+https://convert.vz.gay)',
+            },
+            body: formBody,
+          });
+          if (res.ok) {
+            const rawJson = await res.json().catch(() => null);
+            const payload = (Array.isArray(rawJson) ? rawJson[0] : rawJson) as {
+              exist?: boolean;
+              exists?: boolean;
+              name?: string;
+              filename?: string;
+              size?: number | string;
+              error?: string;
+            } | null;
+            if (payload && (payload.exist === false || payload.exists === false)) {
+              return {
+                url: params.rawUrl,
+                ok: false,
+                provider: 'vz_files',
+                providerLabel: resolved.providerLabel,
+                fileName: null,
+                sourceExt: null,
+                category: null,
+                sizeBytes: null,
+                maxAllowedMb: null,
+                supportedTargets: [],
+                defaultTargetExt: null,
+                probedVia: 'viking_api',
+                error: `Berkas VZ Files (${hash}) tidak ditemukan atau telah kedaluwarsa.`,
+              };
+            }
+            const detectedName = String(payload?.name || payload?.filename || '').trim();
+            const detectedSize =
+              payload?.size !== undefined && Number.isFinite(Number(payload.size))
+                ? Number(payload.size)
+                : null;
+            if (detectedName) {
+              return buildValidatedResult({
+                fileName: detectedName,
+                extCandidate: detectedName,
+                sizeBytes: detectedSize,
+                probedVia: 'viking_api',
+              });
+            }
+          }
+        } catch {
+          // Fall through to HTTP Range/HEAD probe below
+        }
+      }
+    }
+
+    // Path 3: Pre-resolve JSON APIs (Yandex Disk, pCloud)
+    const candidateFetchUrls: string[] = [resolved.resolvedFetchUrl, ...resolved.fallbackFetchUrls];
+    if (resolved.requiresApiPreResolution === 'yandex_disk') {
+      try {
+        const apiRes = await fetchWithTimeout(resolved.resolvedFetchUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (apiRes.ok) {
+          const data = (await apiRes.json().catch(() => null)) as { href?: string } | null;
+          if (data?.href) candidateFetchUrls.unshift(data.href);
+        }
+      } catch {
+        // fall through
+      }
+    } else if (resolved.requiresApiPreResolution === 'pcloud') {
+      try {
+        const apiRes = await fetchWithTimeout(resolved.resolvedFetchUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (apiRes.ok) {
+          const data = (await apiRes.json().catch(() => null)) as {
+            hosts?: string[];
+            path?: string;
+          } | null;
+          if (Array.isArray(data?.hosts) && data.hosts[0] && data?.path) {
+            candidateFetchUrls.unshift(`https://${data.hosts[0]}${data.path}`);
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    // Path 4: Guarded HTTP Range (0-511 bytes) / HEAD probe with manual SSRF redirect-hop checks
+    const maxRedirects = 5;
+    let lastHttpStatus = 0;
+
+    for (const startUrl of candidateFetchUrls) {
+      let currentUrl = startUrl;
+      let response: Response | null = null;
+      let usedRange = true;
+
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        const hopSafety = validatePublicRemoteFetchUrl(currentUrl, {
+          allowLocalDev: params.allowLocalDev,
+        });
+        if (!hopSafety.valid || !hopSafety.normalizedUrl) {
+          return {
+            url: params.rawUrl,
+            ok: false,
+            provider: resolved.provider,
+            providerLabel: resolved.providerLabel,
+            fileName: null,
+            sourceExt: null,
+            category: null,
+            sizeBytes: null,
+            maxAllowedMb: null,
+            supportedTargets: [],
+            defaultTargetExt: null,
+            probedVia: 'error',
+            error:
+              hopSafety.reasonId ||
+              `Pengalihan tautan (redirect #${hop}) diblokir karena mengarah ke alamat tidak aman.`,
+          };
+        }
+
+        let res: Response;
+        try {
+          res = await fetchWithTimeout(hopSafety.normalizedUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: {
+              'User-Agent': 'VZConvert-ServerProbe/0.8 (+https://convert.vz.gay)',
+              Accept: '*/*',
+              Range: 'bytes=0-511',
+            },
+          });
+        } catch {
+          response = null;
+          break;
+        }
+
+        if (res.status >= 300 && res.status < 400) {
+          try {
+            await res.body?.cancel();
+          } catch {
+            // ignore
+          }
+          const locationHeader = res.headers.get('location');
+          if (!locationHeader || hop === maxRedirects) {
+            response = null;
+            break;
+          }
+          currentUrl = new URL(locationHeader, hopSafety.normalizedUrl).toString();
+          continue;
+        }
+
+        if (res.status === 405 || res.status === 416) {
+          try {
+            await res.body?.cancel();
+          } catch {
+            // ignore
+          }
+          usedRange = false;
+          try {
+            res = await fetchWithTimeout(hopSafety.normalizedUrl, {
+              method: 'HEAD',
+              redirect: 'manual',
+              headers: {
+                'User-Agent': 'VZConvert-ServerProbe/0.8 (+https://convert.vz.gay)',
+              },
+            });
+          } catch {
+            response = null;
+            break;
+          }
+        }
+
+        response = res;
+        lastHttpStatus = res.status;
+        break;
+      }
+
+      if (!response || (!response.ok && response.status !== 206)) {
+        try {
+          await response?.body?.cancel();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      // Read at most the first 512 bytes for magic-byte sniffing & malware guard, then cancel stream immediately
+      let firstBytes = new Uint8Array(0);
+      if (usedRange && response.body) {
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let collected = 0;
+        try {
+          while (collected < 512) {
+            const { value, done } = await reader.read();
+            if (done || !value) break;
+            const piece = value instanceof Uint8Array ? value : new Uint8Array(value);
+            const needed = Math.min(piece.byteLength, 512 - collected);
+            chunks.push(piece.subarray(0, needed));
+            collected += needed;
+            if (collected >= 512) break;
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        if (collected > 0) {
+          firstBytes = new Uint8Array(collected);
+          let offset = 0;
+          for (const c of chunks) {
+            firstBytes.set(c, offset);
+            offset += c.byteLength;
+          }
+        }
+      } else {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // ignore
+        }
+      }
+
+      const contentDisposition = response.headers.get('content-disposition');
+      const contentType = response.headers.get('content-type');
+      const sizeBytes = parseTotalSizeFromHeaders(response.headers);
+      const rawMime = String(contentType || '').split(';')[0].trim().toLowerCase();
+      const cdName = extractFileNameFromContentDisposition(contentDisposition);
+
+      // Guard against cloud storage / file-host SPA HTML pages masquerading as `.html` files
+      const isCloudFileHost =
+        resolved.provider === 'vz_files' ||
+        resolved.provider === 'google_drive' ||
+        resolved.provider === 'dropbox' ||
+        resolved.provider === 'onedrive' ||
+        resolved.provider === 'box' ||
+        resolved.provider === 'nextcloud' ||
+        resolved.provider === 'pcloud' ||
+        resolved.provider === 'yandex_disk' ||
+        resolved.provider === 'terabox' ||
+        resolved.provider === 'sync_com';
+      const explicitlyHtmlName = Boolean(
+        (cdName && /\.html?$/i.test(cdName)) ||
+          (resolved.inferredExtension && (resolved.inferredExtension === 'html' || resolved.inferredExtension === 'htm'))
+      );
+      if (isCloudFileHost && rawMime === 'text/html' && !explicitlyHtmlName) {
+        continue;
+      }
+
+      const resolvedMeta = resolveFileNameAndExtensionFromResponse({
+        resolvedTarget: resolved,
+        finalUrl: currentUrl,
+        contentDisposition,
+        contentType,
+      });
+
+      let detectedExt = resolvedMeta.extension;
+      let detectedFileName = resolvedMeta.fileName;
+
+      // Sniff magic bytes when headers didn't yield a supported extension
+      if ((!detectedExt || !isSupportedInputFormatExtension(detectedExt)) && firstBytes.byteLength > 0) {
+        const sniffed = sniffExtensionFromMagicBytes(firstBytes);
+        if (sniffed) {
+          detectedExt = sniffed;
+          const baseStem = detectedFileName.replace(/\.[^/.]+$/, '') || 'remote-file';
+          detectedFileName = `${baseStem}.${sniffed}`;
+        }
+      }
+
+      // Run magic-byte malware / HTML masquerade firewall on the first 512 bytes
+      if (firstBytes.byteLength > 0 && detectedExt) {
+        const magicCheck = inspectMagicBytesForMaliciousPayload(firstBytes, detectedExt);
+        if (!magicCheck.safe) {
+          // If the server returned an HTML preview page on the first URL, try fallback URL before failing
+          if (
+            magicCheck.detectedSignature === 'HTML_WEB_PAGE_INSTEAD_OF_FILE' &&
+            candidateFetchUrls.length > 1 &&
+            startUrl !== candidateFetchUrls[candidateFetchUrls.length - 1]
+          ) {
+            continue;
+          }
+          return {
+            url: params.rawUrl,
+            ok: false,
+            provider: resolved.provider,
+            providerLabel: resolved.providerLabel,
+            fileName: detectedFileName,
+            sourceExt: detectedExt,
+            category: null,
+            sizeBytes,
+            maxAllowedMb: null,
+            supportedTargets: [],
+            defaultTargetExt: null,
+            probedVia: usedRange ? 'http_range' : 'http_head',
+            error: magicCheck.reasonId || 'Berkas berbahaya atau halaman HTML terdeteksi.',
+          };
+        }
+      }
+
+      if (detectedExt) {
+        return buildValidatedResult({
+          fileName: detectedFileName,
+          extCandidate: detectedExt,
+          sizeBytes,
+          probedVia: usedRange ? 'http_range' : 'http_head',
+        });
+      }
+    }
+
+    // Fallback: if network probe could not determine headers but URL itself had a valid inferred extension
+    if (resolved.inferredExtension) {
+      return buildValidatedResult({
+        fileName: resolved.inferredFileName,
+        extCandidate: resolved.inferredExtension,
+        sizeBytes: null,
+        probedVia: 'url_inferred',
+      });
+    }
+
+    return {
+      url: params.rawUrl,
+      ok: false,
+      provider: resolved.provider,
+      providerLabel: resolved.providerLabel,
+      fileName: resolved.inferredFileName,
+      sourceExt: null,
+      category: null,
+      sizeBytes: null,
+      maxAllowedMb: null,
+      supportedTargets: [],
+      defaultTargetExt: null,
+      probedVia: 'error',
+      error:
+        lastHttpStatus > 0
+          ? `Server sumber (${resolved.providerLabel}) mengembalikan HTTP ${lastHttpStatus}. Pastikan tautan publik dan tidak memerlukan login.`
+          : `Metadata berkas dari ${resolved.providerLabel} belum dapat dideteksi otomatis. Anda dapat memilih format sumber & tujuan secara manual.`,
+    };
+  } catch (err) {
+    if (resolved.inferredExtension) {
+      return buildValidatedResult({
+        fileName: resolved.inferredFileName,
+        extCandidate: resolved.inferredExtension,
+        sizeBytes: null,
+        probedVia: 'url_inferred',
+      });
+    }
+    return {
+      url: params.rawUrl,
+      ok: false,
+      provider: resolved.provider,
+      providerLabel: resolved.providerLabel,
+      fileName: resolved.inferredFileName,
+      sourceExt: null,
+      category: null,
+      sizeBytes: null,
+      maxAllowedMb: null,
+      supportedTargets: [],
+      defaultTargetExt: null,
+      probedVia: 'error',
+      error:
+        err instanceof Error
+          ? err.message
+          : `Gagal memeriksa metadata tautan (${resolved.providerLabel}).`,
+    };
+  }
+}
+
+export interface NormalizedRemoteUrlConvertRequestItem {
+  url: string;
+  targetFormat: string | null;
+  preferredSourceExt: string | null;
+  options?: Record<string, unknown>;
+}
+
+/**
+ * Normalizes both per-item (`items: [{ url, targetFormat, preferredSourceExt, options }]`)
+ * and legacy batch (`urls: string[]`, `targetFormat`) request payloads for `POST /api/v1/convert/from-url`.
+ */
+export function normalizeUrlConversionItems(body: Record<string, unknown>): {
+  urls: string[];
+  perUrlSpec: Map<string, NormalizedRemoteUrlConvertRequestItem>;
+} {
+  const defaultTarget = body.targetFormat ? normalizeExtension(String(body.targetFormat)) : null;
+  const defaultSource = body.preferredSourceExt
+    ? normalizeExtension(String(body.preferredSourceExt))
+    : null;
+  const perUrlSpec = new Map<string, NormalizedRemoteUrlConvertRequestItem>();
+  const urls: string[] = [];
+
+  if (Array.isArray(body.items) && body.items.length > 0) {
+    for (const rawItem of body.items) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const obj = rawItem as Record<string, unknown>;
+      const url = String(obj.url || '').trim();
+      if (!url) continue;
+      urls.push(url);
+      perUrlSpec.set(url, {
+        url,
+        targetFormat: obj.targetFormat
+          ? normalizeExtension(String(obj.targetFormat))
+          : defaultTarget,
+        preferredSourceExt: obj.preferredSourceExt
+          ? normalizeExtension(String(obj.preferredSourceExt))
+          : defaultSource,
+        options:
+          obj.options && typeof obj.options === 'object'
+            ? (obj.options as Record<string, unknown>)
+            : undefined,
+      });
+    }
+    return { urls, perUrlSpec };
+  }
+
+  const rawUrlsList = Array.isArray(body.urls)
+    ? body.urls.map((u) => String(u || '').trim()).filter(Boolean)
+    : typeof body.urls === 'string'
+      ? body.urls
+          .split(/\r?\n/)
+          .map((u) => u.trim())
+          .filter((u) => u && !u.startsWith('#'))
+      : typeof body.url === 'string' && body.url.trim()
+        ? [body.url.trim()]
+        : [];
+
+  for (const url of rawUrlsList) {
+    urls.push(url);
+    perUrlSpec.set(url, {
+      url,
+      targetFormat: defaultTarget,
+      preferredSourceExt: defaultSource,
+      options:
+        body.options && typeof body.options === 'object'
+          ? (body.options as Record<string, unknown>)
+          : undefined,
+    });
+  }
+
+  return { urls, perUrlSpec };
+}
+
