@@ -47,7 +47,29 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MPLBACKEND=Agg \
     XDG_RUNTIME_DIR=/tmp/runtime-niche
 
-# Layer 1: Calibre (Kindle & Legacy E-books)
+# Layer 1a: Graphics, LLVM, ICU & Fonts base (keeps each registry blob < 85 MB)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1-mesa-dri \
+    libllvm15 \
+    libicu72 \
+    fontconfig \
+    fonts-dejavu-core \
+    fonts-liberation2 \
+    ca-certificates \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
+# Layer 1b: Qt6 & WebEngine runtime required by Calibre
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libqt6webenginecore6 \
+    libqt6webengine6-data \
+    libqt6widgets6 \
+    libqt6printsupport6 \
+    libqt6svg6 \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
+# Layer 1c: Calibre (Kindle & Legacy E-books)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     calibre \
   && apt-get clean \

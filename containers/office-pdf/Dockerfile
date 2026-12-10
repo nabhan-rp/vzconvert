@@ -11,12 +11,30 @@
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
+# Layer 1: LibreOffice core runtime & fonts (< 95 MB compressed)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-core-nogui \
+    libreoffice-common \
+    fonts-liberation \
+    fonts-crosextra-carlito \
+    fonts-dejavu-core \
+    fonts-wqy-microhei \
+    ca-certificates \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/libreoffice/help/*
+
+# Layer 2: LibreOffice Writer/Calc/Impress/Draw + Pandoc (< 60 MB compressed)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice-writer-nogui \
     libreoffice-calc-nogui \
     libreoffice-impress-nogui \
     libreoffice-draw-nogui \
     pandoc \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/libreoffice/help/*
+
+# Layer 3: OCR (Tesseract 5 langs + OCRmyPDF), PDF/Ghostscript/qpdf, DjVu, CHM & Node.js (< 85 MB compressed)
+RUN apt-get update && apt-get install -y --no-install-recommends \
     poppler-utils \
     ghostscript \
     qpdf \
@@ -29,14 +47,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-chi-sim \
     ocrmypdf \
     libchm-bin \
-    fonts-liberation \
-    fonts-crosextra-carlito \
-    fonts-dejavu-core \
-    fonts-wqy-microhei \
-    ca-certificates \
     nodejs \
   && apt-get clean \
-  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/libreoffice/help/*
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
 WORKDIR /app
 RUN cat <<'EOF' > /app/server.mjs

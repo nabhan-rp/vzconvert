@@ -12,6 +12,7 @@
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
+# Layer 1: Images, Camera RAW, Vector, Fonts, EXIF & Node.js (~110 MB compressed)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     imagemagick \
     libheif-examples \
@@ -20,11 +21,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dcraw \
     webp \
     icnsutils \
-    mupdf-tools \
     ghostscript \
     librsvg2-bin \
     fontforge-nox \
     woff2 \
+    libimage-exiftool-perl \
+    ca-certificates \
+    nodejs \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
+# Layer 2: MuPDF & Archive compression/extraction tools (~90 MB compressed)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    mupdf-tools \
     p7zip-full \
     unar \
     tar \
@@ -44,9 +53,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
     lz4 \
     brotli \
-    libimage-exiftool-perl \
-    ca-certificates \
-    nodejs \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
