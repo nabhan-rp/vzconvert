@@ -346,10 +346,26 @@ const server = http.createServer(async (req, res) => {
             await runCmd('python3', ['/app/render_dxf.py', inputPath, outputPath]);
           }
         } else if (NICHE_VECTOR_EXTS.has(srcExt)) {
-          await runCmd('inkscape', [inputPath, `--export-filename=${outputPath}`]);
+          const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
+          const inkArgs = [inputPath, `--export-filename=${outputPath}`];
+          if (['png', 'jpg', 'jpeg', 'webp'].includes(dstExt)) {
+            const reqW = Number(opts.maxWidth);
+            const reqH = Number(opts.maxHeight);
+            if (Number.isFinite(reqW) && reqW >= 16 && reqW <= 12000) inkArgs.push(`--export-width=${Math.round(reqW)}`);
+            if (Number.isFinite(reqH) && reqH >= 16 && reqH <= 12000) inkArgs.push(`--export-height=${Math.round(reqH)}`);
+          }
+          await runCmd('inkscape', inkArgs);
         } else if (NICHE_PUBLISHING_EXTS.has(srcExt)) {
           try {
-            await runCmd('inkscape', [inputPath, `--export-filename=${outputPath}`]);
+            const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
+            const inkArgs = [inputPath, `--export-filename=${outputPath}`];
+            if (['png', 'jpg', 'jpeg', 'webp'].includes(dstExt)) {
+              const reqW = Number(opts.maxWidth);
+              const reqH = Number(opts.maxHeight);
+              if (Number.isFinite(reqW) && reqW >= 16 && reqW <= 12000) inkArgs.push(`--export-width=${Math.round(reqW)}`);
+              if (Number.isFinite(reqH) && reqH >= 16 && reqH <= 12000) inkArgs.push(`--export-height=${Math.round(reqH)}`);
+            }
+            await runCmd('inkscape', inkArgs);
           } catch {
             await runCmd('ebook-convert', [inputPath, outputPath]);
           }

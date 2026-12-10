@@ -4,6 +4,7 @@ export const APP_VERSION = 'v0.8.0-dev';
 
 export const ECOSYSTEM_LINKS = [
   { label: 'vz.gay', desc: { id: 'Portal Utama', en: 'Main Portal' }, url: 'https://vz.gay' },
+  { label: 'myaccount.vz.gay', desc: { id: 'Profil Akun VZ', en: 'VZ Account Profile' }, url: 'https://myaccount.vz.gay' },
   { label: 'desk.vz.gay', desc: { id: 'VZ Desk (17 Aplikasi)', en: 'VZ Desk (17 Apps)' }, url: 'https://desk.vz.gay' },
   { label: 'builder.vz.gay', desc: { id: 'VZ Builder (3-in-1)', en: 'VZ Builder (3-in-1)' }, url: 'https://builder.vz.gay' },
   { label: 'fit.vz.gay', desc: { id: 'VZ Fit & Health', en: 'VZ Fit & Health' }, url: 'https://fit.vz.gay' },
@@ -30,6 +31,7 @@ export interface CopyDict {
   navItems: {
     converter: string;
     pdfStudio: string;
+    mediaStudio: string;
     vzPackage: string;
     jobs: string;
     ecosystem: string;
@@ -96,6 +98,7 @@ export const COPY: Record<Language, CopyDict> = {
     navItems: {
       converter: 'Konverter Multi-Ekstensi',
       pdfStudio: 'PDF Studio & OCR',
+      mediaStudio: 'Media Studio Lite',
       vzPackage: 'VZ Package & Arsip',
       jobs: 'Riwayat & Antrean Job',
       ecosystem: 'API & Pengembang',
@@ -105,16 +108,16 @@ export const COPY: Record<Language, CopyDict> = {
     topBar: {
       light: 'Terang',
       dark: 'Gelap',
-      ssoAccount: 'Akun SSO',
+      ssoAccount: 'Akun VZ',
       guestMode: 'Mode Publik',
       portalLink: 'Portal vz.gay',
     },
     hero: {
-      kicker: 'convert.vz.gay · 286 Format · 12 Kategori · OCR 2-Mode & PDF Studio · Retensi Server 3 Jam',
+      kicker: 'convert.vz.gay · 286 Format · 12 Kategori · OCR 2-Mode & PDF Studio · Auto-Hapus 1–3 Jam',
       title: 'Konversi dokumen, Adobe/Corel, RAW, media & paket .vz* tanpa instalasi',
       subtitle:
         'Mendukung katalog lengkap 286 format lintas 12 kategori (Dokumen, Adobe & Corel Suite, Gambar/RAW, Video, Audio, Spreadsheet, Slide, E-book, Arsip .zst/.rar, Vektor, CAD, Fon & Paket VZ) dengan OCR 2-Mode (Ekstrak Teks & Searchable PDF + PIN Anti-Copy).',
-      privacyNote: 'Pemrosesan lokal browser · Auto-hapus server ketat 3 jam · Hybrid 4-Pool Cloudflare ↔ Azure',
+      privacyNote: 'Pemrosesan lokal browser · Auto-hapus 1 jam (ringan) / 3 jam (media besar) · Tombol Hapus Permanen instan',
     },
     dropzone: {
       title: 'Tarik & lepas berkas di sini, atau pilih dari perangkat',
@@ -162,6 +165,7 @@ export const COPY: Record<Language, CopyDict> = {
     navItems: {
       converter: 'Multi-Extension Converter',
       pdfStudio: 'PDF Studio & OCR',
+      mediaStudio: 'Media Studio Lite',
       vzPackage: 'VZ Package & Archives',
       jobs: 'Job History & Queue',
       ecosystem: 'API & Developers',
@@ -171,16 +175,16 @@ export const COPY: Record<Language, CopyDict> = {
     topBar: {
       light: 'Light',
       dark: 'Dark',
-      ssoAccount: 'SSO Account',
+      ssoAccount: 'VZ Account',
       guestMode: 'Public Mode',
       portalLink: 'vz.gay Portal',
     },
     hero: {
-      kicker: 'convert.vz.gay · 286 Formats · 12 Categories · 2-Mode OCR & PDF Studio · 3-Hour Retention',
+      kicker: 'convert.vz.gay · 286 Formats · 12 Categories · 2-Mode OCR & PDF Studio · 1h–3h Auto-Delete',
       title: 'Convert documents, Adobe/Corel, RAW, media & .vz* packages with zero installs',
       subtitle:
         'Covers 286 formats across 12 categories (Documents, Adobe & Corel Suites, Images/RAW, Video, Audio, Spreadsheets, Slides, E-books, .zst/.rar Archives, Vector, CAD, Fonts & VZ Native) with 2-Mode OCR (Text Extract & Searchable PDF + Anti-Copy PIN).',
-      privacyNote: 'Local browser processing · Strict 3-hour server auto-deletion · 4-Pool Hybrid Cloudflare ↔ Azure',
+      privacyNote: 'Local browser processing · 1h (lightweight) / 3h (heavy media) auto-delete · Instant Delete Now button',
     },
     dropzone: {
       title: 'Drag & drop files here, or browse from your device',
@@ -234,29 +238,29 @@ export interface ChangelogReleaseEntry {
 export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
   {
     version: 'v0.8.0-dev',
-    date: '2026-12-07',
+    date: '2026-12-09',
     channel: 'dev',
     tags: ['formats', 'architecture', 'security', 'seo'],
     summaryMetrics: {
-      id: '286 Format (+32 Adobe & Corel) · OCR 2-Mode Searchable PDF + PIN Anti-Copy · 50:50 Hybrid 4-Pool CF ↔ Azure',
-      en: '286 Formats (+32 Adobe & Corel) · 2-Mode OCR Searchable PDF + Anti-Copy PIN · 50:50 4-Pool CF ↔ Azure Hybrid',
+      id: '286 Format (+32 Adobe & Corel) · Akun VZ OIDC PKCE & myaccount.vz.gay · OCR 2-Mode Searchable PDF · Konversi Tautan URL',
+      en: '286 Formats (+32 Adobe & Corel) · VZ Account OIDC PKCE & myaccount.vz.gay · 2-Mode OCR Searchable PDF · URL Link Conversion',
     },
     title: {
-      id: 'Ekspansi 32 Format Adobe & Corel (286 Total), OCR Searchable PDF 2-Mode + PIN Anti-Copy & Sinkronisasi Penuh 4 Pool Azure 50:50',
-      en: '32 New Adobe & Corel Formats (286 Total), 2-Mode OCR Searchable PDF + Anti-Copy PIN & Full 50:50 4-Pool Azure Parity',
+      id: 'Migrasi Akun VZ (accounts.vz.gay & myaccount.vz.gay), Konversi dari Tautan URL, 32 Format Adobe & Corel (286 Total) & OCR 2-Mode',
+      en: 'VZ Account Migration (accounts.vz.gay & myaccount.vz.gay), URL Link Conversion, 32 New Adobe & Corel Formats (286 Total) & 2-Mode OCR',
     },
     highlights: {
       id: [
-        'Memperluas katalog menjadi 286 format lintas 12 kategori dengan penambahan 32 ekstensi keluarga Adobe & Corel: Publishing & Form (INDD, IDML, INDT, FM, MIF, XMP, XFDF, FDF, PRPROJ, AEPX), Vektor & UI (AIT, XD, FXG, CDT, CMX, CSL, WPG, CCX, DES), Aset & Raster (ASE, ACO, ACT, GRD, ABR, CUBE, CPT, PSP, PSPIMAGE, RIF), Office Corel (QPW, SHW), serta video F4V — lengkap dengan parser lokal browser berkecepatan instan untuk 16 format berbasis XML/ZIP/palet.',
-        'Menghadirkan OCR PDF 2-Mode di PDF Studio & Opsi Lanjutan: Opsi 1 OCR Ekstrak Teks (.txt/.md) yang sudah ada tetap dipertahankan, ditambah Opsi 2 OCR Searchable Text PDF rapi tanpa teks tumpang-tindih dengan pilihan sub-mode Dual-Layer Sandwiched (lapisan teks transparan terkalibrasi) dan Reflowed Clean PDF (dokumen A4 bersih), plus opsi Kunci Salin Teks (Anti-Copy PIN via qpdf --extract=n).',
-        'Menyinkronkan penuh keempat pool Azure Container Apps (Media /split & /merge, Office 2-Mode OCR + qpdf, Asset /merge-archive + zstd/rar, Niche Adobe/Corel + Inkscape/LibreOffice) dengan streaming outputStreamUrl R2, serta mengaktifkan perutean 50:50 Round-Robin (auto_rotate_hybrid) lintas seluruh 4 pool dan endpoint /api/v1/convert/batch-merge dengan failover otomatis.',
-        'Memperbarui seluruh manifest SEO, Schema.org JSON-LD, OpenGraph dinamis (/api/og), sitemap.xml, humans.txt, serta 7 varian AI crawler (/llms.txt, /llms-full.txt, /llvm.txt, dll.) ke 286 format & v0.8.0-dev.',
+        'Beralih penuh ke autentikasi terpusat Akun VZ (accounts.vz.gay) berbasis OIDC PKCE (S256), mempertahankan riwayat konversi lama lewat dual-identity lookup, serta menautkan profil pengguna langsung ke myaccount.vz.gay dengan ringkasan aktivitas read-only.',
+        'Memperluas katalog menjadi 286 format lintas 12 kategori dengan penambahan 32 ekstensi keluarga Adobe & Corel: Publishing & Form (INDD, IDML, INDT, FM, MIF, XMP, XFDF, FDF, PRPROJ, AEPX), Vektor & UI (AIT, XD, FXG, CDT, CMX, CSL, WPG, CCX, DES), Aset & Raster (ASE, ACO, ACT, GRD, ABR, CUBE, CPT, PSP, PSPIMAGE, RIF), Office Corel (QPW, SHW), serta video F4V.',
+        'Menghadirkan OCR PDF 2-Mode di PDF Studio & Opsi Lanjutan: Ekstrak Teks (.txt/.md) dan Searchable Text PDF rapi (Dual-Layer Sandwiched & Reflowed Clean PDF), plus opsi Kunci Salin Teks (Anti-Copy PIN).',
+        'Menyinkronkan keempat pool mesin konversi awan (Media /split & /merge, Office 2-Mode OCR, Asset /merge-archive + zstd/rar, Niche Adobe/Corel + Inkscape/LibreOffice) dengan perutean 50:50 Round-Robin & failover otomatis.',
       ],
       en: [
-        'Expanded the catalog to 286 formats across 12 categories by adding 32 Adobe & Corel extensions: Publishing & Forms (INDD, IDML, INDT, FM, MIF, XMP, XFDF, FDF, PRPROJ, AEPX), Vector & UI (AIT, XD, FXG, CDT, CMX, CSL, WPG, CCX, DES), Assets & Raster (ASE, ACO, ACT, GRD, ABR, CUBE, CPT, PSP, PSPIMAGE, RIF), Corel Office (QPW, SHW), and F4V video — including instant browser-local parsers for 16 XML/ZIP/palette formats.',
-        'Launched 2-Mode PDF OCR in PDF Studio and Advanced Options: preserving Option 1 Text Extraction (.txt/.md) alongside Option 2 Searchable Text PDF with zero overlapping text in both Dual-Layer Sandwiched and Reflowed Clean A4 sub-modes, plus an optional Anti-Copy PIN lock (qpdf --extract=n).',
-        'Achieved full parity across all 4 Azure Container Apps pools (Media /split & /merge, Office 2-Mode OCR + qpdf, Asset /merge-archive + zstd/rar, Niche Adobe/Corel + Inkscape/LibreOffice) with R2 outputStreamUrl streaming and 50:50 Round-Robin (auto_rotate_hybrid) routing across all 4 pools and /api/v1/convert/batch-merge.',
-        'Synchronized SEO metadata, Schema.org JSON-LD, dynamic OpenGraph cards (/api/og), sitemap.xml, humans.txt, and all 7 AI crawler manifests (/llms.txt, /llms-full.txt, /llvm.txt, etc.) to 286 formats & v0.8.0-dev.',
+        'Migrated fully to centralized VZ Account authentication (accounts.vz.gay) using OIDC PKCE (S256), preserving historical conversion records via dual-identity lookup, and linked user profiles directly to myaccount.vz.gay with a strictly read-only activity summary.',
+        'Expanded the catalog to 286 formats across 12 categories by adding 32 Adobe & Corel extensions: Publishing & Forms (INDD, IDML, INDT, FM, MIF, XMP, XFDF, FDF, PRPROJ, AEPX), Vector & UI (AIT, XD, FXG, CDT, CMX, CSL, WPG, CCX, DES), Assets & Raster (ASE, ACO, ACT, GRD, ABR, CUBE, CPT, PSP, PSPIMAGE, RIF), Corel Office (QPW, SHW), and F4V video.',
+        'Launched 2-Mode PDF OCR in PDF Studio and Advanced Options: preserving Text Extraction (.txt/.md) alongside Searchable Text PDF in both Dual-Layer Sandwiched and Reflowed Clean A4 sub-modes, plus an optional Anti-Copy PIN lock.',
+        'Synchronized all 4 cloud conversion engine pools (Media /split & /merge, Office 2-Mode OCR, Asset /merge-archive + zstd/rar, Niche Adobe/Corel + Inkscape/LibreOffice) with 50:50 Round-Robin routing and automatic failover.',
       ],
     },
   },
@@ -266,21 +270,21 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     channel: 'dev',
     tags: ['formats', 'architecture', 'security'],
     summaryMetrics: {
-      id: 'Perbaikan SSO ?code= · PDF Studio Lengkap + VZ Forms · Split/Merge Media & Arsip · .zst/.lz4/.br & Ekstrak .rar',
-      en: 'SSO ?code= Fix · Complete PDF Studio + VZ Forms · Split/Merge Media & Archives · .zst/.lz4/.br & .rar Extract',
+      id: 'Perbaikan Callback Akun · PDF Studio Lengkap + VZ Forms · Split/Merge Media & Arsip · .zst/.lz4/.br & Ekstrak .rar',
+      en: 'Account Callback Fix · Complete PDF Studio + VZ Forms · Split/Merge Media & Archives · .zst/.lz4/.br & .rar Extract',
     },
     title: {
-      id: 'Perbaikan Callback Galbay SSO, PDF Studio Lengkap + Integrasi VZ Forms, Split/Merge Media & Arsip serta Dukungan .zst/.rar',
-      en: 'Galbay SSO Callback Fix, Complete PDF Studio + VZ Forms Integration, Media/Archive Split & Merge, and .zst/.rar Support',
+      id: 'Perbaikan Callback Akun, PDF Studio Lengkap + Integrasi VZ Forms, Split/Merge Media & Arsip serta Dukungan .zst/.rar',
+      en: 'Account Callback Fix, Complete PDF Studio + VZ Forms Integration, Media/Archive Split & Merge, and .zst/.rar Support',
     },
     highlights: {
       id: [
-        'Memperbaiki bug callback Galbay SSO yang sebelumnya terjebak dengan parameter ?code= di URL, mengoptimalkan bottom-sheet akun mobile + bottom navbar bergaya ekosistem vz.gay, serta menambahkan unggahan chunk adaptif 5 MiB (mobile/low-end) / 20 MiB (desktop).',
+        'Memperbaiki bug callback login yang sebelumnya terjebak dengan parameter ?code= di URL, mengoptimalkan bottom-sheet akun mobile + bottom navbar bergaya ekosistem vz.gay, serta menambahkan unggahan chunk adaptif 5 MiB (mobile/low-end) / 20 MiB (desktop).',
         'Menghadirkan PDF Studio Lengkap ala iLovePDF & Smallpdf: Atur Halaman drag-and-drop (Organize), Kompres, Edit/Tanda Tangan/Anotasi/Nomor Halaman, Crop, Redact Sensor, Flatten Form, Deteksi & Isi Formulir PDF + Ekspor skema .vzform ke VZ Forms (forms.vz.gay), Bandingkan 2 PDF (Compare), Repair PDF, PDF/A ISO, serta Translate Dokumen 2-Mode (Gratis & BYOK API dengan SSRF guard).',
         'Menambahkan Split & Merge Video/Audio (rentang waktu detik/menit+frame, bagi rata N bagian, atau per durasi tetap) dengan unduhan ZIP / ZIP-in-ZIP, preset resolusi hingga 144p/96p + custom & FPS slow-motion, penggabungan arsip lintas ekstensi, dukungan .zst/.lz4/.br/.m4r/.mka/.heics, serta ekstrak .rar (input-only).',
       ],
       en: [
-        'Fixed the Galbay SSO callback stuck ?code= URL issue, optimized the mobile account bottom-sheet and vz.gay-style bottom navbar, and added adaptive chunked uploads (5 MiB mobile/low-end, 20 MiB desktop).',
+        'Fixed the login callback stuck ?code= URL issue, optimized the mobile account bottom-sheet and vz.gay-style bottom navbar, and added adaptive chunked uploads (5 MiB mobile/low-end, 20 MiB desktop).',
         'Built a comprehensive PDF Studio inspired by iLovePDF & Smallpdf: visual drag-and-drop Organize Pages, Compress, Sign/Annotate/Page Numbers, Crop, Redact, Flatten, Interactive PDF Forms + .vzform export to VZ Forms (forms.vz.gay), Side-by-side Compare, Repair, PDF/A ISO, and 2-Mode Document Translate (Free & BYOK API with SSRF protection).',
         'Added Video/Audio Split & Merge (time ranges with frames, N equal parts, or fixed duration) with ZIP / ZIP-in-ZIP downloads, video resolutions down to 144p/96p + custom & slow-motion FPS, cross-extension archive merging, .zst/.lz4/.br/.m4r/.mka/.heics support, and input-only .rar extraction.',
       ],
@@ -292,25 +296,25 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     channel: 'dev',
     tags: ['architecture', 'formats', 'security'],
     summaryMetrics: {
-      id: 'Hybrid Multi-Pool Scale-to-0 · Multi-Slot 4/4 & 2/2 · Smart Quota Guard 45%/50%',
-      en: 'Scale-to-0 Hybrid Multi-Pool · 4/4 & 2/2 Multi-Slot Queue · 45%/50% Smart Quota Guard',
+      id: 'Hybrid Multi-Pool Scale-to-0 · Multi-Slot 4/4 & 2/2 · Smart Quota Guard',
+      en: 'Scale-to-0 Hybrid Multi-Pool · 4/4 & 2/2 Multi-Slot Queue · Smart Quota Guard',
     },
     title: {
-      id: 'Arsitektur Hybrid Multi-Pool Scale-to-Zero, Penjadwal Antrean Multi-Slot & Proteksi Kuota Akun Bersama',
-      en: 'Scale-to-Zero Hybrid Multi-Pool Architecture, Multi-Slot Queue Scheduler & Shared-Account Quota Guard',
+      id: 'Arsitektur Hybrid Multi-Pool Scale-to-Zero, Penjadwal Antrean Multi-Slot & Proteksi Kuota Bersama',
+      en: 'Scale-to-Zero Hybrid Multi-Pool Architecture, Multi-Slot Queue Scheduler & Shared Quota Guard',
     },
     highlights: {
       id: [
-        'Memperluas arsitektur eksekusi ke Smart Hybrid Multi-Pool lintas 4 engine container (Office, Asset/RAW/Archive, Media FFmpeg, dan Specialized Niche) dengan konfigurasi scale-to-zero (minReplicas: 0) serta mode perutean adaptif per-pool (Cloudflare Primary, Hybrid Failover, dan Auto-Rotate).',
-        'Menambahkan Smart Quota & Egress Guard otomatis untuk menjaga pemakaian bulanan tetap di bawah batas aman akun bersama (maksimal 45% kuota Cloudflare dan 50% kuota Hybrid Cloud) agar layanan saudara dalam ekosistem vz.gay tetap terlindungi, dilengkapi pergeseran beban otomatis saat mendekati ambang 85%.',
-        'Meningkatkan kapasitas eksekusi paralel melalui Penjadwal Antrean Multi-Slot (4/4 slot untuk Office & Asset, 2/2 slot untuk Media & Niche) dengan Warm Instance Reuse, jalur prioritas pengguna Galbay SSO (accounts.vz.gay), anti-starvation aging 90 detik bagi pengguna publik, serta panel telemetri kapasitas langsung.',
-        'Memperbaiki perutean Zero-Deadlock untuk konversi arsip lintas format (.zip ke .7z/.tar.gz) dan dokumen e-book (.docx ke .epub), memastikan navigasi langsung SPA pada tautan berbagi sementara /s/:token, serta menerapkan pemeriksaan skema idempoten PRAGMA table_info pada Cloudflare D1 tanpa log error saat cold start.',
+        'Memperluas arsitektur eksekusi ke Smart Hybrid Multi-Pool lintas 4 engine komputasi terisolasi (Office, Asset/RAW/Archive, Media FFmpeg, dan Specialized Niche) dengan konfigurasi scale-to-zero serta perutean adaptif otomatis.',
+        'Menambahkan Smart Quota Guard otomatis untuk menjaga pemakaian bulanan tetap dalam batas aman agar layanan dalam ekosistem vz.gay tetap terlindungi dengan pergeseran beban otomatis.',
+        'Meningkatkan kapasitas eksekusi paralel melalui Penjadwal Antrean Multi-Slot (4/4 slot untuk Office & Asset, 2/2 slot untuk Media & Niche) dengan jalur prioritas pengguna Akun VZ (accounts.vz.gay), anti-starvation aging 90 detik bagi pengguna publik, serta panel status kapasitas langsung.',
+        'Memperbaiki perutean Zero-Deadlock untuk konversi arsip lintas format (.zip ke .7z/.tar.gz) dan dokumen e-book (.docx ke .epub), serta memastikan navigasi langsung SPA pada tautan berbagi sementara /s/:token.',
       ],
       en: [
-        'Expanded execution into a Scale-to-Zero Smart Hybrid Multi-Pool architecture across all 4 container engines (Office, Asset/RAW/Archive, Media FFmpeg, and Specialized Niche) with minReplicas: 0 and adaptive per-pool routing modes (Cloudflare Primary, Hybrid Failover, and Auto-Rotate).',
-        'Implemented an automated Smart Quota & Egress Guard that caps monthly usage within safe shared-account budgets (45% Cloudflare cap and 50% Hybrid Cloud cap) to protect sibling services across the vz.gay ecosystem, with automatic traffic shifting at the 85% soft threshold.',
-        'Upgraded parallel execution throughput with a Multi-Slot Queue Scheduler (4/4 slots for Office & Asset, 2/2 slots for Media & Niche) featuring Warm Instance Reuse, a priority lane for Galbay SSO (accounts.vz.gay) users, 90-second anti-starvation aging for public jobs, and live queue telemetry panels.',
-        'Resolved Zero-Deadlock cloud routing for cross-archive conversions (.zip to .7z/.tar.gz) and document-to-ebook jobs (.docx to .epub), fixed direct SPA navigation for temporary /s/:token share links, and added idempotent PRAGMA table_info schema checks on Cloudflare D1 to eliminate cold-start migration errors.',
+        'Expanded execution into a Scale-to-Zero Smart Hybrid Multi-Pool architecture across all 4 isolated compute engines (Office, Asset/RAW/Archive, Media FFmpeg, and Specialized Niche) with adaptive routing.',
+        'Implemented an automated Smart Quota Guard that keeps monthly capacity safely balanced to protect sibling services across the vz.gay ecosystem.',
+        'Upgraded parallel execution throughput with a Multi-Slot Queue Scheduler (4/4 slots for Office & Asset, 2/2 slots for Media & Niche) featuring a priority lane for VZ Account (accounts.vz.gay) users, 90-second anti-starvation aging for public jobs, and live queue status panels.',
+        'Resolved Zero-Deadlock cloud routing for cross-archive conversions (.zip to .7z/.tar.gz) and document-to-ebook jobs (.docx to .epub), and fixed direct SPA navigation for temporary /s/:token share links.',
       ],
     },
   },
@@ -348,25 +352,25 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     channel: 'dev',
     tags: ['seo', 'security', 'architecture'],
     summaryMetrics: {
-      id: 'OG Card Dinamis 1200×630 · 7 Varian llms/llvm · JWKS RS256 SHA-256 Cache · CSP & CSRF',
-      en: 'Dynamic 1200×630 OG Card · 7 llms/llvm Variants · JWKS RS256 SHA-256 Cache · CSP & CSRF',
+      id: 'OG Card Dinamis 1200×630 · 7 Varian llms/llvm · Verifikasi JWKS & Cache SHA-256 · CSP & CSRF',
+      en: 'Dynamic 1200×630 OG Card · 7 llms/llvm Variants · JWKS Verification & SHA-256 Cache · CSP & CSRF',
     },
     title: {
-      id: 'Optimasi SEO, Kartu Sosial OpenGraph Dinamis (/api/og), Indeks AI Crawler & Penguatan Keamanan SSO Auth0',
-      en: 'SEO Optimization, Dynamic OpenGraph Social Cards (/api/og), AI Crawler Indexes & SSO Auth0 Hardening',
+      id: 'Optimasi SEO, Kartu Sosial OpenGraph Dinamis (/api/og), Indeks AI Crawler & Penguatan Keamanan Akun VZ',
+      en: 'SEO Optimization, Dynamic OpenGraph Social Cards (/api/og), AI Crawler Indexes & VZ Account Security Hardening',
     },
     highlights: {
       id: [
         'Menambahkan ikon monogram VZ Convert (/favicon.svg, /favicon-convert.svg, /apple-touch-icon.svg, /api/icon) serta generator kartu gambar pratinjau OpenGraph dinamis 1200×630 (/api/og) yang menyesuaikan rute dan pasangan format konversi.',
         'Menyediakan seluruh varian manifest indeks AI crawler dwibahasa (/llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full), /humans.txt, /robots.txt, /sitemap.xml, serta Schema.org JSON-LD @graph di index.html.',
-        'Memperkuat keamanan akun Galbay SSO (accounts.vz.gay) dengan verifikasi kriptografi JWT RS256 via JWKS, cache sesi berbasis digest SHA-256 yang dibersihkan otomatis saat keluar (POST /api/auth/logout), proteksi CSRF Origin & X-Requested-With, checksum integritas penyimpanan lokal, serta header keamanan HTTP (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
-        'Menghadirkan halaman khusus /changelog interaktif untuk menelusuri riwayat versi pengembangan SemVer v0.1.0-dev hingga v0.4.0-dev dengan filter kategori dan pencarian instan.',
+        'Memperkuat keamanan sesi Akun VZ (accounts.vz.gay) dengan verifikasi tanda tangan kriptografi JWKS, cache sesi berbasis digest SHA-256 yang dibersihkan otomatis saat keluar (POST /api/auth/logout), proteksi CSRF Origin & X-Requested-With, checksum integritas penyimpanan lokal, serta header keamanan HTTP (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
+        'Menghadirkan halaman khusus /changelog interaktif untuk menelusuri riwayat versi pengembangan SemVer v0.1.0-dev hingga terbaru dengan filter kategori dan pencarian instan.',
       ],
       en: [
         'Added the VZ Convert monogram icon (/favicon.svg, /favicon-convert.svg, /apple-touch-icon.svg, /api/icon) and a dynamic 1200×630 OpenGraph social preview card generator (/api/og) tailored per route and conversion format pair.',
         'Published all bilingual AI crawler index manifest variants (/llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full), /humans.txt, /robots.txt, /sitemap.xml, and Schema.org JSON-LD @graph structured data in index.html.',
-        'Hardened Galbay SSO (accounts.vz.gay) session security with RS256 JWKS signature verification, SHA-256 hashed session caching with instant eviction on sign-out (POST /api/auth/logout), Origin & X-Requested-With CSRF protection, localStorage integrity checksums, and strict HTTP security headers (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
-        'Launched a dedicated interactive /changelog route covering SemVer development releases v0.1.0-dev through v0.4.0-dev with category filtering and live search.',
+        'Hardened VZ Account (accounts.vz.gay) session security with cryptographic JWKS verification, SHA-256 hashed session caching with instant eviction on sign-out (POST /api/auth/logout), Origin & X-Requested-With CSRF protection, localStorage integrity checksums, and strict HTTP security headers (CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).',
+        'Launched a dedicated interactive /changelog route covering SemVer development releases from v0.1.0-dev onward with category filtering and live search.',
       ],
     },
   },
@@ -376,23 +380,23 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     channel: 'dev',
     tags: ['architecture', 'formats'],
     summaryMetrics: {
-      id: 'Tier 4 SpecializedNicheContainer (standard-1 · 8 GB Disk) · LibreDWG + Calibre + Inkscape · Scale-to-Zero 1m',
-      en: 'Tier 4 SpecializedNicheContainer (standard-1 · 8 GB Disk) · LibreDWG + Calibre + Inkscape · Scale-to-Zero 1m',
+      id: 'Tier 4 Specialized Niche Engine · LibreDWG + Calibre + Inkscape · Scale-to-Zero 1m',
+      en: 'Tier 4 Specialized Niche Engine · LibreDWG + Calibre + Inkscape · Scale-to-Zero 1m',
     },
     title: {
-      id: 'Arsitektur Modular 4-Tier Cloudflare Containers & Tier 4 Specialized Niche Engine (Scale-to-Zero)',
-      en: 'Modular 4-Tier Cloudflare Containers Architecture & Tier 4 Specialized Niche Engine (Scale-to-Zero)',
+      id: 'Arsitektur Modular 4-Tier & Tier 4 Specialized Niche Engine (Scale-to-Zero)',
+      en: 'Modular 4-Tier Compute Architecture & Tier 4 Specialized Niche Engine (Scale-to-Zero)',
     },
     highlights: {
       id: [
-        'Membangun Tier 4 SpecializedNicheContainer di instance standard-1 (1/2 vCPU, 4 GiB RAM, 8 GB Disk) dengan kebijakan sleepAfter 1 menit (scale-to-zero, biaya idle 0 saat tidak digunakan) dan max_instances 2.',
+        'Membangun Tier 4 Specialized Niche Engine terisolasi dengan kebijakan scale-to-zero otomatis (biaya idle nol saat tidak digunakan).',
         'Mengintegrasikan Calibre (ebook-convert untuk .mobi, .azw3, .lit, .lrf, .pdb, .chm), Inkscape (.cdr, .vsd, .ai, .emf, .wmf), serta kompilasi multi-stage GNU LibreDWG (dwg2dxf, dwg2SVG, dxf2dwg) + Python ezdxf/matplotlib untuk konversi CAD 2 arah (.dwg ↔ .dxf → .svg/.pdf/.png).',
-        'Merampingkan ukuran image container OfficeContainer (~867 MB di basic), AssetRawArchiveContainer (~650 MB di lite dengan librsvg2 & fontforge-nox), dan MediaFfmpegContainer (~504 MB di standard-2) serta memecah layer Docker agar deploy ke Cloudflare Registry cepat dan bebas timeout.',
+        'Merampingkan seluruh paket mesin Office, Asset/RAW/Arsip (librsvg2 & fontforge-nox), dan Media FFmpeg agar waktu cold-start tetap ringkas dan cepat.',
       ],
       en: [
-        'Introduced Tier 4 SpecializedNicheContainer on Cloudflare standard-1 (1/2 vCPU, 4 GiB RAM, 8 GB Disk) with 1-minute scale-to-zero (zero idle cost when unused) and max_instances 2.',
+        'Introduced an isolated Tier 4 Specialized Niche Engine with automatic 1-minute scale-to-zero (zero idle overhead when unused).',
         'Integrated Calibre (ebook-convert for .mobi, .azw3, .lit, .lrf, .pdb, .chm), Inkscape (.cdr, .vsd, .ai, .emf, .wmf), and multi-stage compiled GNU LibreDWG (dwg2dxf, dwg2SVG, dxf2dwg) + Python ezdxf/matplotlib for bidirectional CAD conversion (.dwg ↔ .dxf → .svg/.pdf/.png).',
-        'Optimized container images for OfficeContainer (~867 MB on basic), AssetRawArchiveContainer (~650 MB on lite with librsvg2 & fontforge-nox), and MediaFfmpegContainer (~504 MB on standard-2) with compact multi-layer Docker builds for fast, timeout-free Cloudflare Registry deployments.',
+        'Optimized Office, Asset/RAW/Archive (librsvg2 & fontforge-nox), and Media FFmpeg compute packages for compact builds and fast cold starts.',
       ],
     },
   },
@@ -402,8 +406,8 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     channel: 'dev',
     tags: ['formats', 'architecture', 'security'],
     summaryMetrics: {
-      id: '245 Format · 12 Kategori · Toggle OCR 6 Bahasa · Hybrid FFmpeg Failover · Tautan Berbagi R2 3 Jam',
-      en: '245 Formats · 12 Categories · 6-Language OCR Toggle · Hybrid FFmpeg Failover · 3-Hour R2 Share Links',
+      id: '245 Format · 12 Kategori · Toggle OCR 6 Bahasa · Hybrid FFmpeg Failover · Tautan Berbagi 3 Jam',
+      en: '245 Formats · 12 Categories · 6-Language OCR Toggle · Hybrid FFmpeg Failover · 3-Hour Share Links',
     },
     title: {
       id: 'Katalog 245 Format (12 Kategori), Toggle OCR, Hybrid FFmpeg & Tautan Berbagi Sementara 3 Jam',
@@ -413,14 +417,14 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
       id: [
         'Memperluas katalog format menjadi 245 ekstensi di 12 kategori (Dokumen 23, Gambar/RAW 51, Video 28, Audio 21, Spreadsheet & Data 12, Presentasi/Slide 11, E-book 22, Arsip 39 termasuk .tar.gz/.tar.bz2/.tar.xz, Vektor 10, CAD 3, Fon 5, serta 20 Paket VZ).',
         'Menambahkan sakelar (toggle on/off) OCR beserta pilihan 6 bahasa (Indonesia + Inggris, Jepang, Arab, Mandarin) untuk PDF, PPT/PPTX/ODP/KEY, DjVu, dan gambar pindaian, serta ekstraktor slide .pptx dan .epub lokal.',
-        'Menyediakan fitur tautan berbagi sementara (/s/:token) melalui domain CDN R2 khusus (convert.vz.cdn.jajanserver.biz.id) dengan masa berlaku ketat 3 jam (180 menit) dan pencabutan instan (revoke token).',
-        'Meluncurkan dokumentasi REST API v1 publik beserta API Sandbox, kontrol Hybrid FFmpeg khusus admin (CF standard-2 ↔ Azure), dan verifikasi Webhook HMAC-SHA256.',
+        'Menyediakan fitur tautan berbagi sementara (/s/:token) melalui domain CDN khusus (convert.vz.cdn.jajanserver.biz.id) dengan masa berlaku ketat 3 jam (180 menit) dan pencabutan instan (revoke token).',
+        'Meluncurkan dokumentasi REST API v1 publik beserta API Sandbox, kontrol failover media khusus admin, dan verifikasi Webhook HMAC-SHA256.',
       ],
       en: [
         'Expanded the format catalog to 245 extensions across 12 categories (Documents 23, Images/RAW 51, Video 28, Audio 21, Spreadsheets & Data 12, Slides 11, E-books 22, Archives 39 including .tar.gz/.tar.bz2/.tar.xz, Vector 10, CAD 3, Fonts 5, and 20 VZ Native packages).',
         'Added toggleable OCR switches with 6-language support (ind+eng, ind, eng, jpn, ara, chi_sim) for PDF, PPT/PPTX/ODP/KEY, DjVu, and scans, plus native browser .pptx and .epub extraction.',
-        'Implemented 3-hour temporary share links (/s/:token) backed by custom R2 CDN domain (convert.vz.cdn.jajanserver.biz.id) with instant token revocation.',
-        'Launched the public REST API v1 developer portal with an interactive Sandbox, admin-only Hybrid FFmpeg routing (CF standard-2 ↔ Azure), and HMAC-SHA256 webhook verification.',
+        'Implemented 3-hour temporary share links (/s/:token) backed by custom CDN domain (convert.vz.cdn.jajanserver.biz.id) with instant token revocation.',
+        'Launched the public REST API v1 developer portal with an interactive Sandbox, admin-only media failover routing, and HMAC-SHA256 webhook verification.',
       ],
     },
   },
@@ -430,8 +434,8 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     channel: 'dev',
     tags: ['formats', 'security'],
     summaryMetrics: {
-      id: 'Rilis Perdana · Mesin Lokal Browser · PDF Studio · VZ Open Package v2.0.0 · Galbay SSO',
-      en: 'Initial Release · Local Browser Engine · PDF Studio · VZ Open Package v2.0.0 · Galbay SSO',
+      id: 'Rilis Perdana · Mesin Lokal Browser · PDF Studio · VZ Open Package v2.0.0 · Akun VZ',
+      en: 'Initial Release · Local Browser Engine · PDF Studio · VZ Open Package v2.0.0 · VZ Account',
     },
     title: {
       id: 'Rilis Perdana VZ Convert (convert.vz.gay)',
@@ -440,11 +444,11 @@ export const CHANGELOG_ENTRIES: ChangelogReleaseEntry[] = [
     highlights: {
       id: [
         'Mesin konversi lokal instan di browser untuk Dokumen, Data/Tabel, Gambar, Audio WAV, PDF Studio (Merge, Split, Rotate, Watermark), dan paket VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk).',
-        'Autentikasi opsional Galbay SSO (accounts.vz.gay) dengan kuota 4x lebih besar dibanding mode publik, riwayat antrean konversi, dan kepatuhan privasi UU PDP & UU ITE.',
+        'Autentikasi opsional Akun VZ (accounts.vz.gay) dengan kuota 4x lebih besar dibanding mode publik, riwayat antrean konversi, dan kepatuhan privasi UU PDP & UU ITE.',
       ],
       en: [
         'Instant local browser conversion engine for Documents, Spreadsheets/Data, Images, WAV Audio, PDF Studio (Merge, Split, Rotate, Watermark), and VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzbk).',
-        'Optional Galbay SSO authentication (accounts.vz.gay) unlocking 4x higher file quotas over public mode, conversion job history, and UU PDP & UU ITE privacy compliance.',
+        'Optional VZ Account authentication (accounts.vz.gay) unlocking 4x higher file quotas over public mode, conversion job history, and UU PDP & UU ITE privacy compliance.',
       ],
     },
   },

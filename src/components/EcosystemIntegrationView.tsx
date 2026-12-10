@@ -153,8 +153,8 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
             {lang === 'id'
-              ? 'Autentikasi via Bearer token (Galbay SSO / API Key) dengan notifikasi callback asinkron bertanda tangan HMAC-SHA256 pada header X-VZ-Signature.'
-              : 'Authenticate using Bearer tokens (Galbay SSO / API Keys) with asynchronous completion callbacks signed via HMAC-SHA256 on the X-VZ-Signature header.'}
+              ? 'Autentikasi via Bearer token (Akun VZ / API Key) dengan notifikasi callback asinkron bertanda tangan HMAC-SHA256 pada header X-VZ-Signature.'
+              : 'Authenticate using Bearer tokens (VZ Account / API Keys) with asynchronous completion callbacks signed via HMAC-SHA256 on the X-VZ-Signature header.'}
           </p>
           <p className="pt-1 font-mono text-[11px] text-slate-500">
             Header: Authorization: Bearer &lt;token&gt;
@@ -171,8 +171,8 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
             {lang === 'id'
-              ? 'Berkas hasil konversi diunggah ke R2 dan otomatis dihapus permanen dalam maksimal 3 jam (180 menit) agar aman bagi koneksi lambat, tanpa penambangan data atau pelatihan AI.'
-              : 'Converted outputs are stored in R2 and permanently purged within 3 hours (180 minutes) to give slower connections safe download headroom, with zero data mining or AI training.'}
+              ? 'Berkas hasil konversi disimpan sementara secara terenkripsi dan otomatis dihapus permanen dalam maksimal 3 jam (180 menit) agar aman bagi koneksi lambat, tanpa penambangan data atau pelatihan AI.'
+              : 'Converted outputs are stored temporarily with encryption and permanently purged within 3 hours (180 minutes) to give slower connections safe download headroom, with zero data mining or AI training.'}
           </p>
           <p className="pt-1 font-mono text-[11px] text-slate-500">
             TTL Maksimal: 10.800 detik (180 menit / 3 jam)
@@ -234,7 +234,7 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
                   LibreOffice nogui, Tesseract OCR (5 bahasa), Pandoc, DjVu · ImageMagick, LibRaw, HEIC/JXL, librsvg2, fontforge-nox, 39 Arsip
                 </td>
                 <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                  Sleep 1m · R2 3 jam
+                  Sleep 1m · Retensi 3 jam
                 </td>
               </tr>
               <tr className="hover:bg-slate-50/70 dark:hover:bg-[#171B23]">
@@ -245,10 +245,10 @@ export const EcosystemIntegrationView: React.FC<EcosystemIntegrationViewProps> =
                   standard-2 (6 GiB / 12 GB)
                 </td>
                 <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
-                  FFmpeg, SoX, FluidSynth (28 Video · 21 Audio) dengan auto-failover Hybrid Azure + Circuit Breaker 5 menit
+                  FFmpeg, SoX, FluidSynth (28 Video · 21 Audio) dengan auto-failover mesin cadangan awan + Circuit Breaker 5 menit
                 </td>
                 <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                  Sleep 1m · R2 3 jam
+                  Sleep 1m · Retensi 3 jam
                 </td>
               </tr>
               <tr className="hover:bg-slate-50/70 dark:hover:bg-[#171B23]">

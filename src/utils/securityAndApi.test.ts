@@ -6,9 +6,9 @@ import {
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
-  verifyGalbayBearerToken,
+  verifyVzAccountsBearerToken,
   verifyHmacSha256Hex,
-} from './auth0Verify';
+} from './vzAuthVerify';
 
 test('CORS origin allowlist permits only *.vz.gay origins and rejects untrusted domains', () => {
   assert.equal(isAllowedVzOrigin('https://convert.vz.gay', false), true);
@@ -55,40 +55,47 @@ test('HMAC-SHA256 webhook signature and timing-safe secret comparison work accur
   assert.equal(await timingSafeStringEqual('secret-a', 'secret-b'), false);
 });
 
-test('Galbay SSO verifier handles guest mode and local preview safely', async () => {
-  const guest = await verifyGalbayBearerToken(null, { allowLocalDevFallback: true });
+test('Akun VZ verifier handles guest mode and local preview safely', async () => {
+  const guest = await verifyVzAccountsBearerToken(null, { allowLocalDevFallback: true });
   assert.equal(guest.isAuthenticated, false);
   assert.equal(guest.provider, 'guest');
 
-  const localAllowed = await verifyGalbayBearerToken('Bearer vz-local-dev-preview', {
+  const localAllowed = await verifyVzAccountsBearerToken('Bearer vz-local-dev-preview', {
     allowLocalDevFallback: true,
   });
   assert.equal(localAllowed.isAuthenticated, true);
   assert.equal(localAllowed.authMethod, 'local-dev-fallback');
+  assert.equal(localAllowed.provider, 'vzaccounts');
 
-  const localBlockedInProd = await verifyGalbayBearerToken('Bearer vz-local-dev-preview', {
+  const localBlockedInProd = await verifyVzAccountsBearerToken('Bearer vz-local-dev-preview', {
     allowLocalDevFallback: false,
   });
   assert.equal(localBlockedInProd.isAuthenticated, false);
 });
 
-test('Official Auth0 SPA configuration resolves Galbay SSO tenant accounts.vz.gay and convert.vz.gay origin', async () => {
+test('Native Akun VZ OIDC PKCE configuration resolves accounts.vz.gay, myaccount.vz.gay, and /auth/callback redirect URI', async () => {
   const {
     CANONICAL_CONVERT_ORIGIN,
-    DEFAULT_AUTH0_CLIENT_ID,
-    DEFAULT_AUTH0_DOMAIN,
-    hasAuth0CallbackParams,
+    DEFAULT_VZ_ACCOUNTS_DOMAIN,
+    DEFAULT_VZ_ACCOUNTS_ISSUER,
+    DEFAULT_VZ_OIDC_CLIENT_ID,
+    VZ_MYACCOUNT_URL,
+    hasOidcCallbackParams,
     isLocalPreviewHostAllowed,
-    resolveVzAuth0Config,
-  } = await import('./auth0Client');
+    resolveVzAccountsConfig,
+  } = await import('./vzAccountsClient');
 
-  const cfg = resolveVzAuth0Config('https://convert.vz.gay');
-  assert.equal(cfg.domain, DEFAULT_AUTH0_DOMAIN);
+  const cfg = resolveVzAccountsConfig('https://convert.vz.gay');
+  assert.equal(cfg.issuer, DEFAULT_VZ_ACCOUNTS_ISSUER);
+  assert.equal(cfg.issuer, 'https://accounts.vz.gay');
+  assert.equal(cfg.domain, DEFAULT_VZ_ACCOUNTS_DOMAIN);
   assert.equal(cfg.domain, 'accounts.vz.gay');
-  assert.equal(cfg.clientId, DEFAULT_AUTH0_CLIENT_ID);
-  assert.equal(cfg.clientId, 'PqjsixbM2v5m1x9BWakveyXx8GuXj0Im');
+  assert.equal(cfg.clientId, DEFAULT_VZ_OIDC_CLIENT_ID);
+  assert.equal(cfg.clientId, 'vzconvert');
   assert.equal(cfg.canonicalOrigin, CANONICAL_CONVERT_ORIGIN);
-  assert.equal(cfg.redirectUri, 'https://convert.vz.gay');
+  assert.equal(cfg.redirectUri, 'https://convert.vz.gay/auth/callback');
+  assert.equal(cfg.myAccountUrl, VZ_MYACCOUNT_URL);
+  assert.equal(cfg.myAccountUrl, 'https://myaccount.vz.gay');
 
   assert.equal(isLocalPreviewHostAllowed({ hostname: 'localhost', isProd: false }), true);
   assert.equal(isLocalPreviewHostAllowed({ hostname: '127.0.0.1', isProd: false }), true);
@@ -96,15 +103,15 @@ test('Official Auth0 SPA configuration resolves Galbay SSO tenant accounts.vz.ga
   assert.equal(isLocalPreviewHostAllowed({ hostname: 'convert.vz.gay', isProd: false }), false);
   assert.equal(isLocalPreviewHostAllowed({ hostname: 'convert.vz.gay', isProd: true }), false);
 
-  const cleanQuery = hasAuth0CallbackParams('');
+  const cleanQuery = hasOidcCallbackParams('');
   assert.equal(cleanQuery.hasError, false);
   assert.equal(cleanQuery.hasCodeAndState, false);
 
-  const callbackQuery = hasAuth0CallbackParams('?code=abc123xyz&state=st_987');
+  const callbackQuery = hasOidcCallbackParams('?code=abc123xyz&state=st_987');
   assert.equal(callbackQuery.hasError, false);
   assert.equal(callbackQuery.hasCodeAndState, true);
 
-  const errorQuery = hasAuth0CallbackParams('?error=access_denied&error_description=User+cancelled+login');
+  const errorQuery = hasOidcCallbackParams('?error=access_denied&error_description=User+cancelled+login');
   assert.equal(errorQuery.hasError, true);
   assert.equal(errorQuery.errorDescription, 'User cancelled login');
 });
@@ -262,8 +269,8 @@ test('Hybrid FFmpeg Router supports all 5 modes, 50:50 rotation, instant failove
   assert.deepEqual(azureOnlyPlan.plan, ['azure_worker']);
 });
 
-test('Admin RBAC denies public Galbay SSO members and permits only ADMIN_EMAILS allowlist or X-VZ-Admin-Secret', async () => {
-  const { evaluateIsAdmin, verifyAdminAccess } = await import('./auth0Verify');
+test('Admin RBAC denies public Akun VZ members and permits only ADMIN_EMAILS allowlist or X-VZ-Admin-Secret', async () => {
+  const { evaluateIsAdmin, verifyAdminAccess } = await import('./vzAuthVerify');
 
   assert.equal(evaluateIsAdmin('random-public-user@gmail.com', 'nabhanraflipratama.scout@gmail.com', null), false);
   assert.equal(evaluateIsAdmin('nabhanraflipratama.scout@gmail.com', 'nabhanraflipratama.scout@gmail.com,admin@vz.gay', null), true);
@@ -292,7 +299,7 @@ test('Admin RBAC denies public Galbay SSO members and permits only ADMIN_EMAILS 
 });
 
 test('Security regression: blocks private/metadata HTTPS URLs, neutralizes filename path traversal in R2 keys, and enforces verified email + JWT exp/iss', async () => {
-  const { buildSafeTempR2OutputKey, evaluateIsAdmin } = await import('./auth0Verify');
+  const { buildSafeTempR2OutputKey, evaluateIsAdmin } = await import('./vzAuthVerify');
 
   // 1. Outbound URL guard must block private/loopback/metadata hosts & embedded credentials even over HTTPS
   assert.equal(validateConfiguredMediaWorkerUrl('https://169.254.169.254/latest/meta-data', false), null);
@@ -326,15 +333,15 @@ test('Security regression: blocks private/metadata HTTPS URLs, neutralizes filen
     true
   );
 
-  // 4. Forged RS256 JWT without exp or with mismatched iss is immediately rejected as guest
+  // 4. Forged ES256 JWT without exp or with mismatched iss is immediately rejected as guest
   const b64url = (obj: unknown) =>
     Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const jwtNoExp = `${b64url({ alg: 'RS256', kid: 'k1' })}.${b64url({
-    iss: 'https://accounts.vz.gay/',
+  const jwtNoExp = `${b64url({ alg: 'ES256', kid: 'vzaccounts-es256-1' })}.${b64url({
+    iss: 'https://accounts.vz.gay',
     email: 'admin@vz.gay',
   })}.fakesig`;
-  const noExpResult = await verifyGalbayBearerToken(`Bearer ${jwtNoExp}`, {
-    auth0Domain: 'accounts.vz.gay',
+  const noExpResult = await verifyVzAccountsBearerToken(`Bearer ${jwtNoExp}`, {
+    accountsIssuer: 'https://accounts.vz.gay',
     allowLocalDevFallback: false,
   });
   assert.equal(noExpResult.isAuthenticated, false);
@@ -445,14 +452,14 @@ test('v0.4.0-dev SEO & AI Crawler generators produce valid dynamic 1200x630 OG c
   assert.equal(pairSeo.ogImageUrl, 'https://convert.vz.gay/api/og?from=docx&to=pdf');
 });
 
-test('v0.4.0-dev SSO Auth0 security hardening enforces SHA-256 session cache eviction, CSRF guard, CSP header, and storage integrity checksums', async () => {
+test('Akun VZ security hardening enforces SHA-256 session cache eviction, CSRF guard, CSP header (without auth0.com), and storage integrity checksums', async () => {
   const {
     buildContentSecurityPolicyHeader,
     computeSha256Hex,
     evictSessionCacheByBearer,
     verifyMutationCsrfGuard,
-  } = await import('./auth0Verify');
-  const { computeStorageChecksum } = await import('./auth0Client');
+  } = await import('./vzAuthVerify');
+  const { computeStorageChecksum } = await import('./vzAccountsClient');
 
   const hashA = await computeSha256Hex('token-alpha');
   const hashB = await computeSha256Hex('token-alpha');
@@ -465,7 +472,8 @@ test('v0.4.0-dev SSO Auth0 security hardening enforces SHA-256 session cache evi
   const csp = buildContentSecurityPolicyHeader(false);
   assert.ok(csp.includes("default-src 'self'"));
   assert.ok(csp.includes('https://accounts.vz.gay'));
-  assert.ok(csp.includes("frame-src 'self' https://accounts.vz.gay https://*.vz.gay https://*.auth0.com"));
+  assert.equal(csp.includes('auth0.com'), false, 'CSP must no longer allow auth0.com');
+  assert.ok(csp.includes("frame-src 'self' https://accounts.vz.gay https://myaccount.vz.gay https://*.vz.gay"));
   assert.ok(csp.includes("form-action 'self' https://accounts.vz.gay https://*.vz.gay"));
   assert.ok(csp.includes("object-src 'none'"));
 
@@ -579,7 +587,7 @@ test('v0.5.0-dev Multi-Browser/Multi-OS PWA & Device Capability Detector verifie
 });
 
 test('Cloud job upload regression: confined R2 input key sanitizer, HTML-safe JSON parser, and single-statement Worker D1 DDL', async () => {
-  const { buildSafeTempR2InputKey } = await import('./auth0Verify');
+  const { buildSafeTempR2InputKey } = await import('./vzAuthVerify');
   const { parseApiJsonResponse } = await import('./apiResponse');
   const fs = await import('node:fs');
   const path = await import('node:path');
@@ -962,5 +970,382 @@ test('Zero-outbound-egress Direct Response Stream pipes Cloudflare Container out
     'Azure Container Apps must preserve HTTPS outputStreamUrl (/api/v1/internal/r2-stream)'
   );
 });
+
+test('Akun VZ ES256 JWKS & VZACCOUNTS Service Binding verifier extracts dual-identity claims and enriches via /oauth/userinfo', async () => {
+  const {
+    doesDualIdentityOwnRecord,
+    resetJwksCacheForTest,
+  } = await import('./vzAuthVerify');
+
+  resetJwksCacheForTest();
+
+  // Generate real ECDSA P-256 (ES256) keypair matching accounts.vz.gay
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+  const jwksPayload = {
+    keys: [
+      {
+        ...pubJwk,
+        kid: 'vzaccounts-es256-test-1',
+        alg: 'ES256',
+        use: 'sig',
+      },
+    ],
+  };
+
+  const b64url = (bytes: Uint8Array | string) => {
+    const buf = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : Buffer.from(bytes);
+    return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = b64url(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: 'vzaccounts-es256-test-1' }));
+  const payloadB64 = b64url(
+    JSON.stringify({
+      iss: 'https://accounts.vz.gay',
+      sub: 'vz_user_2026_01',
+      aud: 'vzconvert',
+      scope: 'openid profile email',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    })
+  );
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const sigBuf = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    keyPair.privateKey,
+    signingInput
+  );
+  const jwt = `${headerB64}.${payloadB64}.${b64url(new Uint8Array(sigBuf))}`;
+
+  let jwksBindingHit = 0;
+  let userinfoBindingHit = 0;
+  const mockVzAccountsBinding = {
+    async fetch(input: RequestInfo | URL) {
+      const url = String(input);
+      if (url.endsWith('/.well-known/jwks.json')) {
+        jwksBindingHit += 1;
+        return new Response(JSON.stringify(jwksPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/oauth/userinfo')) {
+        userinfoBindingHit += 1;
+        return new Response(
+          JSON.stringify({
+            sub: 'vz_user_2026_01',
+            legacy_auth0_sub: 'auth0|legacy_old_sub',
+            email: 'member@gmail.com',
+            email_verified: true,
+            vz_mail: 'member@vz.gay',
+            username: 'membervz',
+            name: 'Member VZ',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    },
+  };
+
+  const session = await verifyVzAccountsBearerToken(`Bearer ${jwt}`, {
+    accountsIssuer: 'https://accounts.vz.gay',
+    vzAccountsBinding: mockVzAccountsBinding,
+    allowLocalDevFallback: false,
+  });
+
+  assert.equal(jwksBindingHit, 1);
+  assert.equal(userinfoBindingHit, 1);
+  assert.equal(session.isAuthenticated, true);
+  assert.equal(session.provider, 'vzaccounts');
+  assert.equal(session.authMethod, 'vzaccounts-binding');
+  assert.equal(session.sub, 'vz_user_2026_01');
+  assert.equal(session.legacyAuth0Sub, 'auth0|legacy_old_sub');
+  assert.equal(session.email, 'member@gmail.com');
+  assert.equal(session.vzMail, 'member@vz.gay');
+  assert.equal(session.username, 'membervz');
+
+  // Dual-identity ownership matches new sub, legacy auth0 sub, primary email, or vzMail
+  const sessionIdentity = {
+    sub: session.sub,
+    legacyAuth0Sub: session.legacyAuth0Sub,
+    primaryEmail: session.email,
+    vzMail: session.vzMail,
+  };
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorEmail: 'member@gmail.com' }, sessionIdentity),
+    true
+  );
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorEmail: 'member@vz.gay' }, sessionIdentity),
+    true
+  );
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorLegacySub: 'auth0|legacy_old_sub' }, sessionIdentity),
+    true
+  );
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorSub: 'vz_user_2026_01' }, sessionIdentity),
+    true
+  );
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorSub: 'other_user', actorEmail: 'stranger@vz.gay' }, sessionIdentity),
+    false
+  );
+});
+
+test('Internal GET /internal/v1/user-summary enforces STRICTLY READ-ONLY parameterized SELECT and returns dual-identity summary for myaccount.vz.gay', async () => {
+  const {
+    assertReadOnlyUserSelectSql,
+    executeReadOnlyUserSummaryQuery,
+  } = await import('./vzAuthVerify');
+
+  // SQL read-only guard rejects any mutation or DDL statements
+  assert.equal(assertReadOnlyUserSelectSql('DELETE FROM conversion_jobs WHERE id = ?').safe, false);
+  assert.equal(assertReadOnlyUserSelectSql('UPDATE conversion_jobs SET status = ? WHERE id = ?').safe, false);
+  assert.equal(assertReadOnlyUserSelectSql('INSERT INTO conversion_jobs (id) VALUES (?)').safe, false);
+  assert.equal(assertReadOnlyUserSelectSql('ALTER TABLE conversion_jobs ADD COLUMN x TEXT').safe, false);
+  assert.equal(
+    assertReadOnlyUserSelectSql('SELECT * FROM conversion_jobs; DROP TABLE conversion_jobs').safe,
+    false
+  );
+  assert.equal(assertReadOnlyUserSelectSql('SELECT COUNT(*) FROM conversion_jobs').safe, false); // missing WHERE
+
+  // Valid parameterized SELECT ... WHERE ... passes guard
+  assert.equal(
+    assertReadOnlyUserSelectSql(
+      'SELECT COUNT(*) AS total_jobs FROM conversion_jobs WHERE actor_sub = ? OR lower(actor_email) = ?'
+    ).safe,
+    true
+  );
+
+  // Execute against a mock D1 database that records every SQL statement and verifies zero writes
+  const executedSqls: string[] = [];
+  const executedParams: unknown[][] = [];
+  const mockReadOnlyDb = {
+    prepare(sql: string) {
+      executedSqls.push(sql);
+      return {
+        bind(...values: unknown[]) {
+          executedParams.push(values);
+          return {
+            async first<T>() {
+              return {
+                total_jobs: 14,
+                completed_jobs: 12,
+                active_jobs: 1,
+                ocr_jobs: 4,
+                last_activity_at: '2026-12-09T07:45:00.000Z',
+              } as T;
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const summary = await executeReadOnlyUserSummaryQuery(mockReadOnlyDb, {
+    sub: 'vz_user_2026_01',
+    legacyAuth0Sub: 'auth0|old_user_1',
+    primaryEmail: 'User@Gmail.com',
+    vzMail: 'user@vz.gay',
+  });
+
+  assert.equal(executedSqls.length, 1);
+  assert.match(executedSqls[0], /^\s*SELECT\b/i);
+  assert.match(executedSqls[0], /\bWHERE\b/i);
+  assert.equal(/\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|REPLACE)\b/i.test(executedSqls[0]), false);
+  assert.deepEqual(executedParams[0], [
+    'vz_user_2026_01',
+    'auth0|old_user_1',
+    'vz_user_2026_01',
+    'auth0|old_user_1',
+    'user@gmail.com',
+    'user@vz.gay',
+  ]);
+
+  assert.equal(summary.ok, true);
+  assert.equal(summary.serviceId, 'vzconvert');
+  assert.equal(summary.status, 'active');
+  assert.equal(summary.hasActivity, true);
+  assert.equal(summary.itemCount, 14);
+  assert.equal(summary.lastActivityAt, '2026-12-09T07:45:00.000Z');
+  assert.ok(summary.headline.includes('14'));
+  assert.ok(summary.highlights.length >= 2);
+  assert.ok(summary.highlights.every((h) => h.label && h.labelId && h.labelEn && h.value));
+
+  // Verify pre-migration fallback (when actor_sub column doesn't exist yet) still runs strictly read-only SELECT
+  let callCount = 0;
+  const legacySchemaDb = {
+    prepare(sql: string) {
+      assertReadOnlyUserSelectSql(sql);
+      return {
+        bind(..._values: unknown[]) {
+          return {
+            async first<T>() {
+              callCount += 1;
+              if (callCount === 1) {
+                throw new Error('no such column: actor_sub');
+              }
+              return {
+                total_jobs: 3,
+                completed_jobs: 3,
+                active_jobs: 0,
+                ocr_jobs: 0,
+                last_activity_at: '2026-11-20T10:00:00.000Z',
+              } as T;
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const fallbackSummary = await executeReadOnlyUserSummaryQuery(legacySchemaDb, {
+    sub: 'vz_user_2026_01',
+    primaryEmail: 'legacy@gmail.com',
+    vzMail: 'legacy@vz.gay',
+  });
+  assert.equal(fallbackSummary.ok, true);
+  assert.equal(fallbackSummary.itemCount, 3);
+  assert.equal(fallbackSummary.lastActivityAt, '2026-11-20T10:00:00.000Z');
+});
+
+test('Migration hygiene: @auth0/auth0-spa-js removed, header links to myaccount.vz.gay, and public UI is clean of vendor jargon', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  assert.equal(pkg.dependencies?.['@auth0/auth0-spa-js'], undefined);
+  assert.equal(pkg.devDependencies?.['@auth0/auth0-spa-js'], undefined);
+
+  const topBarSrc = fs.readFileSync(path.resolve('src/components/TopBar.tsx'), 'utf8');
+  assert.ok(
+    topBarSrc.includes('VZ_MYACCOUNT_URL') || topBarSrc.includes('https://myaccount.vz.gay'),
+    'TopBar header must link profile to https://myaccount.vz.gay'
+  );
+
+  const publicUiFiles = [
+    'src/components/TopBar.tsx',
+    'src/components/Sidebar.tsx',
+    'src/components/AuthSsoModal.tsx',
+    'src/components/BrandFooter.tsx',
+    'src/components/ConverterWorkspace.tsx',
+    'src/components/UrlIngestPanel.tsx',
+    'src/components/ShareDownloadView.tsx',
+    'src/components/ShareLinkModal.tsx',
+    'src/components/LegalAndReleaseView.tsx',
+    'src/components/JobsHistoryView.tsx',
+    'src/components/LiveQueueStatusCard.tsx',
+    'src/components/ChangelogView.tsx',
+    'src/data/i18n.ts',
+    'index.html',
+  ];
+
+  for (const rel of publicUiFiles) {
+    const raw = fs.readFileSync(path.resolve(rel), 'utf8');
+    // Strip JS/JSX comments so internal code comments aren't mistaken for rendered UI copy
+    const withoutComments = raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    assert.equal(
+      /\b(Cloudflare|Auth0|Galbay SSO)\b/i.test(withoutComments),
+      false,
+      `${rel} must not contain Cloudflare, Auth0, or Galbay SSO in public UI copy`
+    );
+    assert.equal(
+      /\b(D1|R2)\b/.test(withoutComments),
+      false,
+      `${rel} must not expose internal D1 or R2 terms in public UI copy`
+    );
+  }
+});
+
+test('Dynamic tiered retention (1h lightweight vs 3h heavy/large) and instant permanent purge protect privacy and save R2 storage', async () => {
+  const {
+    formatRetentionDurationLabel,
+    HEAVY_RETENTION_SECONDS,
+    inferJobRetentionPolicy,
+    LIGHTWEIGHT_RETENTION_SECONDS,
+    resolveDynamicRetentionPolicy,
+  } = await import('./retentionPolicy');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // Lightweight documents, images, e-books, spreadsheets, code <= 25 MB get strict 1-hour retention
+  for (const sample of [
+    { sourceFormat: 'docx', targetFormat: 'pdf', sizeBytes: 2 * 1024 * 1024 },
+    { sourceFormat: 'png', targetFormat: 'webp', sizeBytes: 4 * 1024 * 1024 },
+    { sourceFormat: 'epub', targetFormat: 'pdf', sizeBytes: 8 * 1024 * 1024 },
+    { sourceFormat: 'xlsx', targetFormat: 'csv', sizeBytes: 1 * 1024 * 1024 },
+    { sourceFormat: 'svg', targetFormat: 'png', sizeBytes: 512 * 1024 },
+  ]) {
+    const policy = resolveDynamicRetentionPolicy(sample);
+    assert.equal(policy.tier, 'lightweight_1h', `${sample.sourceFormat}->${sample.targetFormat} should be 1h`);
+    assert.equal(policy.retentionSeconds, LIGHTWEIGHT_RETENTION_SECONDS);
+    assert.equal(policy.retentionHours, 1);
+  }
+
+  // Heavy categories (video, audio, archives, RAW, CAD, VZ packages) get 3-hour retention
+  for (const sample of [
+    { sourceFormat: 'mp4', targetFormat: 'webm', sizeBytes: 12 * 1024 * 1024 },
+    { sourceFormat: 'flac', targetFormat: 'mp3', sizeBytes: 10 * 1024 * 1024 },
+    { sourceFormat: 'rar', targetFormat: 'zip', sizeBytes: 6 * 1024 * 1024 },
+    { sourceFormat: 'cr3', targetFormat: 'jpg', sizeBytes: 18 * 1024 * 1024 },
+    { sourceFormat: 'dwg', targetFormat: 'pdf', sizeBytes: 3 * 1024 * 1024 },
+    { sourceFormat: 'vzdoc', targetFormat: 'pdf', sizeBytes: 500 * 1024 },
+  ]) {
+    const policy = resolveDynamicRetentionPolicy(sample);
+    assert.equal(policy.tier, 'heavy_3h', `${sample.sourceFormat}->${sample.targetFormat} should be 3h`);
+    assert.equal(policy.retentionSeconds, HEAVY_RETENTION_SECONDS);
+    assert.equal(policy.retentionHours, 3);
+  }
+
+  // Any lightweight document > 25 MB is promoted to 3-hour retention for slower links
+  const largePdf = resolveDynamicRetentionPolicy({
+    sourceFormat: 'pdf',
+    targetFormat: 'docx',
+    sizeBytes: 32 * 1024 * 1024,
+  });
+  assert.equal(largePdf.tier, 'heavy_3h');
+  assert.equal(largePdf.retentionSeconds, HEAVY_RETENTION_SECONDS);
+
+  // Format labels localize cleanly
+  assert.equal(formatRetentionDurationLabel(3600, 'id'), '1 jam');
+  assert.equal(formatRetentionDurationLabel(3600, 'en'), '1 hour');
+  assert.equal(formatRetentionDurationLabel(10800, 'id'), '3 jam');
+  assert.equal(formatRetentionDurationLabel(10800, 'en'), '3 hours');
+
+  // Job inference respects explicit retentionSeconds
+  const inferred = inferJobRetentionPolicy({
+    sourceFormat: 'docx',
+    targetFormat: 'pdf',
+    inputBytes: 1024 * 1024,
+    retentionSeconds: 3600,
+  });
+  assert.equal(inferred.tier, 'lightweight_1h');
+  assert.equal(inferred.retentionSeconds, 3600);
+
+  // Verify UI exposes explicit "Hapus Permanen" / "Delete Now" controls and Worker cascades R2 + share purge
+  const historySrc = fs.readFileSync(path.resolve('src/components/JobsHistoryView.tsx'), 'utf8');
+  assert.ok(historySrc.includes('Hapus Permanen'), 'JobsHistoryView must include Hapus Permanen button');
+  assert.ok(historySrc.includes('confirm-purge-job-'), 'JobsHistoryView must include inline purge confirmation');
+
+  const workspaceSrc = fs.readFileSync(path.resolve('src/components/ConverterWorkspace.tsx'), 'utf8');
+  assert.ok(workspaceSrc.includes('workspace-purge-now-'), 'ConverterWorkspace must include instant Delete Permanently button');
+
+  const workerSrc = fs.readFileSync(path.resolve('cloudflare/worker-convert.ts'), 'utf8');
+  assert.ok(workerSrc.includes('resolveDynamicRetentionPolicy'), 'Worker must compute tiered 1h/3h retention');
+  assert.ok(workerSrc.includes("include: ['customMetadata']"), 'Worker Cron must sweep R2 using per-object customMetadata.expiresAt');
+  assert.ok(workerSrc.includes('revokedShareCount'), 'Worker DELETE job endpoint must cascade revoke linked shared_files');
+});
+
 
 

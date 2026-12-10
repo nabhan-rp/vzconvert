@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 
 import {
-  hasAuth0CallbackParams,
-  initVzAuth0Client,
-  pruneStaleAuth0Transactions,
-  resetAuth0InitForTest,
+  buildVzAuthorizeUrl,
+  derivePkceCodeChallengeS256,
+  generatePkceCodeVerifier,
+  hasOidcCallbackParams,
+  initVzAccountsClient,
+  pruneStaleOidcTransactions,
+  resetVzAccountsInitForTest,
   sanitizeSsoReturnTo,
-  stripAuth0CallbackParamsFromUrl,
-} from './auth0Client';
+  stripOidcCallbackParamsFromUrl,
+} from './vzAccountsClient';
 import {
   LOCAL_BROWSER_IMAGE_OUTPUTS,
   detectFormatFromFileName,
@@ -119,103 +122,197 @@ function createMinimalWebp(width = 16, height = 16): Uint8Array {
   return out;
 }
 
-describe('1. Galbay SSO (?code= stuck loop fix & URL scrubbing)', () => {
+describe('1. Akun VZ OIDC PKCE (S256) (?code= stuck loop fix & URL scrubbing)', () => {
   beforeEach(() => {
-    resetAuth0InitForTest();
+    resetVzAccountsInitForTest();
   });
 
-  it('strips Auth0 callback parameters while preserving unrelated query params and hash', () => {
-    const cleaned = stripAuth0CallbackParamsFromUrl(
+  it('generates RFC 7636 PKCE verifier/S256 challenge and targets https://accounts.vz.gay with /auth/callback', async () => {
+    const verifier = generatePkceCodeVerifier();
+    assert.ok(verifier.length >= 43 && verifier.length <= 128);
+    assert.match(verifier, /^[A-Za-z0-9_-]+$/);
+
+    const challenge = await derivePkceCodeChallengeS256(verifier);
+    assert.match(challenge, /^[A-Za-z0-9_-]{43}$/);
+
+    const authUrl = new URL(
+      await buildVzAuthorizeUrl({
+        config: {
+          issuer: 'https://accounts.vz.gay',
+          domain: 'accounts.vz.gay',
+          clientId: 'vzconvert',
+          redirectUri: 'https://convert.vz.gay/auth/callback',
+          canonicalOrigin: 'https://convert.vz.gay',
+          myAccountUrl: 'https://myaccount.vz.gay',
+          scope: 'openid profile email',
+        },
+        codeVerifier: verifier,
+        state: 'state_xyz',
+        nonce: 'nonce_abc',
+        screenHint: 'signup',
+      })
+    );
+    assert.equal(authUrl.origin, 'https://accounts.vz.gay');
+    assert.equal(authUrl.pathname, '/oauth/authorize');
+    assert.equal(authUrl.searchParams.get('client_id'), 'vzconvert');
+    assert.equal(authUrl.searchParams.get('redirect_uri'), 'https://convert.vz.gay/auth/callback');
+    assert.equal(authUrl.searchParams.get('code_challenge'), challenge);
+    assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
+    assert.equal(authUrl.searchParams.get('state'), 'state_xyz');
+    assert.equal(authUrl.searchParams.get('nonce'), 'nonce_abc');
+    assert.equal(authUrl.searchParams.get('screen_hint'), 'signup');
+  });
+
+  it('strips OIDC callback parameters while preserving unrelated query params and hash, and normalizes /auth/callback to /', () => {
+    const cleaned = stripOidcCallbackParamsFromUrl(
       '/convert',
       '?code=abc123&state=xyz789&error=access_denied&error_description=Cancelled&session_state=ss1&foo=bar&tab=pdf',
       '#section-2'
     );
     assert.equal(cleaned, '/convert?foo=bar&tab=pdf#section-2');
+
+    const cleanedCallback = stripOidcCallbackParamsFromUrl('/auth/callback', '?code=abc&state=st', '');
+    assert.equal(cleanedCallback, '/');
   });
 
   it('detects orphan ?code= vs valid ?code=&state= vs ?error=', () => {
-    const orphan = hasAuth0CallbackParams('?code=stale_only');
+    const orphan = hasOidcCallbackParams('?code=stale_only');
     assert.equal(orphan.hasOrphanCode, true);
     assert.equal(orphan.hasCodeAndState, false);
     assert.equal(orphan.hasAnyCallbackParam, true);
 
-    const pair = hasAuth0CallbackParams('?code=ok&state=st');
+    const pair = hasOidcCallbackParams('?code=ok&state=st');
     assert.equal(pair.hasCodeAndState, true);
     assert.equal(pair.hasOrphanCode, false);
 
-    const err = hasAuth0CallbackParams('?error=login_required&error_description=Please+sign+in');
+    const err = hasOidcCallbackParams('?error=login_required&error_description=Please+sign+in');
     assert.equal(err.hasError, true);
     assert.equal(err.errorDescription, 'Please sign in');
   });
 
-  it('guarantees URL cleanup on BOTH callback success AND thrown error, and guards StrictMode double-call', async () => {
+  it('exchanges PKCE code at /oauth/token, validates nonce, scrubs URL on millisecond 0, and guards StrictMode double-call', async () => {
     const replacedUrls: string[] = [];
-    let handleCalls = 0;
+    const timeline: string[] = [];
+    let tokenCalls = 0;
+
+    const txStore = new Map<
+      string,
+      {
+        state: string;
+        nonce: string;
+        codeVerifier: string;
+        returnTo: string;
+        redirectUri: string;
+        createdAt: number;
+      }
+    >();
+    txStore.set('valid_state', {
+      state: 'valid_state',
+      nonce: 'nonce_123',
+      codeVerifier: 'verifier_abcdefghijklmnopqrstuvwxyz0123456789',
+      returnTo: '/pdf-studio',
+      redirectUri: 'https://convert.vz.gay/auth/callback',
+      createdAt: Date.now(),
+    });
+
+    const b64url = (obj: unknown) =>
+      Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const idToken = `${b64url({ alg: 'ES256', typ: 'JWT' })}.${b64url({
+      iss: 'https://accounts.vz.gay',
+      sub: 'usr_vz_999',
+      nonce: 'nonce_123',
+      email: 'tester@gmail.com',
+      vz_mail: 'tester@vz.gay',
+      legacy_auth0_sub: 'auth0|legacy_999',
+      name: 'Tester VZ',
+    })}.sig`;
 
     const deps = {
       getLocation: () => ({
-        pathname: '/',
-        search: '?code=valid_code&state=valid_state&keep=1',
+        pathname: '/auth/callback',
+        search: '?code=valid_code&state=valid_state',
         hash: '',
         origin: 'https://convert.vz.gay',
       }),
       replaceUrl: (next: string) => {
+        timeline.push(`replaceUrl:${next}`);
         replacedUrls.push(next);
       },
-      getClient: async () => ({
-        handleRedirectCallback: async () => {
-          handleCalls += 1;
-          return { appState: {} };
-        },
-        isAuthenticated: async () => true,
-        getUser: async () => ({ email: 'tester@vz.gay', name: 'Tester' }),
-        getTokenSilently: async () => 'mem-token-123',
-      }),
+      consumeTransaction: (state: string) => {
+        const tx = txStore.get(state) || null;
+        txStore.delete(state);
+        return tx;
+      },
+      fetchFn: (async (input: RequestInfo | URL) => {
+        const urlStr = String(input);
+        if (urlStr.endsWith('/oauth/token')) {
+          timeline.push('tokenExchange');
+          tokenCalls += 1;
+          return new Response(
+            JSON.stringify({
+              access_token: 'mem-token-es256-123',
+              id_token: idToken,
+              token_type: 'Bearer',
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'usr_vz_999',
+            email: 'tester@gmail.com',
+            vz_mail: 'tester@vz.gay',
+            legacy_auth0_sub: 'auth0|legacy_999',
+            name: 'Tester VZ',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch,
     };
 
-    const first = await initVzAuth0Client(deps);
-    const second = await initVzAuth0Client(deps); // StrictMode duplicate effect
+    const first = await initVzAccountsClient(deps);
+    const second = await initVzAccountsClient(deps); // StrictMode duplicate effect
 
+    assert.ok(
+      timeline.indexOf('replaceUrl:/pdf-studio') < timeline.indexOf('tokenExchange'),
+      'URL must be scrubbed synchronously BEFORE /oauth/token fetch'
+    );
     assert.equal(first.isAuthenticated, true);
-    assert.equal(first.accessToken, 'mem-token-123');
+    assert.equal(first.accessToken, 'mem-token-es256-123');
+    assert.equal(first.user?.sub, 'usr_vz_999');
+    assert.equal(first.user?.legacyAuth0Sub, 'auth0|legacy_999');
+    assert.equal(first.user?.vzMail, 'tester@vz.gay');
     assert.equal(second.isAuthenticated, true);
-    assert.equal(handleCalls, 1, 'handleRedirectCallback must only be invoked once for the same callback key');
-    assert.equal(replacedUrls[0], '/?keep=1');
+    assert.equal(tokenCalls, 1, '/oauth/token must only be invoked once for the same callback key');
+    assert.ok(replacedUrls.includes('/pdf-studio'));
 
-    // Now test error path: handleRedirectCallback throws invalid state -> URL MUST still be scrubbed!
-    resetAuth0InitForTest();
+    // Error path: unknown/expired state -> URL MUST still be scrubbed and error returned cleanly
+    resetVzAccountsInitForTest();
     const errorReplaced: string[] = [];
-    const errRes = await initVzAuth0Client({
+    const errRes = await initVzAccountsClient({
       getLocation: () => ({
-        pathname: '/pdf',
-        search: '?code=expired&state=old',
+        pathname: '/auth/callback',
+        search: '?code=expired&state=unknown_state',
         hash: '',
         origin: 'https://convert.vz.gay',
       }),
       replaceUrl: (next) => {
         errorReplaced.push(next);
       },
-      getClient: async () => ({
-        handleRedirectCallback: async () => {
-          throw new Error('Invalid state');
-        },
-        isAuthenticated: async () => false,
-        getUser: async () => undefined,
-        getTokenSilently: async () => '',
-      }),
+      consumeTransaction: () => null,
     });
 
     assert.equal(errRes.isAuthenticated, false);
     assert.equal(errRes.isCallbackError, true);
-    assert.equal(errorReplaced.length, 1);
-    assert.equal(errorReplaced[0], '/pdf');
+    assert.deepEqual(errorReplaced, ['/']);
   });
 
-  it('scrubs orphan ?code= without triggering an error modal or silent auto-login', async () => {
+  it('scrubs orphan ?code= without triggering an error modal or token exchange', async () => {
     const replaced: string[] = [];
-    let silentTokenCalled = false;
+    let fetchCalled = false;
 
-    const res = await initVzAuth0Client({
+    const res = await initVzAccountsClient({
       getLocation: () => ({
         pathname: '/',
         search: '?code=orphan_leftover',
@@ -223,65 +320,17 @@ describe('1. Galbay SSO (?code= stuck loop fix & URL scrubbing)', () => {
         origin: 'https://convert.vz.gay',
       }),
       replaceUrl: (next) => replaced.push(next),
-      getClient: async () => ({
-        handleRedirectCallback: async () => ({}),
-        isAuthenticated: async () => false,
-        getUser: async () => undefined,
-        getTokenSilently: async () => {
-          silentTokenCalled = true;
-          return 'should-never-run';
-        },
-      }),
+      fetchFn: (async () => {
+        fetchCalled = true;
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
     });
 
     assert.equal(res.isAuthenticated, false);
     assert.equal(res.error, null);
     assert.equal(res.isCallbackError, false);
-    assert.equal(silentTokenCalled, false);
+    assert.equal(fetchCalled, false);
     assert.deepEqual(replaced, ['/']);
-  });
-
-  it('scrubs ?code=&state= synchronously on millisecond 0 BEFORE getClient/handleRedirectCallback resolves, passes fullCallbackUrl, and recovers active session on Invalid state', async () => {
-    const timeline: string[] = [];
-    let receivedCallbackUrl: string | undefined;
-
-    const res = await initVzAuth0Client({
-      getLocation: () => ({
-        pathname: '/',
-        search: '?code=cqU2NQ4hoVjQjElySQBYCMKxixTTmJg99i9ItGcN4UQzd&state=eVhJdVh4dC0xT3JaLkQuQk1BTC1URGFXTi1kS',
-        hash: '',
-        origin: 'https://convert.vz.gay',
-      }),
-      replaceUrl: (next) => {
-        timeline.push(`replaceUrl:${next}`);
-      },
-      getClient: async () => {
-        timeline.push('getClient');
-        return {
-          handleRedirectCallback: async (url?: string) => {
-            receivedCallbackUrl = url;
-            timeline.push('handleRedirectCallback');
-            throw new Error('Invalid state');
-          },
-          checkSession: async () => {
-            timeline.push('checkSessionRecovery');
-          },
-          isAuthenticated: async () => true,
-          getUser: async () => ({ email: 'recovered@vz.gay', name: 'Recovered User' }),
-          getTokenSilently: async () => 'recovered-jwt-token',
-        };
-      },
-    });
-
-    assert.equal(timeline[0], 'replaceUrl:/', 'URL must be scrubbed synchronously BEFORE getClient() or handleRedirectCallback()');
-    assert.equal(
-      receivedCallbackUrl,
-      'https://convert.vz.gay/?code=cqU2NQ4hoVjQjElySQBYCMKxixTTmJg99i9ItGcN4UQzd&state=eVhJdVh4dC0xT3JaLkQuQk1BTC1URGFXTi1kS'
-    );
-    assert.equal(res.isAuthenticated, true);
-    assert.equal(res.error, null);
-    assert.equal(res.isCallbackError, false);
-    assert.equal(res.accessToken, 'recovered-jwt-token');
   });
 
   it('sanitizes SSO returnTo paths against open redirects and prunes stale transaction keys', () => {
@@ -289,11 +338,12 @@ describe('1. Galbay SSO (?code= stuck loop fix & URL scrubbing)', () => {
     assert.equal(sanitizeSsoReturnTo('https://evil.example/phish', 'https://convert.vz.gay'), '/');
     assert.equal(sanitizeSsoReturnTo('javascript:alert(1)', 'https://convert.vz.gay'), '/');
     assert.equal(sanitizeSsoReturnTo('/\\evil.example', 'https://convert.vz.gay'), '/');
+    assert.equal(sanitizeSsoReturnTo('/auth/callback?code=old&state=st', 'https://convert.vz.gay'), '/');
     assert.equal(
       sanitizeSsoReturnTo('/pdf-studio?code=old&state=st&tab=ocr#top', 'https://convert.vz.gay'),
       '/pdf-studio?tab=ocr#top'
     );
-    assert.equal(typeof pruneStaleAuth0Transactions(), 'number');
+    assert.equal(typeof pruneStaleOidcTransactions(), 'number');
   });
 });
 
@@ -344,13 +394,13 @@ describe('3. Video 144p/96p/Custom Resolution & Photo GPS-Only EXIF Stripping', 
     const args144 = buildSafeFfmpegArgs('/tmp/in.mp4', '/tmp/out.mp4', 'mp4', 'mp4', opts144);
     const vfIdx144 = args144.indexOf('-vf');
     assert.notEqual(vfIdx144, -1);
-    assert.match(args144[vfIdx144 + 1], /scale=-2:'min\(144,ih\)':flags=lanczos/);
+    assert.match(args144[vfIdx144 + 1], /scale=-2:144:flags=lanczos/);
     assert.match(args144[vfIdx144 + 1], /unsharp=3:3:0\.8:3:3:0\.0/);
 
     const opts96 = sanitizeConversionOptions({ resolution: '96p' });
     const args96 = buildSafeFfmpegArgs('/tmp/in.mp4', '/tmp/out.mp4', 'mp4', 'mp4', opts96);
     const vfIdx96 = args96.indexOf('-vf');
-    assert.match(args96[vfIdx96 + 1], /scale=-2:'min\(96,ih\)'/);
+    assert.match(args96[vfIdx96 + 1], /scale=-2:96/);
 
     const optsCustom = sanitizeConversionOptions({
       resolution: 'custom',
@@ -360,7 +410,10 @@ describe('3. Video 144p/96p/Custom Resolution & Photo GPS-Only EXIF Stripping', 
     });
     const argsCustom = buildSafeFfmpegArgs('/tmp/in.mp4', '/tmp/out.mp4', 'mp4', 'mp4', optsCustom);
     const vfIdxCustom = argsCustom.indexOf('-vf');
-    assert.match(argsCustom[vfIdxCustom + 1], /scale=320:180:flags=bicubic/);
+    assert.match(
+      argsCustom[vfIdxCustom + 1],
+      /scale=320:180:force_original_aspect_ratio=decrease:flags=bicubic/
+    );
   });
 
   it('strips ONLY GPS/Location metadata on JPEG, PNG, and WebP while preserving Author/Copyright/Description', () => {

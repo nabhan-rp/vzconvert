@@ -17,6 +17,7 @@ import {
 import type { Language, ShareLinkRecord } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
 import { formatRemainingCountdown } from '../utils/shareLinkConfig';
+import { formatRetentionDurationLabel } from '../utils/retentionPolicy';
 
 interface ShareLinkModalProps {
   open: boolean;
@@ -101,6 +102,12 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
     }
   };
 
+  const retentionLabel = share
+    ? formatRetentionDurationLabel(share.retentionSeconds, lang)
+    : lang === 'id'
+      ? '1–3 jam'
+      : '1–3 hours';
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
@@ -116,12 +123,14 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
               id="share-modal-title"
               className="font-display font-semibold text-base text-slate-900 dark:text-slate-100 truncate"
             >
-              {lang === 'id' ? 'Bagikan Tautan Unduhan (3 Jam)' : 'Share Temporary Download Link (3 Hours)'}
+              {lang === 'id'
+                ? `Bagikan Tautan Unduhan (${retentionLabel})`
+                : `Share Temporary Download Link (${retentionLabel})`}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               {lang === 'id'
-                ? 'Kirim ke teman atau pindai QR di perangkat lain · otomatis 404 setelah 3 jam'
-                : 'Send to a friend or scan QR on another device · automatic 404 after 3 hours'}
+                ? `Kirim ke teman atau pindai QR di perangkat lain · otomatis 404 setelah ${retentionLabel}`
+                : `Send to a friend or scan QR on another device · automatic 404 after ${retentionLabel}`}
             </p>
           </div>
           <button
@@ -142,13 +151,13 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
               <div className="space-y-1">
                 <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
                   {lang === 'id'
-                    ? 'Mengunggah berkas sementara ke R2...'
-                    : 'Uploading temporary file to R2...'}
+                    ? 'Mengunggah berkas ke penyimpanan sementara terenkripsi...'
+                    : 'Uploading file to encrypted temporary storage...'}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {lang === 'id'
-                    ? 'Membuat token acak 128-bit & menjadwalkan penghapusan otomatis 3 jam.'
-                    : 'Generating 128-bit token & scheduling 3-hour automatic cleanup.'}
+                    ? 'Membuat token acak 128-bit & menjadwalkan penghapusan otomatis (1 jam ringan / 3 jam berat).'
+                    : 'Generating 128-bit token & scheduling tiered automatic cleanup (1h lightweight / 3h heavy).'}
                 </p>
               </div>
             </div>
@@ -214,18 +223,18 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
                     }`}
                   >
                     <Globe className="w-3.5 h-3.5 shrink-0" />
-                    <span>{lang === 'id' ? 'Tautan CDN R2 Langsung' : 'Direct R2 CDN Link'}</span>
+                    <span>{lang === 'id' ? 'Tautan CDN Langsung' : 'Direct CDN Link'}</span>
                   </button>
                 </div>
 
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   {linkMode === 'page'
                     ? lang === 'id'
-                      ? 'Direkomendasikan untuk dikirim ke teman/HP: menampilkan detail file, hitung mundur 3 jam, tombol unduh, dan langsung menampilkan halaman 404 saat kedaluwarsa atau dicabut.'
-                      : 'Recommended for friends & phones: shows file details, 3-hour countdown, download button, and instant 404 page on expiry or revoke.'
+                      ? `Direkomendasikan untuk dikirim ke teman/HP: menampilkan detail file, hitung mundur ${retentionLabel}, tombol unduh, dan langsung menampilkan halaman 404 saat kedaluwarsa atau dicabut.`
+                      : `Recommended for friends & phones: shows file details, ${retentionLabel} countdown, download button, and instant 404 page on expiry or revoke.`
                     : lang === 'id'
-                      ? `Tautan objek langsung melalui custom domain Cloudflare R2 CDN (${share.cdnDomain}) dengan zero-egress; otomatis 404 dari R2 setelah Cron 3 jam menghapus objek.`
-                      : `Direct object URL via Cloudflare R2 CDN custom domain (${share.cdnDomain}) with zero-egress; automatically returns 404 once deleted after 3 hours.`}
+                      ? `Tautan unduh objek langsung melalui domain CDN khusus (${share.cdnDomain}); otomatis mengembalikan 404 setelah berkas dihapus otomatis dalam ${retentionLabel}.`
+                      : `Direct object URL via custom CDN domain (${share.cdnDomain}); automatically returns 404 once deleted after ${retentionLabel}.`}
                 </p>
 
                 {/* Copyable URL Field */}
@@ -280,8 +289,8 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                     {lang === 'id'
-                      ? 'Berkas sementara ini otomatis lenyap dari server setelah 3 jam dan seluruh tautan akan langsung mengembalikan status 404.'
-                      : 'This temporary file is wiped automatically after 3 hours and all links will return HTTP 404.'}
+                      ? `Berkas sementara ini otomatis lenyap dari server setelah ${retentionLabel} (atau segera saat Anda klik Hapus & Cabut Link) dan seluruh tautan langsung mengembalikan status 404.`
+                      : `This temporary file is wiped automatically after ${retentionLabel} (or instantly when you click Delete & Revoke) and all links return HTTP 404.`}
                   </p>
 
                   <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
@@ -318,8 +327,8 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span>
                   {lang === 'id'
-                    ? 'Hanya diunggah ke R2 karena Anda memilih Bagikan · Token acak 128-bit tidak diindeks mesin pencari (noindex).'
-                    : 'Uploaded to R2 only upon sharing · 128-bit random token excluded from search indexing (noindex).'}
+                    ? 'Hanya diunggah sementara karena Anda memilih Bagikan · Token acak 128-bit tidak diindeks mesin pencari (noindex).'
+                    : 'Uploaded temporarily only upon sharing · 128-bit random token excluded from search indexing (noindex).'}
                 </span>
               </div>
             </>

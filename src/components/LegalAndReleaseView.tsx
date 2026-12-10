@@ -91,7 +91,7 @@ export const LegalAndReleaseView: React.FC<LegalAndReleaseViewProps> = ({ lang }
               <strong>VZ Convert (convert.vz.gay)</strong> memprioritaskan pemrosesan dokumen, tabel, gambar, dan paket <span className="font-mono">.vz*</span> secara lokal di perangkat pengguna tanpa mengunggah isi berkas ke server kami.
             </p>
             <p>
-              Untuk konversi kompleks, media, atau OCR yang diproses melalui Cloud Engine, berkas sementara hanya disimpan selama proses berlangsung di R2 dan <strong>otomatis dihapus permanen maksimal 3 jam (180 menit)</strong> setelah selesai agar aman diunduh pada koneksi lambat. Kami tidak pernah menjual, menambang, atau melatih model AI menggunakan berkas pengguna.
+              Untuk konversi kompleks, media, atau OCR yang diproses melalui Cloud Engine, berkas sementara hanya disimpan selama proses berlangsung di penyimpanan sementara terenkripsi dengan <strong>retensi dinamis berjenjang</strong>: <strong>1 jam (60 menit)</strong> untuk berkas ringan (Dokumen, PDF, Gambar, E-book ≤ 25 MB) dan <strong>maksimal 3 jam (180 menit)</strong> untuk berkas berat (Video, Audio, Arsip, RAW, CAD, atau ukuran &gt; 25 MB) agar aman diunduh pada koneksi lambat. Pengguna juga dapat mengklik <strong>Hapus Permanen</strong> kapan saja untuk langsung menghapus berkas dan mencabut tautan berbaginya seketika setelah mengunduh. Kami tidak pernah menjual, menambang, atau melatih model AI menggunakan berkas pengguna.
             </p>
             <p className="font-mono text-xs text-slate-500">
               Kontak DPO / Privasi: {LEGAL_CONTACTS.privacy} · Hukum: {LEGAL_CONTACTS.legal}
@@ -116,11 +116,11 @@ export const LegalAndReleaseView: React.FC<LegalAndReleaseViewProps> = ({ lang }
         {tab === 'storage' ? (
           <div className="space-y-3 max-w-3xl">
             <h2 className="font-display font-bold text-lg text-slate-900 dark:text-slate-100">
-              Penyimpanan Sementara (Maks. 3 Jam) & Sub-Prosesor Infrastruktur
+              Penyimpanan Sementara Berjenjang (1 Jam / 3 Jam) &amp; Sub-Prosesor Infrastruktur
             </h2>
             <ul className="list-disc pl-5 space-y-2 text-sm">
-              <li><strong>Cloudflare, Inc.</strong> — Jaringan edge global, komputasi terisolasi, penyimpanan sementara R2 dengan penghapusan otomatis maksimal 3 jam (180 menit), serta proteksi DDoS &amp; WAF.</li>
-              <li><strong>Auth0 (Okta)</strong> — Autentikasi Galbay SSO terpusat pada domain khusus <span className="font-mono">accounts.vz.gay</span>.</li>
+              <li><strong>Jaringan Edge &amp; Penyimpanan Sementara Terenkripsi</strong> — Distribusi global terenkripsi, komputasi terisolasi, penghapusan otomatis berjenjang (1 jam untuk berkas ringan ≤ 25 MB; 3 jam untuk media/arsip besar &gt; 25 MB), tombol <strong>Hapus Permanen</strong> instan untuk pengguna, serta proteksi DDoS &amp; WAF.</li>
+              <li><strong>Akun VZ (accounts.vz.gay &amp; myaccount.vz.gay)</strong> — Autentikasi terpusat ekosistem vz.gay berbasis OIDC PKCE (S256) dengan pengelolaan profil terpadu di <span className="font-mono">myaccount.vz.gay</span>.</li>
               <li><strong>Penyedia Komputasi Cloud Terisolasi</strong> — Node pemrosesan sementara (ephemeral) khusus untuk transcode video/audio dan OCR berat tanpa penyimpanan permanen.</li>
             </ul>
           </div>

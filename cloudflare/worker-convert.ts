@@ -43,18 +43,25 @@ import {
 } from '../src/utils/containerPoolScheduler';
 import {
   buildContentSecurityPolicyHeader,
+  buildDualIdentityJobWhereClause,
   buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
+  DEFAULT_VZ_ACCOUNTS_ISSUER,
+  doesDualIdentityOwnRecord,
   evictSessionCacheByBearer,
+  executeReadOnlyUserSummaryQuery,
   isAllowedVzOrigin,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
   verifyAdminAccess,
-  verifyGalbayBearerToken,
   verifyHmacSha256Hex,
   verifyMutationCsrfGuard,
-} from '../src/utils/auth0Verify';
+  verifyVzAccountsBearerToken,
+  type AuthVerifyOptions,
+  type VzServiceBindingFetcher,
+} from '../src/utils/vzAuthVerify';
+import type { AuthSessionUser } from '../src/types/converter';
 import {
   buildHumansTxt,
   buildLlmsFullText,
@@ -82,6 +89,13 @@ import {
   normalizeR2CdnBaseUrl,
   sanitizeShareFileName,
 } from '../src/utils/shareLinkConfig';
+import {
+  formatRetentionDurationLabel,
+  HEAVY_RETENTION_SECONDS,
+  inferJobRetentionPolicy,
+  LIGHTWEIGHT_RETENTION_SECONDS,
+  resolveDynamicRetentionPolicy,
+} from '../src/utils/retentionPolicy';
 import {
   buildFfmpegRoutingSnapshot,
   createInitialRouterState,
@@ -175,7 +189,15 @@ interface R2BucketLike {
   ): Promise<unknown>;
   createMultipartUpload?(key: string, opts?: Record<string, unknown>): Promise<R2MultipartUploadLike>;
   resumeMultipartUpload?(key: string, uploadId: string): R2MultipartUploadLike;
-  list?(opts?: { prefix?: string; cursor?: string }): Promise<{ objects: Array<{ key: string; uploaded: Date }>; truncated: boolean; cursor?: string }>;
+  list?(opts?: {
+    prefix?: string;
+    cursor?: string;
+    include?: Array<'httpMetadata' | 'customMetadata'>;
+  }): Promise<{
+    objects: Array<{ key: string; uploaded: Date; customMetadata?: Record<string, string> }>;
+    truncated: boolean;
+    cursor?: string;
+  }>;
   delete?(keys: string | string[]): Promise<void>;
 }
 
@@ -190,6 +212,7 @@ interface DurableObjectNamespaceLike {
 
 export interface CfConvertEnv {
   ASSETS: { fetch(req: Request): Promise<Response> };
+  VZACCOUNTS?: VzServiceBindingFetcher;
   CONVERT_DB: D1DatabaseLike;
   CONVERT_KV: KVNamespaceLike;
   CONVERT_TEMP_R2: R2BucketLike;
@@ -203,9 +226,13 @@ export interface CfConvertEnv {
   NICHE_CONTAINER?: DurableObjectNamespaceLike;
   APP_URL?: string;
   R2_CDN_URL?: string;
+  VZ_ACCOUNTS_ISSUER?: string;
+  VZ_OIDC_CLIENT_ID?: string;
+  VZ_MYACCOUNT_URL?: string;
   AUTH0_DOMAIN?: string;
   AUTH0_CLIENT_ID?: string;
   AUTH0_AUDIENCE?: string;
+  INTERNAL_RPC_SECRET?: string;
   TEMP_RETENTION_SECONDS?: string;
   MAX_MB_IMAGE_SSO?: string;
   MAX_MB_OFFICE_SSO?: string;
@@ -229,6 +256,16 @@ export interface CfConvertEnv {
   HYBRID_AZURE_BUDGET_SHARE?: string;
   HYBRID_SOFT_CAP_RATIO?: string;
   CLOUDCONVERT_API_KEY?: string;
+}
+
+function resolveWorkerAuthOptions(env: CfConvertEnv): AuthVerifyOptions {
+  return {
+    accountsIssuer: env.VZ_ACCOUNTS_ISSUER || env.AUTH0_DOMAIN || DEFAULT_VZ_ACCOUNTS_ISSUER,
+    expectedAudience: env.VZ_OIDC_CLIENT_ID || env.AUTH0_AUDIENCE || undefined,
+    vzAccountsBinding: env.VZACCOUNTS,
+    adminEmails: env.ADMIN_EMAILS,
+    allowLocalDevFallback: false,
+  };
 }
 
 interface QueueJobMessage {
@@ -633,7 +670,7 @@ async function persistWorkerCircuitToKv(
 let ddlInitialized = false;
 
 const D1_SCHEMA_STATEMENTS: readonly string[] = [
-  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_sub TEXT, actor_legacy_sub TEXT, actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   'CREATE TABLE IF NOT EXISTS abuse_reports (id TEXT PRIMARY KEY, category TEXT NOT NULL, reporter_email TEXT NOT NULL, reference_url TEXT, details TEXT NOT NULL, created_at TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS shared_files (token TEXT PRIMARY KEY, job_id TEXT, actor_email TEXT, file_name TEXT NOT NULL, source_format TEXT, target_format TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT, r2_key TEXT NOT NULL, revoke_hash TEXT NOT NULL, downloads_count INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER NOT NULL DEFAULT 10800, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)',
 ];
@@ -786,19 +823,47 @@ function jsonResponse(payload: unknown, status: number, origin: string | null): 
 function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
   const tier = (row.execution_tier as ServerConversionJob['executionTier']) || 'browser_edge';
   const src = String(row.source_format || '');
+  const tgt = String(row.target_format || '');
+  const inputFileName = String(row.input_file_name);
+  const inputBytes = Number(row.input_bytes || 0);
+  const outputBytes =
+    row.output_bytes === null || row.output_bytes === undefined ? null : Number(row.output_bytes);
+  const createdAt = String(row.created_at);
+  const expiresAt = row.expires_at ? String(row.expires_at) : null;
+  const inferredRetention = inferJobRetentionPolicy({
+    sourceFormat: src,
+    targetFormat: tgt,
+    inputFileName,
+    inputBytes,
+    outputBytes,
+  });
+  let retentionSeconds = inferredRetention.retentionSeconds;
+  if (expiresAt && createdAt) {
+    const diffSec = Math.round((Date.parse(expiresAt) - Date.parse(createdAt)) / 1000);
+    if (Number.isFinite(diffSec) && diffSec >= 300 && diffSec <= HEAVY_RETENTION_SECONDS * 2) {
+      retentionSeconds = diffSec;
+    }
+  }
+  const retentionTier =
+    retentionSeconds <= LIGHTWEIGHT_RETENTION_SECONDS ? 'lightweight_1h' : 'heavy_3h';
+
   return {
     id: String(row.id),
     sourceApp: (row.source_app as EcosystemSourceApp) || 'portal',
+    actorSub: row.actor_sub ? String(row.actor_sub) : null,
+    actorLegacySub: row.actor_legacy_sub ? String(row.actor_legacy_sub) : null,
     actorEmail: row.actor_email ? String(row.actor_email) : null,
-    inputFileName: String(row.input_file_name),
+    inputFileName,
     sourceFormat: src,
-    targetFormat: String(row.target_format),
-    inputBytes: Number(row.input_bytes || 0),
-    outputBytes: row.output_bytes === null || row.output_bytes === undefined ? null : Number(row.output_bytes),
+    targetFormat: tgt,
+    inputBytes,
+    outputBytes,
     executionTier: tier,
     status: (row.status as ServerConversionJob['status']) || 'queued',
     priorityTier:
-      row.priority_tier === 'sso_priority' || Boolean(row.actor_email) ? 'sso_priority' : 'standard',
+      row.priority_tier === 'sso_priority' || Boolean(row.actor_email) || Boolean(row.actor_sub)
+        ? 'sso_priority'
+        : 'standard',
     poolKey:
       row.pool_key === 'office' ||
       row.pool_key === 'asset' ||
@@ -814,8 +879,10 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
     r2OutputKey: row.r2_output_key ? String(row.r2_output_key) : null,
     durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
     notes: row.notes ? String(row.notes) : null,
-    expiresAt: row.expires_at ? String(row.expires_at) : null,
-    createdAt: String(row.created_at),
+    retentionSeconds,
+    retentionTier,
+    expiresAt,
+    createdAt,
     updatedAt: String(row.updated_at),
   };
 }
@@ -823,6 +890,8 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
 function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
   return {
     ...job,
+    actorSub: null,
+    actorLegacySub: null,
     actorEmail: null,
     r2InputKey: null,
     r2OutputKey: null,
@@ -831,15 +900,19 @@ function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
 
 function canActorAccessJob(
   job: ServerConversionJob,
-  actorEmail: string | null,
-  isAuthenticated: boolean,
+  session: Pick<AuthSessionUser, 'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'vzMail'>,
   isAdmin: boolean
 ): boolean {
   if (isAdmin) return true;
-  if (isAuthenticated && actorEmail) {
-    return Boolean(job.actorEmail && job.actorEmail.toLowerCase() === actorEmail.toLowerCase());
+  if (session.isAuthenticated) {
+    return doesDualIdentityOwnRecord(job, {
+      sub: session.sub,
+      legacyAuth0Sub: session.legacyAuth0Sub,
+      primaryEmail: session.email,
+      vzMail: session.vzMail,
+    });
   }
-  return job.actorEmail === null && job.sourceApp === 'portal';
+  return job.actorEmail === null && !job.actorSub && job.sourceApp === 'portal';
 }
 
 const GLOBAL_POOL_COORDINATOR_NAME = 'global-pool-coordinator';
@@ -869,6 +942,8 @@ async function enqueueConversionJobRecord(
   params: {
     jobIdOverride?: string;
     sourceApp: EcosystemSourceApp;
+    actorSub?: string | null;
+    actorLegacySub?: string | null;
     actorEmail?: string | null;
     inputFileName: string;
     sourceFormat: string;
@@ -896,29 +971,38 @@ async function enqueueConversionJobRecord(
   const inputBytes = Math.max(0, Math.min(Number(params.inputBytes || 0), 2 * 1024 * 1024 * 1024));
   const tier = resolveExecutionTier(src, tgt, inputBytes, ocrEnabled);
   const poolKey = resolvePoolKeyForJob(tier, src);
-  // Server-authoritative priority assignment: only verified SSO email gets Priority Lane
-  const priorityTier: JobPriorityTier = params.actorEmail ? 'sso_priority' : 'standard';
+  // Server-authoritative priority assignment: verified Akun VZ identity gets Priority Lane
+  const priorityTier: JobPriorityTier = params.actorEmail || params.actorSub ? 'sso_priority' : 'standard';
   const id =
     params.jobIdOverride && /^vzc_[a-zA-Z0-9_-]{6,32}$/.test(params.jobIdOverride)
       ? params.jobIdOverride
       : `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const now = new Date().toISOString();
-  const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
-  const expiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
   const safeFileName = params.inputFileName.trim().slice(0, 180) || `document.${src}`;
+  const retentionPolicy = resolveDynamicRetentionPolicy({
+    sourceFormat: src,
+    targetFormat: tgt,
+    fileName: safeFileName,
+    sizeBytes: inputBytes,
+    maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : undefined,
+  });
+  const retentionSeconds = retentionPolicy.retentionSeconds;
+  const expiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
   const r2OutputKey = buildSafeTempR2OutputKey(id, safeFileName, tgt);
   const notes =
     params.notesPrefix ||
-    `Diterima via Cloudflare Service Binding RPC (${params.sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`;
+    `Diterima via Service Binding RPC (${params.sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`;
 
   await env.CONVERT_DB.prepare(
     `INSERT INTO conversion_jobs
-     (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, notes, expires_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (id, source_app, actor_sub, actor_legacy_sub, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, notes, expires_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
       params.sourceApp,
+      params.actorSub || null,
+      params.actorLegacySub || null,
       params.actorEmail || null,
       safeFileName,
       src,
@@ -1320,6 +1404,35 @@ async function handleWorkerFetch(
       return new Response(null, { status: 204, headers: buildSecurityHeaders(origin, true) });
     }
 
+    // ── Strictly Read-Only Internal Endpoint for vzdashboard (myaccount.vz.gay) Service Binding ──
+    // ZERO mutations to D1 / KV / R2 — only parameterized SELECT WHERE scoped to the authenticated user.
+    if (url.pathname === '/internal/v1/user-summary') {
+      if (request.method !== 'GET') {
+        return jsonResponse({ ok: false, error: 'METHOD_NOT_ALLOWED' }, 405, null);
+      }
+      const expectedSecret = (env.INTERNAL_RPC_SECRET || '').trim();
+      if (!expectedSecret) {
+        return jsonResponse({ ok: false, error: 'INTERNAL_RPC_NOT_CONFIGURED' }, 503, null);
+      }
+      const providedSecret = (request.headers.get('X-VZ-Internal-Secret') || '').trim();
+      if (!providedSecret || !(await timingSafeStringEqual(expectedSecret, providedSecret))) {
+        return jsonResponse({ ok: false, error: 'UNAUTHORIZED' }, 401, null);
+      }
+
+      const identity = {
+        sub: request.headers.get('X-VZ-User-Sub'),
+        legacyAuth0Sub: request.headers.get('X-VZ-Legacy-Sub'),
+        primaryEmail: request.headers.get('X-VZ-User-Email'),
+        vzMail: request.headers.get('X-VZ-Mail') || request.headers.get('X-VZ-User-VzMail'),
+      };
+
+      const summary = await executeReadOnlyUserSummaryQuery(env.CONVERT_DB, identity);
+      const headers = buildSecurityHeaders(null, false);
+      headers.set('Content-Type', 'application/json; charset=utf-8');
+      headers.set('Cache-Control', 'private, no-store');
+      return new Response(JSON.stringify(summary), { status: 200, headers });
+    }
+
     if (
       url.pathname.startsWith('/api/') &&
       url.pathname !== '/api/v1/callbacks/media-worker' &&
@@ -1576,11 +1689,17 @@ async function handleWorkerFetch(
             queues: Boolean(env.CONVERT_QUEUE),
             durableObjects: Boolean(env.JOB_TRACKER_DO),
             cronRetentionCleanup: `*/15 * * * * (auto-purge R2 temp > ${retentionMinutes}m)`,
-            serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
+            serviceBindings: [
+              'ConverterRPC (desk.vz.gay)',
+              'VZ_CONVERT_SERVICE (builder.vz.gay)',
+              'VZACCOUNTS (accounts.vz.gay)',
+              'Internal Read-Only Summary (myaccount.vz.gay)',
+            ],
           },
           r2CdnDomain: new URL(normalizeR2CdnBaseUrl(env.R2_CDN_URL)).hostname,
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Configured: Boolean(env.AUTH0_DOMAIN),
+          accountsIssuer: env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER,
+          oidcClientId: env.VZ_OIDC_CLIENT_ID || 'vzconvert',
+          oidcConfigured: true,
         },
         200,
         origin
@@ -1593,13 +1712,19 @@ async function handleWorkerFetch(
       if (!allowed) {
         return jsonResponse({ error: 'Terlalu banyak permintaan verifikasi sesi. Silakan tunggu sebentar.' }, 429, origin);
       }
-      const user = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
-        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: env.AUTH0_AUDIENCE,
-        adminEmails: env.ADMIN_EMAILS,
-        allowLocalDevFallback: false,
-      });
-      return jsonResponse({ ...user, auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay' }, 200, origin);
+      const user = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
+      return jsonResponse(
+        {
+          ...user,
+          accountsIssuer: env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER,
+          oidcClientId: env.VZ_OIDC_CLIENT_ID || 'vzconvert',
+        },
+        200,
+        origin
+      );
     }
 
     if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
@@ -1617,12 +1742,7 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       if (!adminCheck.authorized) {
         return jsonResponse(
@@ -1754,12 +1874,7 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
       const rawJobIds = (url.searchParams.get('jobIds') || '')
@@ -1775,7 +1890,7 @@ async function handleWorkerFetch(
         const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jid).first();
         if (!row) continue;
         const job = mapDbRowToJob(row);
-        if (canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+        if (canActorAccessJob(job, session, adminCheck.authorized)) {
           authorizedJobIds.push(job.id);
           priorityByJobId[job.id] = job.priorityTier || 'standard';
         }
@@ -1797,19 +1912,14 @@ async function handleWorkerFetch(
       return jsonResponse(fallback, 200, origin);
     }
 
-    // ── List Scoped Conversion Jobs (Strict Per-User Isolation) ──────────
+    // ── List Scoped Conversion Jobs (Dual-Identity Lookup & Strict Per-User Isolation) ──
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
       const adminCheck = await verifyAdminAccess({
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
 
@@ -1819,16 +1929,24 @@ async function handleWorkerFetch(
           'SELECT * FROM conversion_jobs ORDER BY created_at DESC LIMIT 100'
         ).all();
         rows = res.results || [];
-      } else if (session.isAuthenticated && session.email) {
-        const res = await env.CONVERT_DB.prepare(
-          'SELECT * FROM conversion_jobs WHERE LOWER(actor_email) = LOWER(?) ORDER BY created_at DESC LIMIT 100'
-        )
-          .bind(session.email)
-          .all();
-        rows = res.results || [];
+      } else if (session.isAuthenticated) {
+        const dualWhere = buildDualIdentityJobWhereClause({
+          sub: session.sub,
+          legacyAuth0Sub: session.legacyAuth0Sub,
+          primaryEmail: session.email,
+          vzMail: session.vzMail,
+        });
+        if (dualWhere) {
+          const res = await env.CONVERT_DB.prepare(
+            `SELECT * FROM conversion_jobs WHERE ${dualWhere.whereSql} ORDER BY created_at DESC LIMIT 100`
+          )
+            .bind(...dualWhere.params)
+            .all();
+          rows = res.results || [];
+        }
       } else {
         const res = await env.CONVERT_DB.prepare(
-          "SELECT * FROM conversion_jobs WHERE actor_email IS NULL AND source_app = 'portal' ORDER BY created_at DESC LIMIT 50"
+          "SELECT * FROM conversion_jobs WHERE actor_email IS NULL AND actor_sub IS NULL AND source_app = 'portal' ORDER BY created_at DESC LIMIT 50"
         ).all();
         rows = res.results || [];
       }
@@ -1873,15 +1991,10 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
-      if (!canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+      if (!canActorAccessJob(job, session, adminCheck.authorized)) {
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
       if (job.status !== 'completed') {
@@ -1921,16 +2034,11 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
 
-      if (!canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+      if (!canActorAccessJob(job, session, adminCheck.authorized)) {
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
 
@@ -1939,18 +2047,92 @@ async function handleWorkerFetch(
         return jsonResponse({ job: safeJob }, 200, origin);
       }
 
-      await env.CONVERT_DB.prepare('DELETE FROM conversion_jobs WHERE id = ?').bind(jobId).run();
-      if (env.CONVERT_TEMP_R2?.delete) {
-        const keysToDelete = [job.r2InputKey, job.r2OutputKey].filter((k): k is string => Boolean(k));
-        if (keysToDelete.length > 0) {
-          try {
-            await env.CONVERT_TEMP_R2.delete(keysToDelete);
-          } catch {
-            // Best-effort temp cleanup
-          }
+      const mode = url.searchParams.get('mode') === 'files_only' ? 'files_only' : 'full';
+      const nowIso = new Date().toISOString();
+      const keysToDeleteSet = new Set<string>();
+      for (const candidate of [job.r2InputKey, job.r2OutputKey]) {
+        const safeKey = sanitizeR2ObjectKey(candidate);
+        if (safeKey && safeKey.startsWith('temp/')) {
+          keysToDeleteSet.add(safeKey);
         }
       }
-      return jsonResponse({ deleted: true, id: jobId }, 200, origin);
+
+      // Cascade revoke any shared_files linked to this job or its R2 output object
+      let revokedShareCount = 0;
+      try {
+        const shareQuery = job.r2OutputKey
+          ? env.CONVERT_DB.prepare('SELECT token, r2_key FROM shared_files WHERE job_id = ? OR r2_key = ?').bind(
+              jobId,
+              job.r2OutputKey
+            )
+          : env.CONVERT_DB.prepare('SELECT token, r2_key FROM shared_files WHERE job_id = ?').bind(jobId);
+        const linkedShares = await shareQuery.all<{ token: string; r2_key: string }>();
+        for (const s of linkedShares.results || []) {
+          const safeShareKey = sanitizeR2ObjectKey(s.r2_key);
+          if (safeShareKey && safeShareKey.startsWith('temp/')) {
+            keysToDeleteSet.add(safeShareKey);
+          }
+          revokedShareCount += 1;
+        }
+        if (job.r2OutputKey) {
+          await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE job_id = ? OR r2_key = ?')
+            .bind(jobId, job.r2OutputKey)
+            .run();
+        } else {
+          await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE job_id = ?').bind(jobId).run();
+        }
+      } catch {
+        // Ignore if shared_files table does not yet have matching rows
+      }
+
+      const keysToDelete = Array.from(keysToDeleteSet);
+      if (env.CONVERT_TEMP_R2?.delete && keysToDelete.length > 0) {
+        try {
+          await env.CONVERT_TEMP_R2.delete(keysToDelete);
+        } catch {
+          // Best-effort temp cleanup
+        }
+      }
+
+      // Release Durable Object pool lease if job was still active/queued
+      const jobPoolKey = job.poolKey || resolvePoolKeyForJob(job.executionTier, job.sourceFormat);
+      if (jobPoolKey && (job.status === 'queued' || job.status === 'processing')) {
+        await callPoolCoordinator(env, '/pool/release', {
+          jobId,
+          poolKey: jobPoolKey,
+          durationMs: 0,
+        });
+      }
+
+      if (mode === 'files_only') {
+        await env.CONVERT_DB.prepare(
+          `UPDATE conversion_jobs
+           SET r2_input_key = NULL, r2_output_key = NULL, expires_at = ?, notes = ?, updated_at = ?
+           WHERE id = ?`
+        )
+          .bind(
+            nowIso,
+            'Berkas sementara telah dihapus permanen oleh pengguna (privasi instan).',
+            nowIso,
+            jobId
+          )
+          .run();
+      } else {
+        await env.CONVERT_DB.prepare('DELETE FROM conversion_jobs WHERE id = ?').bind(jobId).run();
+      }
+
+      return jsonResponse(
+        {
+          deleted: true,
+          purgedFromServer: true,
+          mode,
+          id: jobId,
+          purgedR2KeysCount: keysToDelete.length,
+          revokedShareCount,
+        },
+        200,
+        origin
+      );
     }
 
     // ── Cancel In-Queue or Processing Job & Clean Up R2 Input ────────────
@@ -1967,15 +2149,10 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
-      if (!canActorAccessJob(job, session.email, session.isAuthenticated, adminCheck.authorized)) {
+      if (!canActorAccessJob(job, session, adminCheck.authorized)) {
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
 
@@ -2033,12 +2210,10 @@ async function handleWorkerFetch(
       if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
         return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
       }
-      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
-        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: env.AUTH0_AUDIENCE,
-        adminEmails: env.ADMIN_EMAILS,
-        allowLocalDevFallback: false,
-      });
+      const session = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
 
       const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
       const inputBytes = Math.max(0, Number(body.inputBytes || 0));
@@ -2061,7 +2236,14 @@ async function handleWorkerFetch(
 
       const jobId = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
       const r2InputKey = buildSafeTempR2InputKey(jobId, inputFileName, src);
-      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const retentionPolicy = resolveDynamicRetentionPolicy({
+        sourceFormat: src,
+        targetFormat: tgt,
+        fileName: inputFileName,
+        sizeBytes: inputBytes,
+        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : undefined,
+      });
+      const retentionSeconds = retentionPolicy.retentionSeconds;
       const expiresAtIso = new Date(Date.now() + retentionSeconds * 1000).toISOString();
 
       let uploadId = '';
@@ -2206,12 +2388,7 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
 
@@ -2233,12 +2410,21 @@ async function handleWorkerFetch(
           : 'ind+eng'
         : null;
       const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
-      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const retentionPolicy = resolveDynamicRetentionPolicy({
+        sourceFormat: src,
+        targetFormat: tgt,
+        fileName: inputFileName,
+        sizeBytes: inputBytes,
+        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : undefined,
+      });
+      const retentionSeconds = retentionPolicy.retentionSeconds;
       const sanitizedOptions = sanitizeConversionOptions(body.options);
 
       const job = await enqueueConversionJobRecord(env, {
         jobIdOverride: jobId,
         sourceApp,
+        actorSub: session.sub || null,
+        actorLegacySub: session.legacyAuth0Sub || null,
         actorEmail: session.email,
         inputFileName,
         sourceFormat: src,
@@ -2248,7 +2434,7 @@ async function handleWorkerFetch(
         ocrLanguage,
         r2InputKey: safeKey,
         options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
-        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`,
+        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`,
       });
 
       console.info('[VZObservability] R2 Multipart upload completed and job enqueued', {
@@ -2303,12 +2489,7 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
       const policy = resolveQuotaPolicy({
@@ -2391,12 +2572,7 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
 
@@ -2533,6 +2709,13 @@ async function handleWorkerFetch(
             guarded.sourceExt
           );
 
+          const urlRetentionPolicy = resolveDynamicRetentionPolicy({
+            sourceFormat: guarded.sourceExt,
+            targetFormat: resolvedTargetExt,
+            fileName: guarded.fileName,
+            sizeBytes: guarded.declaredBytes || 0,
+            maxOverrideSeconds: retentionSeconds,
+          });
           let ingestedBytes = guarded.declaredBytes || 0;
           if (env.CONVERT_TEMP_R2) {
             const r2Res = await streamReadableToR2Multipart({
@@ -2546,7 +2729,7 @@ async function handleWorkerFetch(
                 provider: guarded.provider,
                 sourceFormat: guarded.sourceExt,
                 targetFormat: resolvedTargetExt,
-                expiresAt: new Date(Date.now() + retentionSeconds * 1000).toISOString(),
+                expiresAt: new Date(Date.now() + urlRetentionPolicy.retentionSeconds * 1000).toISOString(),
               },
             });
             ingestedBytes = r2Res.totalBytes;
@@ -2562,9 +2745,18 @@ async function handleWorkerFetch(
             ingestedBytes = total;
           }
 
+          const finalUrlRetention = resolveDynamicRetentionPolicy({
+            sourceFormat: guarded.sourceExt,
+            targetFormat: resolvedTargetExt,
+            fileName: guarded.fileName,
+            sizeBytes: ingestedBytes,
+            maxOverrideSeconds: retentionSeconds,
+          });
           const job = await enqueueConversionJobRecord(env, {
             jobIdOverride: jobId,
             sourceApp,
+            actorSub: session.sub || null,
+            actorLegacySub: session.legacyAuth0Sub || null,
             actorEmail: session.email,
             inputFileName: guarded.fileName,
             sourceFormat: guarded.sourceExt,
@@ -2574,7 +2766,7 @@ async function handleWorkerFetch(
             ocrLanguage: itemOcrLanguage,
             r2InputKey: env.CONVERT_TEMP_R2 ? confinedInputKey : null,
             options: Object.keys(itemSanitizedOptions).length > 0 ? itemSanitizedOptions : undefined,
-            notesPrefix: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus ${Math.round(retentionSeconds / 3600)} jam`,
+            notesPrefix: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus ${formatRetentionDurationLabel(finalUrlRetention.retentionSeconds, 'id')}`,
           });
 
           const safeJob =
@@ -2641,12 +2833,10 @@ async function handleWorkerFetch(
       const rawUrl = String(body.url || '').trim();
       const mode = String(body.mode || 'raw'); // 'raw' | 'inspect_package' | 'pdf_studio'
 
-      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
-        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: env.AUTH0_AUDIENCE,
-        adminEmails: env.ADMIN_EMAILS,
-        allowLocalDevFallback: false,
-      });
+      const session = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
 
       const policy = resolveQuotaPolicy({
         MAX_MB_IMAGE_SSO: env.MAX_MB_IMAGE_SSO,
@@ -2814,12 +3004,10 @@ async function handleWorkerFetch(
         );
       }
 
-      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
-        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: env.AUTH0_AUDIENCE,
-        adminEmails: env.ADMIN_EMAILS,
-        allowLocalDevFallback: false,
-      });
+      const session = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
 
       const sourceAppRaw = String(body.sourceApp || 'portal') as EcosystemSourceApp;
       const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(sourceAppRaw) ? sourceAppRaw : 'portal';
@@ -2831,15 +3019,32 @@ async function handleWorkerFetch(
 
       await env.CONVERT_DB.prepare(
         `INSERT INTO conversion_jobs
-         (id, source_app, actor_email, input_file_name, source_format, target_format, input_bytes, output_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, duration_ms, notes, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'browser_edge', 'completed', 0, NULL, NULL, NULL, ?, ?, NULL, ?, ?)`
+         (id, source_app, actor_sub, actor_legacy_sub, actor_email, input_file_name, source_format, target_format, input_bytes, output_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, duration_ms, notes, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'browser_edge', 'completed', 0, NULL, NULL, NULL, ?, ?, NULL, ?, ?)`
       )
-        .bind(id, sourceApp, session.email, inputFileName, sourceFormat, targetFormat, inputBytes, outputBytes, durationMs, notes, now, now)
+        .bind(
+          id,
+          sourceApp,
+          session.sub || null,
+          session.legacyAuth0Sub || null,
+          session.email,
+          inputFileName,
+          sourceFormat,
+          targetFormat,
+          inputBytes,
+          outputBytes,
+          durationMs,
+          notes,
+          now,
+          now
+        )
         .run();
 
       const record: ServerConversionJob = {
         id,
         sourceApp,
+        actorSub: session.sub || null,
+        actorLegacySub: session.legacyAuth0Sub || null,
         actorEmail: session.email,
         inputFileName,
         sourceFormat,
@@ -2934,12 +3139,7 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
 
@@ -2999,7 +3199,14 @@ async function handleWorkerFetch(
       }
 
       const jobId = `vzc_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+      const retentionPolicy = resolveDynamicRetentionPolicy({
+        sourceFormat: src,
+        targetFormat: tgt,
+        fileName: inputFileName,
+        sizeBytes: inputBytes,
+        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : undefined,
+      });
+      const retentionSeconds = retentionPolicy.retentionSeconds;
       if (uploadedFileBytes && uploadedFileBytes.byteLength > 0 && env.CONVERT_TEMP_R2) {
         const confinedInputKey = buildSafeTempR2InputKey(jobId, inputFileName, src);
         await env.CONVERT_TEMP_R2.put(confinedInputKey, uploadedFileBytes, {
@@ -3018,6 +3225,8 @@ async function handleWorkerFetch(
       const job = await enqueueConversionJobRecord(env, {
         jobIdOverride: jobId,
         sourceApp,
+        actorSub: session.sub || null,
+        actorLegacySub: session.legacyAuth0Sub || null,
         actorEmail: session.email,
         inputFileName,
         sourceFormat: src,
@@ -3028,7 +3237,7 @@ async function handleWorkerFetch(
         r2InputKey,
         ffmpegModeOverride,
         options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
-        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus server ${Math.round(retentionSeconds / 3600)} jam`,
+        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`,
       });
       const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
       return jsonResponse({ job: safeJob }, 202, origin);
@@ -3155,12 +3364,10 @@ async function handleWorkerFetch(
         );
       }
 
-      const session = await verifyGalbayBearerToken(request.headers.get('Authorization'), {
-        auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: env.AUTH0_AUDIENCE,
-        adminEmails: env.ADMIN_EMAILS,
-        allowLocalDevFallback: false,
-      });
+      const session = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
 
       const rawFileNameHeader = request.headers.get('X-VZ-File-Name') || 'vz-converted.bin';
       let decodedName = rawFileNameHeader;
@@ -3188,7 +3395,14 @@ async function handleWorkerFetch(
       const revokeToken = generateUrlSafeShareToken(16);
       const revokeHash = await sha256HexString(revokeToken);
       const r2Key = buildShareR2ObjectKey(token, safeFileName);
-      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_SHARE_TTL_SECONDS));
+      const shareRetentionPolicy = resolveDynamicRetentionPolicy({
+        sourceFormat,
+        targetFormat,
+        fileName: safeFileName,
+        sizeBytes: rawBytes.byteLength,
+        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : DEFAULT_SHARE_TTL_SECONDS,
+      });
+      const retentionSeconds = shareRetentionPolicy.retentionSeconds;
       const now = new Date();
       const createdAt = now.toISOString();
       const expiresAt = new Date(now.getTime() + retentionSeconds * 1000).toISOString();
@@ -3267,14 +3481,9 @@ async function handleWorkerFetch(
         authHeader: request.headers.get('Authorization'),
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: {
-          auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-          auth0Audience: env.AUTH0_AUDIENCE,
-          adminEmails: env.ADMIN_EMAILS,
-          allowLocalDevFallback: false,
-        },
+        authOptions: resolveWorkerAuthOptions(env),
       });
-      if (!canActorAccessJob(job, adminCheck.user.email, adminCheck.user.isAuthenticated, adminCheck.authorized)) {
+      if (!canActorAccessJob(job, adminCheck.user, adminCheck.authorized)) {
         return jsonResponse({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' }, 403, origin);
       }
       if (!job.r2OutputKey || (job.expiresAt && isShareExpired(job.expiresAt))) {
@@ -3296,7 +3505,14 @@ async function handleWorkerFetch(
       const token = generateUrlSafeShareToken(16);
       const revokeToken = generateUrlSafeShareToken(16);
       const revokeHash = await sha256HexString(revokeToken);
-      const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_SHARE_TTL_SECONDS));
+      const jobRetentionPolicy = resolveDynamicRetentionPolicy({
+        sourceFormat: job.sourceFormat,
+        targetFormat: job.targetFormat,
+        fileName: job.inputFileName,
+        sizeBytes: Math.max(sizeBytes, job.inputBytes || 0),
+        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : DEFAULT_SHARE_TTL_SECONDS,
+      });
+      const retentionSeconds = job.retentionSeconds || jobRetentionPolicy.retentionSeconds;
       const now = new Date();
       const createdAt = now.toISOString();
       const fallbackExpires = new Date(now.getTime() + retentionSeconds * 1000).toISOString();
@@ -3419,20 +3635,21 @@ async function handleWorkerFetch(
           authHeader: request.headers.get('Authorization'),
           adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
           expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
-          authOptions: {
-            auth0Domain: env.AUTH0_DOMAIN || 'accounts.vz.gay',
-            auth0Audience: env.AUTH0_AUDIENCE,
-            adminEmails: env.ADMIN_EMAILS,
-            allowLocalDevFallback: false,
-          },
+          authOptions: resolveWorkerAuthOptions(env),
         });
         if (adminCheck.authorized) {
           authorized = true;
         } else if (
           adminCheck.user.isAuthenticated &&
-          adminCheck.user.email &&
-          row.actor_email &&
-          String(row.actor_email).toLowerCase() === adminCheck.user.email.toLowerCase()
+          doesDualIdentityOwnRecord(
+            { actorEmail: row.actor_email ? String(row.actor_email) : null },
+            {
+              sub: adminCheck.user.sub,
+              legacyAuth0Sub: adminCheck.user.legacyAuth0Sub,
+              primaryEmail: adminCheck.user.email,
+              vzMail: adminCheck.user.vzMail,
+            }
+          )
         ) {
           authorized = true;
         }
@@ -3690,8 +3907,8 @@ async function handleWorkerFetch(
       const effectiveTitle = sharePageTitle || seo.title;
       const effectiveDesc = sharePathToken
         ? sharePathStatus === 404
-          ? 'Berkas sementara telah dihapus otomatis setelah retensi 3 jam atau tautan tidak ditemukan.'
-          : 'Unduh berkas hasil konversi sementara melalui VZ Convert (convert.vz.gay) · otomatis terhapus dalam 3 jam.'
+          ? 'Berkas sementara telah dihapus otomatis (retensi 1–3 jam) atau tautan sudah dicabut.'
+          : 'Unduh berkas hasil konversi sementara melalui VZ Convert (convert.vz.gay) · otomatis terhapus dalam 1 jam (ringan) atau 3 jam (media besar).'
         : seo.description;
       const effectiveCanonical = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
       const effectiveOgImg = seo.ogImageUrl;
@@ -3850,13 +4067,21 @@ export default {
     );
     const cfConfigured = Boolean(env.MEDIA_CONTAINER);
     const azureConfigured = azurePools.configured.media;
-    const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+    const maxRetentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
     let quotaDirty = false;
 
     // Process messages in parallel so all 4/4 (Office/Asset) and 2/2 (Media/Niche) slots scale concurrently!
     await Promise.allSettled(
       batch.messages.map(async (msg) => {
         const job = msg.body;
+        const jobRetentionPolicy = resolveDynamicRetentionPolicy({
+          sourceFormat: job.sourceFormat,
+          targetFormat: job.targetFormat,
+          fileName: job.inputFileName,
+          sizeBytes: job.inputBytes,
+          maxOverrideSeconds: maxRetentionSeconds,
+        });
+        const retentionSeconds = jobRetentionPolicy.retentionSeconds;
         const startedAt = Date.now();
         const poolKey = job.poolKey ?? resolvePoolKeyForJob(job.executionTier, job.sourceFormat);
         const priorityTier: JobPriorityTier = job.priorityTier === 'sso_priority' ? 'sso_priority' : 'standard';
@@ -4415,7 +4640,7 @@ export default {
                 persisted.r2OutputKey,
                 persisted.outputBytes,
                 elapsedMs,
-                `Selesai di ${engineLabel} · Tersimpan di R2 (auto-hapus 3 jam).`,
+                `Selesai di ${engineLabel} · Tersimpan sementara (auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}).`,
                 new Date().toISOString(),
                 job.jobId
               )
@@ -4475,41 +4700,109 @@ export default {
   },
 
   /**
-   * Cron Trigger (runs every 15 minutes via wrangler.toml) enforcing strict 3-hour (180-minute / 10,800s)
-   * server temporary file deletion on `vz-convert-temp` R2 bucket.
+   * Cron Trigger (runs every 15 minutes via wrangler.toml) enforcing tiered dynamic retention
+   * (1 hour for lightweight files <= 25 MB; 3 hours for heavy media/archives/RAW/CAD or > 25 MB)
+   * on `vz-convert-temp` R2 bucket and D1 metadata so storage stays lean and private.
    */
   async scheduled(_controller: { cron: string; scheduledTime: number }, env: CfConvertEnv) {
-    const retentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
-    const cutoffMs = Date.now() - retentionSeconds * 1000;
+    const maxRetentionSeconds = Math.max(300, Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS));
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const fallbackCutoffMs = nowMs - maxRetentionSeconds * 1000;
+    const fallbackCutoffIso = new Date(fallbackCutoffMs).toISOString();
+    const d1ExpiredKeys = new Set<string>();
 
+    if (env.CONVERT_DB) {
+      await ensureD1Schema(env.CONVERT_DB);
+      // 1. Collect & clear expired conversion jobs (honoring per-job 1h vs 3h `expires_at`)
+      try {
+        const expiredJobs = await env.CONVERT_DB.prepare(
+          `SELECT id, r2_input_key, r2_output_key
+           FROM conversion_jobs
+           WHERE (r2_output_key IS NOT NULL OR r2_input_key IS NOT NULL)
+             AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at < ?))`
+        )
+          .bind(nowIso, fallbackCutoffIso)
+          .all<{ id: string; r2_input_key?: string | null; r2_output_key?: string | null }>();
+        for (const row of expiredJobs.results || []) {
+          for (const candidate of [row.r2_input_key, row.r2_output_key]) {
+            const safeKey = sanitizeR2ObjectKey(candidate);
+            if (safeKey && safeKey.startsWith('temp/')) {
+              d1ExpiredKeys.add(safeKey);
+            }
+          }
+        }
+      } catch {
+        // Continue with UPDATE cleanup below
+      }
+
+      // 2. Collect & delete expired shared_files (honoring 1h vs 3h `expires_at`)
+      try {
+        const expiredShares = await env.CONVERT_DB.prepare(
+          'SELECT r2_key FROM shared_files WHERE expires_at <= ?'
+        )
+          .bind(nowIso)
+          .all<{ r2_key?: string | null }>();
+        for (const row of expiredShares.results || []) {
+          const safeKey = sanitizeR2ObjectKey(row.r2_key);
+          if (safeKey && safeKey.startsWith('temp/')) {
+            d1ExpiredKeys.add(safeKey);
+          }
+        }
+      } catch {
+        // Ignore
+      }
+
+      await env.CONVERT_DB.prepare(
+        `UPDATE conversion_jobs
+         SET r2_input_key = NULL, r2_output_key = NULL, updated_at = ?
+         WHERE (r2_output_key IS NOT NULL OR r2_input_key IS NOT NULL)
+           AND ((expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at < ?))`
+      )
+        .bind(nowIso, nowIso, fallbackCutoffIso)
+        .run();
+      await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE expires_at <= ?')
+        .bind(nowIso)
+        .run();
+    }
+
+    if (env.CONVERT_TEMP_R2.delete && d1ExpiredKeys.size > 0) {
+      const keysArr = Array.from(d1ExpiredKeys);
+      for (let i = 0; i < keysArr.length; i += 100) {
+        try {
+          await env.CONVERT_TEMP_R2.delete(keysArr.slice(i, i + 100));
+        } catch {
+          // Continue sweeping remaining objects
+        }
+      }
+    }
+
+    // 3. Sweep remaining R2 temp/* objects using per-object customMetadata.expiresAt (1h vs 3h) or fallback 3h
     if (env.CONVERT_TEMP_R2.list && env.CONVERT_TEMP_R2.delete) {
       let cursor: string | undefined;
       do {
-        const listed = await env.CONVERT_TEMP_R2.list({ prefix: 'temp/', cursor });
+        const listed = await env.CONVERT_TEMP_R2.list({
+          prefix: 'temp/',
+          cursor,
+          include: ['customMetadata'],
+        });
         const expiredKeys = listed.objects
-          .filter((obj) => new Date(obj.uploaded).getTime() < cutoffMs)
+          .filter((obj) => {
+            const metaExp = obj.customMetadata?.expiresAt;
+            if (metaExp) {
+              const parsedExp = Date.parse(metaExp);
+              if (Number.isFinite(parsedExp)) {
+                return parsedExp <= nowMs;
+              }
+            }
+            return new Date(obj.uploaded).getTime() < fallbackCutoffMs;
+          })
           .map((obj) => obj.key);
         if (expiredKeys.length > 0) {
           await env.CONVERT_TEMP_R2.delete(expiredKeys);
         }
         cursor = listed.truncated ? listed.cursor : undefined;
       } while (cursor);
-    }
-
-    if (env.CONVERT_DB) {
-      await ensureD1Schema(env.CONVERT_DB);
-      const nowIso = new Date().toISOString();
-      const cutoffIso = new Date(cutoffMs).toISOString();
-      await env.CONVERT_DB.prepare(
-        `UPDATE conversion_jobs
-         SET r2_output_key = NULL, updated_at = ?
-         WHERE r2_output_key IS NOT NULL AND created_at < ?`
-      )
-        .bind(nowIso, cutoffIso)
-        .run();
-      await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE expires_at <= ?')
-        .bind(nowIso)
-        .run();
     }
   },
 };

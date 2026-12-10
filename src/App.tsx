@@ -10,6 +10,7 @@ import { ConverterWorkspace } from './components/ConverterWorkspace';
 import { EcosystemIntegrationView } from './components/EcosystemIntegrationView';
 import { JobsHistoryView } from './components/JobsHistoryView';
 import { LegalAndReleaseView } from './components/LegalAndReleaseView';
+import { MediaStudioLiteView } from './components/MediaStudioLiteView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { PdfStudioView } from './components/PdfStudioView';
 import { ShareDownloadView } from './components/ShareDownloadView';
@@ -46,14 +47,14 @@ import {
   type SampleFileKind,
 } from './utils/browserMediaEngine';
 import {
-  initVzAuth0Client,
-  loginWithAuth0Redirect,
-  logoutFromAuth0,
+  initVzAccountsClient,
+  loginWithVzAccountsRedirect,
+  logoutFromVzAccounts,
   readVerifiedLocalStorage,
-  resolveVzAuth0Config,
+  resolveVzAccountsConfig,
   shouldAutoOpenAuthModal,
   writeVerifiedLocalStorage,
-} from './utils/auth0Client';
+} from './utils/vzAccountsClient';
 import {
   getMaxBatchFiles,
   resolveQuotaPolicy,
@@ -95,6 +96,7 @@ function resolveViewFromPath(pathname: string): AppView {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/changelog') return 'changelog';
   if (clean === '/pdf-studio') return 'pdf-studio';
+  if (clean === '/media-studio') return 'media-studio';
   if (clean === '/vz-package') return 'vz-package';
   if (clean === '/jobs') return 'jobs';
   if (clean === '/api-docs' || clean === '/ecosystem') return 'ecosystem';
@@ -108,6 +110,8 @@ function resolvePathForView(view: AppView): string {
       return '/changelog';
     case 'pdf-studio':
       return '/pdf-studio';
+    case 'media-studio':
+      return '/media-studio';
     case 'vz-package':
       return '/vz-package';
     case 'jobs':
@@ -133,7 +137,7 @@ export default function App() {
   const [pwaOfflineGateNotice, setPwaOfflineGateNotice] = useState<string | null>(null);
   const pwa = usePwaInstallAndOffline();
 
-  // In-memory Galbay SSO token (never written to localStorage/sessionStorage)
+  // In-memory Akun VZ access token (never written to localStorage/sessionStorage)
   const [authBearerToken, setAuthBearerToken] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthSessionUser>({
@@ -158,7 +162,7 @@ export default function App() {
   const [zipBundling, setZipBundling] = useState(false);
   const [mergeRunning, setMergeRunning] = useState(false);
 
-  // Share link state (3-hour temporary R2 download links & /s/:token route)
+  // Share link state (3-hour temporary download links & /s/:token route)
   const [activeShareRouteToken, setActiveShareRouteToken] = useState<string | null>(() =>
     typeof window !== 'undefined' ? extractShareTokenFromPath(window.location.pathname) : null
   );
@@ -332,10 +336,10 @@ export default function App() {
     fetchJobs,
   ]);
 
-  // Initialize official Auth0 SPA SDK (@auth0/auth0-spa-js) for accounts.vz.gay on client mount
+  // Initialize native Akun VZ OIDC PKCE (S256) client for accounts.vz.gay on client mount
   useEffect(() => {
     let active = true;
-    initVzAuth0Client().then(async (res) => {
+    initVzAccountsClient().then(async (res) => {
       if (!active) return;
       if (res.error) {
         setAuthError(res.error);
@@ -348,9 +352,13 @@ export default function App() {
         setAuthError(null);
         setAuthModalOpen(false);
         setAuthBearerToken(res.accessToken);
-        // Verify authoritative server-side admin allowlist (`ADMIN_EMAILS` / JWT role claims)
+        // Verify authoritative server-side admin allowlist & dual-identity claims
         let serverRole: AuthSessionUser['role'] = 'member';
         let serverIsAdmin = false;
+        let serverAuthMethod: AuthSessionUser['authMethod'] = 'jwt-jwks';
+        let serverLegacySub = res.user.legacyAuth0Sub || null;
+        let serverVzMail = res.user.vzMail || null;
+        let serverUsername = res.user.username || null;
         if (res.accessToken) {
           try {
             const verifyRes = await fetch('/api/auth/session', {
@@ -364,6 +372,10 @@ export default function App() {
               if (verified.isAuthenticated) {
                 serverIsAdmin = Boolean(verified.isAdmin);
                 serverRole = verified.role || (serverIsAdmin ? 'admin' : 'member');
+                serverAuthMethod = verified.authMethod || 'jwt-jwks';
+                serverLegacySub = verified.legacyAuth0Sub || serverLegacySub;
+                serverVzMail = verified.vzMail || serverVzMail;
+                serverUsername = verified.username || serverUsername;
               }
             }
           } catch {
@@ -376,10 +388,13 @@ export default function App() {
           isAdmin: serverIsAdmin,
           role: serverRole,
           sub: res.user.sub || null,
-          email: res.user.email || 'user@vz.gay',
-          name: res.user.name || res.user.nickname || res.user.email || 'Galbay SSO User',
-          provider: 'auth0',
-          authMethod: 'jwt-jwks',
+          legacyAuth0Sub: serverLegacySub,
+          email: res.user.email || serverVzMail || 'user@vz.gay',
+          vzMail: serverVzMail,
+          username: serverUsername,
+          name: res.user.name || res.user.username || res.user.email || 'Pengguna Akun VZ',
+          provider: 'vzaccounts',
+          authMethod: serverAuthMethod,
         });
       }
     });
@@ -406,18 +421,19 @@ export default function App() {
     }
   }, []);
 
-  const handleLoginWithAuth0 = useCallback(async () => {
+  const handleLoginWithVzAccounts = useCallback(async () => {
     setAuthError(null);
-    await loginWithAuth0Redirect({ screenHint: 'login' });
+    await loginWithVzAccountsRedirect({ screenHint: 'login' });
   }, []);
 
-  const handleSignupWithAuth0 = useCallback(async () => {
+  const handleSignupWithVzAccounts = useCallback(async () => {
     setAuthError(null);
-    await loginWithAuth0Redirect({ screenHint: 'signup' });
+    await loginWithVzAccountsRedirect({ screenHint: 'signup' });
   }, []);
 
   const handleSignOut = useCallback(() => {
-    const wasRealAuth0 = authUser.authMethod === 'jwt-jwks';
+    const wasRealVzAccounts =
+      authUser.authMethod === 'jwt-jwks' || authUser.authMethod === 'vzaccounts-binding';
     const currentToken = authBearerToken;
     setAuthBearerToken(null);
     setAuthError(null);
@@ -441,8 +457,8 @@ export default function App() {
         // Non-blocking session cache eviction
       });
     }
-    if (wasRealAuth0) {
-      logoutFromAuth0().catch(() => {
+    if (wasRealVzAccounts) {
+      logoutFromVzAccounts().catch(() => {
         // Ignore if offline or preview origin
       });
     }
@@ -490,8 +506,8 @@ export default function App() {
         if (acceptedFiles.length >= remainingSlots) {
           const batchMsg =
             lang === 'id'
-              ? `Batas jumlah berkas batch tercapai (maks. ${maxBatch} berkas untuk ${authUser.isAuthenticated ? 'Galbay SSO' : 'Mode Publik'}).${!authUser.isAuthenticated ? ` Masuk Galbay SSO untuk menaikkan kuota batch ke ${policy.maxBatchFilesSso} berkas.` : ''}`
-              : `Batch file limit reached (max ${maxBatch} files for ${authUser.isAuthenticated ? 'Galbay SSO' : 'Public Mode'}).${!authUser.isAuthenticated ? ` Sign in with Galbay SSO to raise batch limit to ${policy.maxBatchFilesSso} files.` : ''}`;
+              ? `Batas jumlah berkas batch tercapai (maks. ${maxBatch} berkas untuk ${authUser.isAuthenticated ? 'Akun VZ' : 'Mode Publik'}).${!authUser.isAuthenticated ? ` Masuk Akun VZ untuk menaikkan kuota batch ke ${policy.maxBatchFilesSso} berkas.` : ''}`
+              : `Batch file limit reached (max ${maxBatch} files for ${authUser.isAuthenticated ? 'VZ Account' : 'Public Mode'}).${!authUser.isAuthenticated ? ` Sign in with VZ Account to raise batch limit to ${policy.maxBatchFilesSso} files.` : ''}`;
           if (!notices.includes(batchMsg)) {
             notices.push(batchMsg);
           }
@@ -799,9 +815,12 @@ export default function App() {
         if (item.id !== id) return item;
         const nextOpts = { ...item.options, ...patch };
         const sizeBytes = item.remoteProbedSizeBytes ?? item.file.size;
+        const wasAlreadyConverted =
+          item.status === 'completed' || item.status === 'offloaded';
         return {
           ...item,
           options: nextOpts,
+          optionsDirty: wasAlreadyConverted ? true : item.optionsDirty,
           tier: resolveExecutionTier(
             item.sourceExt,
             item.targetExt,
@@ -985,13 +1004,13 @@ export default function App() {
         abortController.signal.aborted ||
         (err instanceof Error && (err.name === 'AbortError' || /dibatalkan|abort/i.test(err.message)));
 
-      // Remote URL-backed queue item: pull directly server-to-R2 (0 B client download) using item's own targetExt & options
+      // Remote URL-backed queue item: pull directly on server (0 B client download) using item's own targetExt & options
       if (targetItem.remoteSourceUrl) {
         if (pwa.effectiveIsOffline) {
           const msg =
             lang === 'id'
-              ? 'Item berbasis tautan URL memerlukan koneksi internet agar server dapat menarik berkas langsung ke R2.'
-              : 'URL-backed queue items require an internet connection so the server can pull the file directly to R2.';
+              ? 'Item berbasis tautan URL memerlukan koneksi internet agar server dapat menarik berkas secara langsung.'
+              : 'URL-backed queue items require an internet connection so the server can pull the file directly.';
           setQueue((prev) =>
             prev.map((item) =>
               item.id === id
@@ -1012,6 +1031,8 @@ export default function App() {
                   lifecyclePhase: 'processing',
                   progress: 25,
                   error: undefined,
+                  optionsDirty: false,
+                  shareLink: undefined,
                 }
               : item
           )
@@ -1268,6 +1289,8 @@ export default function App() {
                   totalUploadBytes: targetItem.file.size,
                   progress: 1,
                   error: undefined,
+                  optionsDirty: false,
+                  shareLink: undefined,
                 }
               : item
           )
@@ -1328,6 +1351,8 @@ export default function App() {
                     totalUploadBytes: targetItem.file.size,
                     progress: 100,
                     remoteJobId: createdJob.id,
+                    serverExpiresAt: createdJob.expiresAt ?? null,
+                    serverRetentionSeconds: createdJob.retentionSeconds ?? null,
                     queueTelemetry: initialTelemetry ?? item.queueTelemetry,
                   }
                 : item
@@ -1407,6 +1432,8 @@ export default function App() {
                           lifecyclePhase: 'completed',
                           progress: 100,
                           remoteJobId: createdJob.id,
+                          serverExpiresAt: finishedJob!.expiresAt ?? createdJob.expiresAt ?? null,
+                          serverRetentionSeconds: finishedJob!.retentionSeconds ?? createdJob.retentionSeconds ?? null,
                           result: {
                             blob: outBlob,
                             outputFileName,
@@ -1504,6 +1531,8 @@ export default function App() {
                 lifecyclePhase: 'processing',
                 progress: 35,
                 error: undefined,
+                optionsDirty: false,
+                shareLink: undefined,
               }
             : item
         )
@@ -1589,7 +1618,14 @@ export default function App() {
         setQueue((prev) =>
           prev.map((item) =>
             item.id === id
-              ? { ...item, status: 'completed', lifecyclePhase: 'completed', progress: 100, result }
+              ? {
+                  ...item,
+                  status: 'completed',
+                  lifecyclePhase: 'completed',
+                  progress: 100,
+                  optionsDirty: false,
+                  result,
+                }
               : item
           )
         );
@@ -1801,8 +1837,8 @@ export default function App() {
             throw new Error(
               errJson.error ||
                 (lang === 'id'
-                  ? 'Penggabungan cloud lintas ekstensi membutuhkan container produksi Cloudflare/Azure yang aktif.'
-                  : 'Cloud cross-extension merge requires an active production Cloudflare/Azure container.')
+                  ? 'Penggabungan cloud lintas ekstensi membutuhkan mesin konversi awan produksi yang aktif.'
+                  : 'Cloud cross-extension merge requires an active production cloud conversion engine.')
             );
           }
           outputBlob = await res.blob();
@@ -1860,20 +1896,103 @@ export default function App() {
   );
 
   const handleDeleteJob = useCallback(
-    async (id: string) => {
+    async (id: string, mode: 'full' | 'files_only' = 'full') => {
       try {
-        const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(id)}`, {
+        const query = mode === 'files_only' ? '?mode=files_only' : '';
+        const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(id)}${query}`, {
           method: 'DELETE',
-          headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+          },
         });
         if (res.ok) {
-          setJobs((prev) => prev.filter((j) => j.id !== id));
+          if (mode === 'files_only') {
+            const nowIso = new Date().toISOString();
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === id
+                  ? {
+                      ...j,
+                      r2InputKey: null,
+                      r2OutputKey: null,
+                      expiresAt: nowIso,
+                      notes: 'Berkas sementara telah dihapus permanen oleh pengguna (privasi instan).',
+                      updatedAt: nowIso,
+                    }
+                  : j
+              )
+            );
+          } else {
+            setJobs((prev) => prev.filter((j) => j.id !== id));
+          }
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.remoteJobId === id
+                ? {
+                    ...q,
+                    shareLink: undefined,
+                    purgedFromServer: true,
+                    serverExpiresAt: new Date().toISOString(),
+                  }
+                : q
+            )
+          );
         }
       } catch {
         // Ignore error
       }
     },
     [authBearerToken]
+  );
+
+  const handlePurgeQueueItemNow = useCallback(
+    async (id: string) => {
+      const targetItem = queue.find((q) => q.id === id);
+      if (!targetItem) return;
+
+      const requests: Promise<unknown>[] = [];
+      if (targetItem.remoteJobId) {
+        requests.push(
+          fetch(`/api/v1/convert/jobs/${encodeURIComponent(targetItem.remoteJobId)}`, {
+            method: 'DELETE',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+            },
+          }).catch(() => undefined)
+        );
+      }
+
+      if (targetItem.shareLink?.token) {
+        requests.push(
+          fetch(`/api/v1/shares/${encodeURIComponent(targetItem.shareLink.token)}`, {
+            method: 'DELETE',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(targetItem.shareLink.revokeToken
+                ? { 'X-VZ-Revoke-Token': targetItem.shareLink.revokeToken }
+                : {}),
+              ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+            },
+          }).catch(() => undefined)
+        );
+      }
+
+      if (requests.length > 0) {
+        await Promise.allSettled(requests);
+      }
+
+      if (targetItem.remoteJobId) {
+        setJobs((prev) => prev.filter((j) => j.id !== targetItem.remoteJobId));
+      }
+      if (shareModalRecord && targetItem.shareLink?.token === shareModalRecord.token) {
+        setShareModalRecord(null);
+        setShareModalOpen(false);
+      }
+      setQueue((prev) => prev.filter((q) => q.id !== id));
+    },
+    [queue, authBearerToken, shareModalRecord]
   );
 
   const handleOpenSharePage = useCallback((token: string) => {
@@ -1908,6 +2027,37 @@ export default function App() {
       document.title = seo.title;
     }
   }, []);
+
+  const handleSendFromMediaStudio = useCallback(
+    (file: File, targetExt: string, options: ConversionOptions) => {
+      const sourceExt = detectFormatFromFileName(file.name);
+      const supported = getSupportedTargets(sourceExt);
+      const safeTarget = supported.includes(targetExt) ? targetExt : supported[0] || 'png';
+      const newItem: ConversionQueueItem = {
+        id: `q_ms_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        sourceExt,
+        targetExt: safeTarget,
+        status: 'ready',
+        lifecyclePhase: 'ready',
+        progress: 0,
+        uploadedBytes: 0,
+        totalUploadBytes: file.size,
+        tier: resolveExecutionTier(sourceExt, safeTarget, file.size),
+        options: {
+          quality: 88,
+          delimiter: ',',
+          prettyJson: true,
+          pageSize: 'A4',
+          sheetName: 'VZ Convert',
+          ...options,
+        },
+      };
+      setQueue((prev) => [newItem, ...prev]);
+      handleSelectMainView('converter');
+    },
+    [handleSelectMainView]
+  );
 
   const handleShareQueueItem = useCallback(
     async (id: string) => {
@@ -2162,12 +2312,14 @@ export default function App() {
                   onRemoveItem={handleRemoveItem}
                   onCancelItem={handleCancelItem}
                   onConvertOne={handleConvertOne}
+                  onReconvertItem={handleConvertOne}
                   onConvertAll={handleConvertAll}
                   onClearCompleted={handleClearCompleted}
                   onDownloadAllZip={handleDownloadAllZip}
                   onMergeSelected={handleMergeSelectedItems}
                   mergeRunning={mergeRunning}
                   onShareItem={handleShareQueueItem}
+                  onPurgeItemNow={handlePurgeQueueItemNow}
                   zipBundling={zipBundling}
                   authUser={authUser}
                   onOpenAuthModal={() => setAuthModalOpen(true)}
@@ -2201,6 +2353,15 @@ export default function App() {
                   isAuthenticated={authUser.isAuthenticated}
                   authBearerToken={authBearerToken}
                   onOpenAuthModal={() => setAuthModalOpen(true)}
+                />
+              ) : null}
+
+              {activeView === 'media-studio' ? (
+                <MediaStudioLiteView
+                  lang={lang}
+                  queue={queue}
+                  onSendToConverter={handleSendFromMediaStudio}
+                  onOpenConverter={() => handleSelectMainView('converter')}
                 />
               ) : null}
 
@@ -2278,9 +2439,9 @@ export default function App() {
         onClose={() => setAuthModalOpen(false)}
         authUser={authUser}
         authError={authError}
-        auth0Config={resolveVzAuth0Config()}
-        onLoginWithAuth0={handleLoginWithAuth0}
-        onSignupWithAuth0={handleSignupWithAuth0}
+        accountsConfig={resolveVzAccountsConfig()}
+        onLoginWithVzAccounts={handleLoginWithVzAccounts}
+        onSignupWithVzAccounts={handleSignupWithVzAccounts}
         onActivatePreviewSession={() => handleActivatePreviewSession(false)}
         onActivateAdminPreviewSession={() => handleActivatePreviewSession(true)}
         onSignOut={handleSignOut}

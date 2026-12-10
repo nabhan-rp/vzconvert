@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clock,
   CloudUpload,
+  Crop,
   Download,
   Eye,
   FileArchive,
@@ -18,6 +19,7 @@ import {
   Package,
   Play,
   Presentation,
+  RefreshCw,
   ScanText,
   Share2,
   ShieldCheck,
@@ -49,6 +51,7 @@ import type {
 import { LiveQueueStatusCard } from './LiveQueueStatusCard';
 import { FileAdvancedOptionsPanel } from './FileAdvancedOptionsPanel';
 import { UrlIngestPanel, type QueuedRemoteUrlDraft } from './UrlIngestPanel';
+import { VisualMediaStudio, type VisualStudioMediaKind } from './VisualMediaStudio';
 import { getAdvancedOptionsCapabilities } from '../utils/advancedOptionsMatrix';
 import { resolvePoolKeyForJob } from '../utils/containerPoolScheduler';
 import { resolveQueueItemPublicLifecycle } from '../utils/r2MultipartAndStream';
@@ -63,6 +66,10 @@ import {
   resolveQuotaPolicy,
 } from '../utils/quotaConfig';
 import { classifyBatchMergeSelection } from '../utils/mediaSplitMergeEngine';
+import {
+  formatRetentionDurationLabel,
+  resolveDynamicRetentionPolicy,
+} from '../utils/retentionPolicy';
 
 interface ConverterWorkspaceProps {
   lang: Language;
@@ -78,6 +85,7 @@ interface ConverterWorkspaceProps {
   onRemoveItem: (id: string) => void;
   onCancelItem: (id: string) => void;
   onConvertOne: (id: string) => Promise<void>;
+  onReconvertItem?: (id: string) => Promise<void>;
   onConvertAll: () => Promise<void>;
   onClearCompleted: () => void;
   onDownloadAllZip: (nestedZip?: boolean) => Promise<void>;
@@ -88,6 +96,7 @@ interface ConverterWorkspaceProps {
   }) => Promise<void>;
   mergeRunning?: boolean;
   onShareItem: (id: string) => Promise<void>;
+  onPurgeItemNow?: (id: string) => Promise<void>;
   zipBundling: boolean;
   authUser: AuthSessionUser;
   onOpenAuthModal: () => void;
@@ -152,12 +161,14 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   onRemoveItem,
   onCancelItem,
   onConvertOne,
+  onReconvertItem,
   onConvertAll,
   onClearCompleted,
   onDownloadAllZip,
   onMergeSelected,
   mergeRunning = false,
   onShareItem,
+  onPurgeItemNow,
   zipBundling,
   authUser,
   onOpenAuthModal,
@@ -176,6 +187,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   const [showUrlPanel, setShowUrlPanel] = useState(false);
   const [loadingSample, setLoadingSample] = useState<SampleFileKind | null>(null);
   const [openOptionsId, setOpenOptionsId] = useState<string | null>(null);
+  const [visualStudioItemId, setVisualStudioItemId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<ConversionQueueItem | null>(null);
   const [activeCategory, setActiveCategory] = useState<FormatCategory>('document');
   const [selectedCatalogExt, setSelectedCatalogExt] = useState<string>('pdf');
@@ -185,6 +197,28 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   const [archiveMergeMode, setArchiveMergeMode] = useState<'extract_repack' | 'nested_zip'>('extract_repack');
   const [nestedBatchZip, setNestedBatchZip] = useState(false);
   const dragDepth = useRef(0);
+
+  const activeVisualStudioItem = useMemo(
+    () => (visualStudioItemId ? queue.find((q) => q.id === visualStudioItemId) || null : null),
+    [queue, visualStudioItemId]
+  );
+
+  const inferVisualMediaKind = (item: ConversionQueueItem): VisualStudioMediaKind => {
+    const ext = item.sourceExt.toLowerCase();
+    if (
+      item.file.type.startsWith('audio/') ||
+      ['mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4r', 'aac', 'flac', 'opus', 'wma', 'aiff', 'ac3', 'amr', 'mka', 'weba'].includes(ext)
+    ) {
+      return 'audio';
+    }
+    if (
+      item.file.type.startsWith('video/') ||
+      ['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', 'flv', 'wmv', '3gp', 'ogv', 'ts', 'mpeg', 'mpg'].includes(ext)
+    ) {
+      return 'video';
+    }
+    return 'image';
+  };
 
   const activeSelectedIds = useMemo(
     () => selectedIds.filter((id) => queue.some((q) => q.id === id)),
@@ -417,7 +451,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>
-                    {lang === 'id' ? 'Login Galbay SSO (Kuota 4×)' : 'Galbay SSO Login (4× Quota)'}
+                    {lang === 'id' ? 'Masuk Akun VZ (Kuota 4×)' : 'VZ Account Sign In (4× Quota)'}
                   </span>
                 </button>
               ) : null}
@@ -689,17 +723,17 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
               />
             ) : null}
 
-            {/* Active Quota Tier Bar (Guest ÷ 4 vs Galbay SSO) */}
+            {/* Active Quota Tier Bar (Guest ÷ 4 vs Akun VZ) */}
             <div className="mt-6 pt-4 border-t border-slate-200 dark:border-[#232732] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                 <span className="font-sans font-semibold text-slate-800 dark:text-slate-200">
                   {authUser.isAuthenticated
                     ? lang === 'id'
-                      ? 'Kuota Galbay SSO Aktif (4×):'
-                      : 'Active Galbay SSO Quota (4×):'
+                      ? 'Kuota Akun VZ Aktif (4×):'
+                      : 'Active VZ Account Quota (4×):'
                     : lang === 'id'
-                      ? 'Kuota Mode Publik (Non-Login = SSO ÷ 4):'
-                      : 'Public Guest Quota (SSO ÷ 4):'}
+                      ? 'Kuota Mode Publik (Non-Login = Akun VZ ÷ 4):'
+                      : 'Public Guest Quota (VZ Account ÷ 4):'}
                 </span>
                 <span>
                   {lang === 'id' ? `Maks ${maxBatchFiles} berkas/batch` : `Max ${maxBatchFiles} files/batch`}
@@ -731,8 +765,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>
                     {lang === 'id'
-                      ? 'Login Galbay SSO → Naikkan ke 50 berkas & 128/64/256/768 MB'
-                      : 'Galbay SSO Login → Upgrade to 50 files & 128/64/256/768 MB'}
+                      ? 'Masuk Akun VZ → Naikkan ke 50 berkas & 128/64/256/768 MB'
+                      : 'Sign In with VZ Account → Upgrade to 50 files & 128/64/256/768 MB'}
                   </span>
                 </button>
               ) : null}
@@ -975,9 +1009,9 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
 
               return (
                 <div key={item.id} className="p-4 sm:px-5 space-y-3">
-                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     {/* File Info + Multi-Select Checkbox */}
-                    <div className="min-w-0 flex-1 flex items-start gap-2.5">
+                    <div className="min-w-[260px] flex-1 flex items-start gap-2.5">
                       <input
                         type="checkbox"
                         aria-label={lang === 'id' ? `Pilih ${item.file.name} untuk digabung` : `Select ${item.file.name} for merge`}
@@ -1005,8 +1039,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                         <span>
                           {item.remoteSourceUrl && item.remoteProbedSizeBytes == null
                             ? lang === 'id'
-                              ? `Tautan Server-ke-R2 (Maks ${itemMaxMb} MB)`
-                              : `Server-to-R2 Link (Max ${itemMaxMb} MB)`
+                              ? `Tautan Langsung Server (Maks ${itemMaxMb} MB)`
+                              : `Direct Server Link (Max ${itemMaxMb} MB)`
                             : `${formatBytes(effectiveItemBytes)} / ${itemMaxMb} MB`}
                         </span>
                         {item.remoteSourceUrl ? (
@@ -1048,7 +1082,11 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                           <>
                             <span>·</span>
                             <span className="text-emerald-600 dark:text-emerald-400">
-                              {formatBytes(item.result.outputBytes)} ({item.result.durationMs} ms)
+                              {formatBytes(item.result.outputBytes)}
+                              {item.result.outputWidth && item.result.outputHeight
+                                ? ` · ${item.result.outputWidth}×${item.result.outputHeight} px`
+                                : ''}{' '}
+                              ({item.result.durationMs} ms)
                             </span>
                           </>
                         ) : null}
@@ -1118,13 +1156,30 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                         </select>
                       </div>
 
+                      {advCaps.supportsThumbnailPreview && item.file.size > 0 && !item.remoteSourceUrl ? (
+                        <button
+                          type="button"
+                          onClick={() => setVisualStudioItemId(item.id)}
+                          data-testid={`open-visual-studio-btn-${item.id}`}
+                          aria-label={
+                            lang === 'id'
+                              ? `Buka kanvas visual untuk ${item.file.name}`
+                              : `Open visual canvas for ${item.file.name}`
+                          }
+                          className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-[#2A303E] text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1C212B] transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Crop className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
+                          <span className="hidden sm:inline">{lang === 'id' ? 'Kanvas' : 'Canvas'}</span>
+                        </button>
+                      ) : null}
+
                       {advCaps.hasAdvancedConfigs ? (
                         <button
                           type="button"
                           onClick={() => setOpenOptionsId(showOptions ? null : item.id)}
                           aria-expanded={showOptions}
                           aria-label={lang === 'id' ? `Opsi lanjutan untuk ${item.file.name}` : `Advanced options for ${item.file.name}`}
-                          className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                          className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                             showOptions
                               ? 'border-[#2563EB] text-[#2563EB] bg-blue-50 dark:bg-blue-500/15 dark:text-blue-300'
                               : 'border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
@@ -1154,6 +1209,17 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                         </div>
                       ) : item.status === 'completed' && item.result ? (
                         <>
+                          {item.optionsDirty && onReconvertItem ? (
+                            <button
+                              type="button"
+                              onClick={() => onReconvertItem(item.id)}
+                              data-testid={`queue-reconvert-btn-${item.id}`}
+                              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>{lang === 'id' ? 'Konversi Ulang' : 'Re-convert'}</span>
+                            </button>
+                          ) : null}
                           {(item.result.previewText || item.result.previewDataUrl) ? (
                             <button
                               type="button"
@@ -1184,8 +1250,8 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                                 ? lifecycle.label
                                 : item.shareLink
                                   ? lang === 'id'
-                                    ? 'Tautan 3 Jam'
-                                    : '3h Link'
+                                    ? `Tautan ${formatRetentionDurationLabel(item.shareLink.retentionSeconds, 'id')}`
+                                    : `${formatRetentionDurationLabel(item.shareLink.retentionSeconds, 'en')} Link`
                                   : lang === 'id'
                                     ? 'Bagikan'
                                     : 'Share'}
@@ -1199,34 +1265,73 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                             <Download className="w-3.5 h-3.5" />
                             <span>{t.queue.download}</span>
                           </button>
+                          {onPurgeItemNow ? (
+                            <button
+                              type="button"
+                              onClick={() => onPurgeItemNow(item.id)}
+                              data-testid={`workspace-purge-now-${item.id}`}
+                              title={
+                                lang === 'id'
+                                  ? 'Hapus permanen berkas dari server & memori browser sekarang juga'
+                                  : 'Permanently delete file from server & browser memory right now'
+                              }
+                              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-red-200 dark:border-red-500/35 bg-red-50/80 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{lang === 'id' ? 'Hapus Permanen' : 'Delete Now'}</span>
+                            </button>
+                          ) : null}
                         </>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => onConvertOne(item.id)}
-                          className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium transition-colors cursor-pointer"
+                          onClick={() =>
+                            item.optionsDirty && onReconvertItem
+                              ? onReconvertItem(item.id)
+                              : onConvertOne(item.id)
+                          }
+                          data-testid={
+                            item.optionsDirty ? `queue-reconvert-btn-${item.id}` : undefined
+                          }
+                          className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            item.optionsDirty
+                              ? 'bg-amber-600 hover:bg-amber-700'
+                              : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+                          }`}
                         >
-                          {isCloudOnly ? <CloudUpload className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                          {item.optionsDirty ? (
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          ) : isCloudOnly ? (
+                            <CloudUpload className="w-3.5 h-3.5" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5" />
+                          )}
                           <span>
-                            {lifecycle.canRetry
+                            {item.optionsDirty
                               ? lang === 'id'
-                                ? 'Coba Lagi'
-                                : 'Retry'
-                              : isCloudOnly
-                                ? t.queue.offloadCloud
-                                : t.queue.convertOne}
+                                ? 'Konversi Ulang'
+                                : 'Re-convert'
+                              : lifecycle.canRetry
+                                ? lang === 'id'
+                                  ? 'Coba Lagi'
+                                  : 'Retry'
+                                : isCloudOnly
+                                  ? t.queue.offloadCloud
+                                  : t.queue.convertOne}
                           </span>
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => onRemoveItem(item.id)}
-                        aria-label={t.queue.remove}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {!(item.status === 'completed' && item.result && onPurgeItemNow) ? (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveItem(item.id)}
+                          aria-label={t.queue.remove}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      ) : null}
                     </div>
                   </div>
 
@@ -1269,26 +1374,54 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                   })() : null}
 
                   {/* Status / Notes Row */}
-                  {item.status === 'completed' && item.result ? (
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-700 dark:text-emerald-400">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span className="font-mono">{item.result.outputFileName}</span>
-                      <span className="text-slate-500 dark:text-slate-400">
-                        · {lang === 'id' ? 'Berhasil · Siap diunduh' : 'Completed · Ready to download'}
-                      </span>
-                    </div>
-                  ) : null}
+                  {item.status === 'completed' && item.result ? (() => {
+                    const itemRetention = resolveDynamicRetentionPolicy({
+                      sourceFormat: item.sourceExt,
+                      targetFormat: item.targetExt,
+                      fileName: item.file.name,
+                      sizeBytes: Math.max(item.file.size, item.result.outputBytes),
+                    });
+                    const retentionHint =
+                      item.remoteJobId || item.shareLink
+                        ? lang === 'id'
+                          ? `Auto-hapus ${formatRetentionDurationLabel(item.serverRetentionSeconds || item.shareLink?.retentionSeconds || itemRetention.retentionSeconds, 'id')} · atau klik Hapus Permanen setelah mengunduh`
+                          : `Auto-delete ${formatRetentionDurationLabel(item.serverRetentionSeconds || item.shareLink?.retentionSeconds || itemRetention.retentionSeconds, 'en')} · or click Delete Now after downloading`
+                        : lang === 'id'
+                          ? 'Diproses lokal di browser · 0 B di server'
+                          : 'Processed locally in browser · 0 B on server';
+                    return (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-mono">{item.result.outputFileName}</span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          · {retentionHint}
+                        </span>
+                      </div>
+                    );
+                  })() : null}
 
-                  {item.status === 'offloaded' ? (
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
-                      <CloudUpload className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        {lang === 'id'
-                          ? 'Dalam antrean pemrosesan · hasil otomatis dihapus dari server maksimal 3 jam · pantau di Riwayat & Antrean Job.'
-                          : 'In processing queue · converted files are automatically deleted after 3 hours · track in Job History.'}
-                      </span>
-                    </div>
-                  ) : null}
+                  {item.status === 'offloaded' ? (() => {
+                    const itemRetention = resolveDynamicRetentionPolicy({
+                      sourceFormat: item.sourceExt,
+                      targetFormat: item.targetExt,
+                      fileName: item.file.name,
+                      sizeBytes: item.remoteProbedSizeBytes || item.file.size,
+                    });
+                    const durLabel = formatRetentionDurationLabel(
+                      item.serverRetentionSeconds || itemRetention.retentionSeconds,
+                      lang
+                    );
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+                        <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {lang === 'id'
+                            ? `Dalam antrean pemrosesan · auto-hapus ${durLabel} (bisa dihapus permanen kapan saja di Riwayat Job).`
+                            : `In processing queue · auto-deletes after ${durLabel} (can be permanently deleted anytime in Job History).`}
+                        </span>
+                      </div>
+                    );
+                  })() : null}
 
                   {(item.status === 'error' || lifecycle.phase === 'cdn_failed') && (item.error || lifecycle.detail) ? (
                     <div className="flex items-center gap-2 text-xs text-red-600 dark:text-red-400">
@@ -1318,6 +1451,14 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       lang={lang}
                       capabilities={advCaps}
                       onUpdateOptions={onUpdateOptions}
+                      onOpenVisualStudio={(target) => setVisualStudioItemId(target.id)}
+                      onReconvertItem={
+                        onReconvertItem
+                          ? (targetId) => {
+                              void onReconvertItem(targetId);
+                            }
+                          : undefined
+                      }
                     />
                   ) : null}
                 </div>
@@ -1523,12 +1664,16 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
             <div className="pt-4 border-t border-slate-200 dark:border-[#232732] space-y-2 text-xs">
               <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                 <Clock className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-                <span>{lang === 'id' ? 'Retensi Server Maksimal 3 Jam' : 'Strict 3-Hour Server Retention'}</span>
+                <span>
+                  {lang === 'id'
+                    ? 'Retensi Dinamis (1 Jam / 3 Jam) + Hapus Permanen Instan'
+                    : 'Dynamic Retention (1h / 3h) + Instant Permanent Delete'}
+                </span>
               </div>
               <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
                 {lang === 'id'
-                  ? 'Berkas yang diproses melalui jalur Cloud/OCR tersimpan sementara di R2 dan otomatis dihapus permanen dalam maksimal 3 jam (180 menit) agar aman untuk koneksi lambat. Berkas lokal browser tidak pernah meninggalkan perangkat Anda.'
-                  : 'Files processed through Cloud/OCR pipelines are stored temporarily in R2 and automatically purged within 3 hours (180 minutes) for safe downloads on slower links. Local browser conversions never leave your device.'}
+                  ? 'Berkas ringan (Dokumen, PDF, Gambar, E-book ≤ 25 MB) otomatis dihapus permanen dalam 1 jam demi privasi ketat. Berkas berat (Video, Audio, Arsip, RAW, CAD atau > 25 MB) disimpan hingga 3 jam agar aman diunduh di koneksi lambat. Anda juga bisa klik "Hapus Permanen" seketika setelah mengunduh.'
+                  : 'Lightweight files (Documents, PDFs, Images, E-books <= 25 MB) are permanently deleted after 1 hour for strict privacy. Heavy files (Video, Audio, Archives, RAW, CAD, or > 25 MB) stay for up to 3 hours for slower links. You can also click "Delete Now" right after downloading.'}
               </p>
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
@@ -1554,7 +1699,11 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                   {previewItem.result.outputFileName}
                 </h3>
                 <p className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {formatBytes(previewItem.result.outputBytes)} · {previewItem.result.outputMime}
+                  {formatBytes(previewItem.result.outputBytes)}
+                  {previewItem.result.outputWidth && previewItem.result.outputHeight
+                    ? ` · ${previewItem.result.outputWidth}×${previewItem.result.outputHeight} px`
+                    : ''}{' '}
+                  · {previewItem.result.outputMime}
                   {previewItem.result.sha256 ? ` · SHA-256 ${previewItem.result.sha256.slice(0, 12)}…` : ''}
                 </p>
               </div>
@@ -1606,6 +1755,58 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
             </div>
           </div>
         </div>
+      ) : null}
+
+      {/* Large Interactive Visual Canvas Modal (Photo/Vector Crop/Rotate/Resize, Video Trim, Audio Waveform) */}
+      {activeVisualStudioItem && activeVisualStudioItem.file.size > 0 ? (
+        <VisualMediaStudio
+          file={activeVisualStudioItem.file}
+          sourceExt={activeVisualStudioItem.sourceExt}
+          targetExt={activeVisualStudioItem.targetExt}
+          mediaKind={inferVisualMediaKind(activeVisualStudioItem)}
+          options={activeVisualStudioItem.options}
+          lang={lang}
+          variant="modal"
+          onUpdateOptions={(patch) => onUpdateOptions(activeVisualStudioItem.id, patch)}
+          onClose={() => setVisualStudioItemId(null)}
+          footerAction={
+            activeVisualStudioItem.status === 'completed' || activeVisualStudioItem.status === 'offloaded' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = activeVisualStudioItem.id;
+                  setVisualStudioItemId(null);
+                  if (onReconvertItem) {
+                    void onReconvertItem(targetId);
+                  } else {
+                    void onConvertOne(targetId);
+                  }
+                }}
+                data-testid="visual-studio-apply-reconvert-btn"
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>
+                  {lang === 'id' ? 'Terapkan & Konversi Ulang' : 'Apply & Re-convert'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = activeVisualStudioItem.id;
+                  setVisualStudioItemId(null);
+                  void onConvertOne(targetId);
+                }}
+                data-testid="visual-studio-apply-convert-btn"
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>{lang === 'id' ? 'Terapkan & Konversi' : 'Apply & Convert'}</span>
+              </button>
+            )
+          }
+        />
       ) : null}
     </div>
   );

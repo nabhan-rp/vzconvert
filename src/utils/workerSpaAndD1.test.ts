@@ -64,8 +64,14 @@ test('SPA fallback triggers for direct /s/<token> links (new tab / QR / curl), S
     );
   }
 
-  // Genuine missing static files and /api/* endpoints must NOT fall back to SPA HTML
-  for (const nonSpa of ['/api/v1/shares/qdqlYx4li1VrehM2wqCVSw', '/assets/missing.js', '/assets/missing.png', '/robots.txt']) {
+  // Genuine missing static files, /api/*, and /internal/* endpoints must NOT fall back to SPA HTML
+  for (const nonSpa of [
+    '/api/v1/shares/qdqlYx4li1VrehM2wqCVSw',
+    '/internal/v1/user-summary',
+    '/assets/missing.js',
+    '/assets/missing.png',
+    '/robots.txt',
+  ]) {
     assert.equal(
       needsSpaShellFallback({
         method: 'GET',
@@ -89,15 +95,17 @@ test('computeMissingD1Migrations executes zero ALTER TABLE queries when all colu
     'priority_tier',
     'pool_key',
     'assigned_slot',
+    'actor_sub',
+    'actor_legacy_sub',
   ];
   assert.deepEqual(computeMissingD1Migrations(fullColumns), []);
 
-  // Legacy DB missing only the 3 new multi-slot queue columns
+  // Legacy DB missing the multi-slot queue & dual-identity columns
   const legacyColumns = ['id', 'ocr_enabled', 'ocr_language', 'expires_at'];
   const missing = computeMissingD1Migrations(legacyColumns);
   assert.deepEqual(
     missing.map((m) => m.column),
-    ['priority_tier', 'pool_key', 'assigned_slot']
+    ['priority_tier', 'pool_key', 'assigned_slot', 'actor_sub', 'actor_legacy_sub']
   );
 
   // Fallback when PRAGMA returns null/empty

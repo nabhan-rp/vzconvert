@@ -4,6 +4,7 @@ export type ThemeMode = 'light' | 'dark';
 export type AppView =
   | 'converter'
   | 'pdf-studio'
+  | 'media-studio'
   | 'vz-package'
   | 'jobs'
   | 'ecosystem'
@@ -67,6 +68,16 @@ export interface CommonConversionPair {
   caption: { id: string; en: string };
 }
 
+export type ImageResizeMode = 'contain' | 'cover' | 'pad' | 'stretch';
+export type ImageUpscaleMode = 'sharp' | 'smooth' | 'pixel';
+
+export interface NormalizedCropRect {
+  x: number; // 0..1
+  y: number; // 0..1
+  w: number; // 0.02..1
+  h: number; // 0.02..1
+}
+
 export interface ConversionOptions {
   // OCR options (PDF, PPT/PPTX, DjVu, Images)
   ocrEnabled?: boolean;
@@ -77,13 +88,18 @@ export interface ConversionOptions {
   ocrCopyProtectionPin?: string;
   // Shared visual & Image options
   quality?: number; // 1 - 100
-  maxWidth?: number; // optional resize max width px
-  maxHeight?: number; // optional resize max height px
-  aspectRatio?: 'original' | '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '21:9' | '3:2' | '4:5';
+  maxWidth?: number; // target resize width px (supports both upscale & downscale)
+  maxHeight?: number; // target resize height px (supports both upscale & downscale)
+  resizeMode?: ImageResizeMode; // 'contain' (default) | 'cover' | 'pad' | 'stretch'
+  upscaleMode?: ImageUpscaleMode; // 'sharp' (default stepped + unsharp) | 'smooth' | 'pixel'
+  aspectRatio?: 'original' | '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '21:9' | '3:2' | '4:5' | 'custom';
+  customAspectWidth?: number; // 1 - 999 (used when aspectRatio === 'custom')
+  customAspectHeight?: number; // 1 - 999 (used when aspectRatio === 'custom')
+  cropRect?: NormalizedCropRect; // visual studio normalized crop box (0..1)
   rotate?: 0 | 90 | 180 | 270;
   stripMetadata?: boolean;
   stripGpsOnly?: boolean; // Privacy-first: strip ONLY GPS EXIF tags while preserving camera/author EXIF
-  backgroundHex?: string; // for JPG/BMP flattening from PNG/SVG
+  backgroundHex?: string; // for JPG/BMP flattening & 'pad' canvas background
   exifArtist?: string;
   exifCopyright?: string;
   exifDescription?: string;
@@ -113,8 +129,8 @@ export interface ConversionOptions {
     | 'custom';
   videoCustomWidth?: number; // 32 - 7680 px
   videoCustomHeight?: number; // 32 - 4320 px
-  videoScaleFilter?: 'lanczos' | 'bicubic' | 'bilinear';
-  videoSharpen?: boolean; // Detail sharpening pass for micro resolutions (240p/144p/96p)
+  videoScaleFilter?: 'lanczos' | 'bicubic' | 'bilinear' | 'neighbor';
+  videoSharpen?: boolean; // Detail sharpening pass for micro resolutions (240p/144p/96p) or upscaling
   // Flexible Media Split (Video & Audio -> ZIP)
   mediaSplitEnabled?: boolean;
   mediaSplitMode?: 'ranges' | 'equal_parts' | 'fixed_duration';
@@ -199,6 +215,8 @@ export interface ConversionResultPayload {
   notes?: string;
   previewText?: string;
   previewDataUrl?: string;
+  outputWidth?: number;
+  outputHeight?: number;
   sha256?: string;
 }
 
@@ -316,6 +334,10 @@ export interface ConversionQueueItem {
   remoteProvider?: string;
   remoteProviderLabel?: string;
   remoteProbedSizeBytes?: number | null;
+  serverExpiresAt?: string | null;
+  serverRetentionSeconds?: number | null;
+  purgedFromServer?: boolean;
+  optionsDirty?: boolean;
   queueTelemetry?: JobQueueTelemetry;
   error?: string;
 }
@@ -323,6 +345,8 @@ export interface ConversionQueueItem {
 export interface ServerConversionJob {
   id: string;
   sourceApp: EcosystemSourceApp;
+  actorSub?: string | null;
+  actorLegacySub?: string | null;
   actorEmail: string | null;
   inputFileName: string;
   sourceFormat: string;
@@ -340,6 +364,8 @@ export interface ServerConversionJob {
   r2OutputKey: string | null;
   durationMs: number | null;
   notes: string | null;
+  retentionSeconds?: number | null;
+  retentionTier?: 'lightweight_1h' | 'heavy_3h' | null;
   expiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -376,10 +402,13 @@ export interface AuthSessionUser {
   isAdmin?: boolean;
   role?: 'admin' | 'member' | 'guest';
   sub?: string | null;
+  legacyAuth0Sub?: string | null;
+  vzMail?: string | null;
+  username?: string | null;
   email: string | null;
   name: string | null;
-  provider: 'auth0' | 'guest';
-  authMethod: 'jwt-jwks' | 'userinfo' | 'local-dev-fallback' | 'guest';
+  provider: 'vzaccounts' | 'guest';
+  authMethod: 'jwt-jwks' | 'userinfo' | 'vzaccounts-binding' | 'local-dev-fallback' | 'guest';
 }
 
 export type FfmpegRoutingMode =
@@ -506,7 +535,10 @@ export interface SystemCapabilitiesResponse {
     serviceBindings: string[];
   };
   r2CdnDomain?: string;
-  auth0Domain: string;
-  auth0Configured: boolean;
+  accountsIssuer: string;
+  oidcClientId: string;
+  oidcConfigured: boolean;
+  auth0Domain?: string;
+  auth0Configured?: boolean;
 }
 

@@ -973,7 +973,7 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     if (srcSpec && tgtSpec) {
       return {
         title: `Konversi ${src.toUpperCase()} ke ${tgt.toUpperCase()} Gratis & Cepat · VZ Convert (convert.vz.gay)`,
-        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau 4-Tier Cloudflare Containers dengan OCR opsional dan auto-hapus server 3 jam. Bagian dari ekosistem vz.gay.`,
+        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau mesin konversi awan multi-tier dengan OCR opsional dan auto-hapus server 3 jam. Bagian dari ekosistem vz.gay.`,
         canonicalPath: `/${src}-ke-${tgt}`,
         ogImageUrl: `https://convert.vz.gay/api/og?from=${encodeURIComponent(src)}&to=${encodeURIComponent(tgt)}`,
         sourceExt: src,
@@ -986,7 +986,7 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     return {
       title: 'Changelog & Catatan Rilis (v0.1.0-dev s.d. v0.8.0-dev) · VZ Convert (convert.vz.gay)',
       description:
-        'Riwayat pengembangan SemVer VZ Convert hingga v0.8.0-dev: 286 format termasuk keluarga lengkap Adobe & Corel, 2-Mode OCR Searchable PDF dengan kunci anti-copy, PDF Studio & VZ Forms, Split/Merge Media & Arsip, serta 50:50 Round-Robin Cloudflare Containers & Azure Container Apps.',
+        'Riwayat pengembangan SemVer VZ Convert hingga v0.8.0-dev: Akun VZ OIDC PKCE (accounts.vz.gay), 286 format termasuk keluarga lengkap Adobe & Corel, 2-Mode OCR Searchable PDF dengan kunci anti-copy, PDF Studio & VZ Forms, serta Split/Merge Media & Arsip.',
       canonicalPath: '/changelog',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=changelog',
     };
@@ -1002,6 +1002,16 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     };
   }
 
+  if (cleanPath === '/media-studio') {
+    return {
+      title: 'Media Studio Lite — Kanvas Crop, Upscale Tajam & Gelombang Audio · VZ Convert (convert.vz.gay)',
+      description:
+        'Kanvas visual lokal untuk crop tarik-garis, putar, upscale tajam Foto & Vektor SVG (tanpa batas 150px), trim timeline Video/GIF, serta visualisasi gelombang Audio di convert.vz.gay.',
+      canonicalPath: '/media-studio',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=media-studio',
+    };
+  }
+
   if (cleanPath === '/vz-package') {
     return {
       title: 'Inspektor & Konverter Paket .vz* (VZ Open Package v2.0.0) · VZ Convert (convert.vz.gay)',
@@ -1014,9 +1024,9 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
 
   if (cleanPath === '/api-docs' || cleanPath === '/ecosystem') {
     return {
-      title: 'Dokumentasi REST API v1, 50:50 Hybrid Azure & Service Binding RPC · VZ Convert (convert.vz.gay)',
+      title: 'Dokumentasi REST API v1 & Integrasi Ekosistem · VZ Convert (convert.vz.gay)',
       description:
-        'Integrasi konversi 286 format via REST API v1, batch split/merge, Cloudflare Service Binding RPC (ConverterRPC), 50:50 Hybrid Cloudflare–Azure Round-Robin, dan webhook HMAC-SHA256.',
+        'Integrasi konversi 286 format via REST API v1, batch split/merge, autentikasi Akun VZ OIDC PKCE, dan webhook HMAC-SHA256.',
       canonicalPath: '/api-docs',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=ecosystem',
     };
@@ -1026,7 +1036,7 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     return {
       title: 'Kebijakan Privasi (UU PDP), Syarat Layanan & Retensi 3 Jam · VZ Convert (convert.vz.gay)',
       description:
-        'Kepatuhan UU No. 27/2022 (UU PDP), kebijakan TLD .gay, penghapusan otomatis berkas sementara R2 maksimal 3 jam, dan pelaporan Abuse/DMCA oleh PT Galeri Langkah Bahagia Yuwana (galbay).',
+        'Kepatuhan UU No. 27/2022 (UU PDP), kebijakan TLD .gay, penghapusan otomatis berkas sementara maksimal 3 jam, dan pelaporan Abuse/DMCA oleh PT Galeri Langkah Bahagia Yuwana (galbay).',
       canonicalPath: '/legal',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=legal',
     };
@@ -1035,7 +1045,7 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
   return {
     title: 'VZ Convert — Konverter 286 Format, PDF Studio & 2-Mode OCR · convert.vz.gay',
     description:
-      'Konversi 286 ekstensi lintas 12 kategori termasuk keluarga lengkap Adobe & Corel, PDF Studio & VZ Forms, Split/Merge Media & Arsip, 2-Mode OCR Searchable PDF, dan 50:50 Hybrid Cloudflare–Azure Containers di convert.vz.gay.',
+      'Konversi 286 ekstensi lintas 12 kategori termasuk keluarga lengkap Adobe & Corel, PDF Studio & VZ Forms, Split/Merge Media & Arsip, 2-Mode OCR Searchable PDF, dan mesin konversi awan multi-tier di convert.vz.gay.',
     canonicalPath: '/',
     ogImageUrl: 'https://convert.vz.gay/api/og',
   };

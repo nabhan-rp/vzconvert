@@ -1,7 +1,18 @@
 import React from 'react';
-import { Download, Globe, Menu, Moon, Sun, UserCheck, UserRound, WifiOff } from 'lucide-react';
+import {
+  Download,
+  ExternalLink,
+  Globe,
+  Menu,
+  Moon,
+  Sun,
+  UserCheck,
+  UserRound,
+  WifiOff,
+} from 'lucide-react';
 import { COPY } from '../data/i18n';
 import type { AppView, AuthSessionUser, Language, ThemeMode } from '../types/converter';
+import { VZ_MYACCOUNT_URL } from '../utils/vzAccountsClient';
 
 interface TopBarProps {
   activeView: AppView;
@@ -37,6 +48,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const viewTitleMap: Record<AppView, string> = {
     converter: t.navItems.converter,
     'pdf-studio': t.navItems.pdfStudio,
+    'media-studio': t.navItems.mediaStudio,
     'vz-package': t.navItems.vzPackage,
     jobs: t.navItems.jobs,
     ecosystem: t.navItems.ecosystem,
@@ -143,24 +155,66 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={onOpenAuthModal}
-          className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-            authUser.isAuthenticated
-              ? 'border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-500/15 text-[#1D4ED8] dark:text-blue-300'
-              : 'border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222834]'
-          }`}
-        >
-          {authUser.isAuthenticated ? (
-            <UserCheck className="w-3.5 h-3.5 shrink-0" />
-          ) : (
-            <UserRound className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-          )}
-          <span className={authUser.isAuthenticated ? 'max-w-[110px] sm:max-w-[140px] truncate' : 'hidden sm:inline max-w-[130px] truncate'}>
-            {authUser.isAuthenticated ? authUser.email : t.topBar.ssoAccount}
-          </span>
-        </button>
+        {authUser.isAuthenticated ? (
+          <div className="inline-flex items-center gap-1 shrink-0">
+            <a
+              href={VZ_MYACCOUNT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="header-myaccount-profile-link"
+              title={
+                lang === 'id'
+                  ? 'Kelola Profil Akun VZ di myaccount.vz.gay'
+                  : 'Manage VZ Account Profile at myaccount.vz.gay'
+              }
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-500/15 text-[#1D4ED8] dark:text-blue-300 hover:bg-blue-100/80 dark:hover:bg-blue-500/25 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            >
+              <UserCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="max-w-[100px] sm:max-w-[130px] truncate">
+                {authUser.name || authUser.email}
+              </span>
+              <ExternalLink className="w-3 h-3 shrink-0 opacity-75" />
+            </a>
+
+            <button
+              type="button"
+              onClick={onOpenAuthModal}
+              aria-label={lang === 'id' ? 'Kelola sesi Akun VZ' : 'Manage VZ Account session'}
+              className="inline-flex items-center h-8 px-2 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222834] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>{lang === 'id' ? 'Sesi' : 'Session'}</span>
+            </button>
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1.5 shrink-0">
+            <a
+              href={VZ_MYACCOUNT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="header-myaccount-profile-link"
+              title={
+                lang === 'id'
+                  ? 'Buka Profil Akun VZ di myaccount.vz.gay'
+                  : 'Open VZ Account Profile at myaccount.vz.gay'
+              }
+              className="hidden md:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222834] transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>{lang === 'id' ? 'Profil VZ' : 'VZ Profile'}</span>
+              <ExternalLink className="w-3 h-3 shrink-0 text-slate-400" />
+            </a>
+
+            <button
+              type="button"
+              onClick={onOpenAuthModal}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222834] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <UserRound className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+              <span className="hidden sm:inline max-w-[130px] truncate">
+                {t.topBar.ssoAccount}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

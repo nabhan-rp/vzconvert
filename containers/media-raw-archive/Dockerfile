@@ -299,20 +299,71 @@ const server = http.createServer(async (req, res) => {
         }
 
         const opts = payload.options && typeof payload.options === 'object' ? payload.options : {};
-        const buildConvertArgs = (srcFile, dstFile) => {
+        const buildConvertArgs = (srcFile, dstFile, skipCropAndRotate = false) => {
           const cArgs = [srcFile];
-          const rot = Number(opts.rotate);
-          if (rot === 90 || rot === 180 || rot === 270) cArgs.push('-rotate', String(rot));
-          const ALLOWED_AR = new Set(['16:9','9:16','4:3','3:4','1:1','21:9','3:2','4:5']);
-          if (typeof opts.aspectRatio === 'string' && ALLOWED_AR.has(opts.aspectRatio)) {
-            cArgs.push('-gravity', 'center', '-crop', `${opts.aspectRatio}`, '+repage');
+          // 1. Visual studio normalized crop box (0..1) applied via ImageMagick percentage crop
+          if (!skipCropAndRotate && opts.cropRect && typeof opts.cropRect === 'object') {
+            const cx = Number(opts.cropRect.x);
+            const cy = Number(opts.cropRect.y);
+            const cw = Number(opts.cropRect.w);
+            const ch = Number(opts.cropRect.h);
+            if ([cx, cy, cw, ch].every((n) => Number.isFinite(n)) && cw >= 0.02 && ch >= 0.02) {
+              const wPct = Math.min(100, Math.max(2, cw * 100)).toFixed(3);
+              const hPct = Math.min(100, Math.max(2, ch * 100)).toFixed(3);
+              const xPct = Math.min(98, Math.max(0, cx * 100)).toFixed(3);
+              const yPct = Math.min(98, Math.max(0, cy * 100)).toFixed(3);
+              cArgs.push('-crop', `${wPct}%x${hPct}%+${xPct}%+${yPct}%`, '+repage');
+            }
           }
+          // 2. Aspect ratio center-crop (built-in presets + custom W:H)
+          const ALLOWED_AR = new Set(['16:9','9:16','4:3','3:4','1:1','21:9','3:2','4:5']);
+          if (!skipCropAndRotate && typeof opts.aspectRatio === 'string') {
+            if (ALLOWED_AR.has(opts.aspectRatio)) {
+              cArgs.push('-gravity', 'center', '-crop', `${opts.aspectRatio}`, '+repage');
+            } else if (opts.aspectRatio === 'custom') {
+              const arW = Number(opts.customAspectWidth);
+              const arH = Number(opts.customAspectHeight);
+              if (Number.isFinite(arW) && arW >= 1 && arW <= 999 && Number.isFinite(arH) && arH >= 1 && arH <= 999) {
+                cArgs.push('-gravity', 'center', '-crop', `${Math.round(arW)}:${Math.round(arH)}`, '+repage');
+              }
+            }
+          }
+          // 3. Rotation
+          const rot = Number(opts.rotate);
+          if (!skipCropAndRotate && (rot === 90 || rot === 180 || rot === 270)) {
+            cArgs.push('-rotate', String(rot));
+          }
+          // 4. Resize (supports BOTH upscale and downscale — shrink-only '>' removed!)
           const maxW = Number(opts.maxWidth);
           const maxH = Number(opts.maxHeight);
-          if ((Number.isFinite(maxW) && maxW >= 16 && maxW <= 12000) || (Number.isFinite(maxH) && maxH >= 16 && maxH <= 12000)) {
-            const wStr = Number.isFinite(maxW) && maxW >= 16 ? String(Math.round(maxW)) : '';
-            const hStr = Number.isFinite(maxH) && maxH >= 16 ? String(Math.round(maxH)) : '';
-            cArgs.push('-resize', `${wStr}x${hStr}>`);
+          const hasW = Number.isFinite(maxW) && maxW >= 16 && maxW <= 12000;
+          const hasH = Number.isFinite(maxH) && maxH >= 16 && maxH <= 12000;
+          const resizeMode = ['contain','cover','pad','stretch'].includes(String(opts.resizeMode)) ? String(opts.resizeMode) : 'contain';
+          const upscaleMode = ['sharp','smooth','pixel'].includes(String(opts.upscaleMode)) ? String(opts.upscaleMode) : 'sharp';
+          if (hasW || hasH) {
+            const wStr = hasW ? String(Math.round(maxW)) : '';
+            const hStr = hasH ? String(Math.round(maxH)) : '';
+            cArgs.push('-filter', upscaleMode === 'pixel' ? 'Point' : 'Lanczos');
+            if (hasW && hasH) {
+              if (resizeMode === 'cover') {
+                cArgs.push('-resize', `${wStr}x${hStr}^`, '-gravity', 'center', '-extent', `${wStr}x${hStr}`);
+              } else if (resizeMode === 'pad') {
+                const padBg = typeof opts.backgroundHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(opts.backgroundHex)
+                  ? opts.backgroundHex
+                  : (['jpg','jpeg','bmp'].includes(dstExt) ? '#ffffff' : 'none');
+                cArgs.push('-resize', `${wStr}x${hStr}`, '-background', padBg, '-gravity', 'center', '-extent', `${wStr}x${hStr}`);
+              } else if (resizeMode === 'stretch') {
+                cArgs.push('-resize', `${wStr}x${hStr}!`);
+              } else {
+                // 'contain' proportional fit (upscales AND downscales without distortion)
+                cArgs.push('-resize', `${wStr}x${hStr}`);
+              }
+            } else {
+              cArgs.push('-resize', `${wStr}x${hStr}`);
+            }
+            if (upscaleMode === 'sharp') {
+              cArgs.push('-unsharp', '0x0.75+0.75+0.008');
+            }
           }
           if (typeof opts.backgroundHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(opts.backgroundHex) && ['jpg','jpeg','bmp'].includes(dstExt)) {
             cArgs.push('-background', opts.backgroundHex, '-flatten');
@@ -374,8 +425,39 @@ const server = http.createServer(async (req, res) => {
         } else if (srcExt === 'xps') {
           await runCmd('mutool', ['convert', '-o', outputPath, inputPath]);
         } else if (VECTOR_EXTS.has(srcExt)) {
+          const maxW = Number(opts.maxWidth);
+          const maxH = Number(opts.maxHeight);
+          const hasW = Number.isFinite(maxW) && maxW >= 16 && maxW <= 12000;
+          const hasH = Number.isFinite(maxH) && maxH >= 16 && maxH <= 12000;
+          const needsPostProcess = Boolean(
+            opts.cropRect ||
+            (opts.aspectRatio && opts.aspectRatio !== 'original') ||
+            Number(opts.rotate) ||
+            (opts.resizeMode && opts.resizeMode !== 'contain') ||
+            opts.backgroundHex
+          );
           if ((srcExt === 'svg' || srcExt === 'svgz') && ['png', 'pdf', 'ps', 'eps'].includes(dstExt)) {
-            await runCmd('rsvg-convert', ['-f', dstExt, '-o', outputPath, inputPath]);
+            const rsvgArgs = ['-f', dstExt];
+            if (dstExt === 'png' && (hasW || hasH)) {
+              if (hasW) rsvgArgs.push('-w', String(Math.round(maxW)));
+              if (hasH) rsvgArgs.push('-h', String(Math.round(maxH)));
+              rsvgArgs.push('--keep-aspect-ratio');
+            }
+            if (dstExt === 'png' && needsPostProcess) {
+              const tmpSvgPng = assertConfinedPath(workDir, path.join(workDir, 'svg_hires.png'));
+              const hiW = Math.max(1024, hasW ? Math.round(maxW) : 0, hasH ? Math.round(maxH) : 0);
+              await runCmd('rsvg-convert', ['-f', 'png', '-w', String(Math.min(8192, hiW)), '--keep-aspect-ratio', '-o', tmpSvgPng, inputPath]);
+              await runCmd('convert', buildConvertArgs(tmpSvgPng, outputPath));
+            } else {
+              rsvgArgs.push('-o', outputPath, inputPath);
+              await runCmd('rsvg-convert', rsvgArgs);
+            }
+          } else if (srcExt === 'svg' || srcExt === 'svgz') {
+            // Render SVG via rsvg-convert at sharp target resolution first, then convert to JPG/WebP/ICO/BMP
+            const tmpSvgPng = assertConfinedPath(workDir, path.join(workDir, 'svg_hires.png'));
+            const hiW = Math.max(1024, hasW ? Math.round(maxW) : 0, hasH ? Math.round(maxH) : 0);
+            await runCmd('rsvg-convert', ['-f', 'png', '-w', String(Math.min(8192, hiW)), '--keep-aspect-ratio', '-o', tmpSvgPng, inputPath]);
+            await runCmd('convert', buildConvertArgs(tmpSvgPng, outputPath));
           } else {
             await runCmd('convert', buildConvertArgs(inputPath, outputPath));
           }

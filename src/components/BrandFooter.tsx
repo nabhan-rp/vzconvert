@@ -146,8 +146,8 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                 {lang === 'id'
-                  ? 'Enkripsi TLS 1.3 · JWKS RS256 & Cache SHA-256 · 4-Tier Containers (Scale-to-Zero) · Auto-Hapus R2 3 Jam · Galbay SSO (accounts.vz.gay)'
-                  : 'TLS 1.3 Encryption · JWKS RS256 & SHA-256 Cache · 4-Tier Containers (Scale-to-Zero) · 3-Hour R2 Auto-Delete · Galbay SSO (accounts.vz.gay)'}
+                  ? 'Enkripsi TLS 1.3 · Akun VZ OIDC PKCE (accounts.vz.gay) · Komputasi Terisolasi · Auto-Hapus 1–3 Jam & Hapus Instan · Profil di myaccount.vz.gay'
+                  : 'TLS 1.3 Encryption · VZ Account OIDC PKCE (accounts.vz.gay) · Isolated Compute · 1h–3h Auto-Delete & Instant Purge · Profile at myaccount.vz.gay'}
               </p>
             </div>
           </div>
@@ -156,7 +156,7 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({
         <div className="mt-8 pt-5 border-t border-slate-200 dark:border-[#232732] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <p>{t.footer.compliance}</p>
           <p className="font-mono text-[11px]">
-            Zero Permanent File Retention · Auto-Hapus Server 3 Jam
+            Zero Permanent File Retention · Auto-Hapus 1 Jam (Ringan) / 3 Jam (Berat)
           </p>
         </div>
       </div>

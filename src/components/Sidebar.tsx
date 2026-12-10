@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   ArrowLeftRight,
+  Crop,
   Download,
   ExternalLink,
   FileClock,
@@ -48,6 +49,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const workspaceItems: Array<{ id: AppView; label: string; icon: React.ComponentType<{ className?: string }>; count?: number }> = [
     { id: 'converter', label: t.navItems.converter, icon: ArrowLeftRight, count: queueCount || undefined },
     { id: 'pdf-studio', label: t.navItems.pdfStudio, icon: FileStack },
+    { id: 'media-studio', label: t.navItems.mediaStudio, icon: Crop },
     { id: 'vz-package', label: t.navItems.vzPackage, icon: Package },
   ];
 
@@ -218,8 +220,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-[#1C212B] transition-colors cursor-pointer"
         >
           <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#2563EB] dark:text-blue-400" />
-          <span className="truncate">Galbay SSO · accounts.vz.gay</span>
+          <span className="truncate">Akun VZ · accounts.vz.gay</span>
         </button>
+
+        <a
+          href="https://myaccount.vz.gay"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-[#1C212B] transition-colors"
+        >
+          <span className="truncate">
+            {lang === 'id' ? 'Profil Akun · myaccount.vz.gay' : 'Account Profile · myaccount.vz.gay'}
+          </span>
+          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+        </a>
 
         <a
           href="https://vz.gay/services"

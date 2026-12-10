@@ -11,16 +11,20 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthSessionUser, Language } from '../types/converter';
-import { isLocalPreviewHostAllowed, type VzAuth0Config } from '../utils/auth0Client';
+import {
+  isLocalPreviewHostAllowed,
+  VZ_MYACCOUNT_URL,
+  type VzAccountsConfig,
+} from '../utils/vzAccountsClient';
 
 interface AuthSsoModalProps {
   open: boolean;
   onClose: () => void;
   authUser: AuthSessionUser;
   authError?: string | null;
-  auth0Config: VzAuth0Config;
-  onLoginWithAuth0: () => Promise<void>;
-  onSignupWithAuth0: () => Promise<void>;
+  accountsConfig: VzAccountsConfig;
+  onLoginWithVzAccounts: () => Promise<void>;
+  onSignupWithVzAccounts: () => Promise<void>;
   onActivatePreviewSession: () => Promise<void>;
   onActivateAdminPreviewSession?: () => Promise<void>;
   onSignOut: () => void;
@@ -32,9 +36,9 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
   onClose,
   authUser,
   authError,
-  auth0Config,
-  onLoginWithAuth0,
-  onSignupWithAuth0,
+  accountsConfig,
+  onLoginWithVzAccounts,
+  onSignupWithVzAccounts,
   onActivatePreviewSession,
   onActivateAdminPreviewSession,
   onSignOut,
@@ -74,7 +78,8 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
 
   const isId = lang === 'id';
   const showLocalDevPreview = isLocalPreviewHostAllowed();
-  const portalUrl = `https://${auth0Config.domain}`;
+  const portalUrl = accountsConfig.issuer || 'https://accounts.vz.gay';
+  const myAccountUrl = accountsConfig.myAccountUrl || VZ_MYACCOUNT_URL;
   const activeError = localError || authError;
 
   const runRedirectFlow = async (
@@ -90,19 +95,19 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
         err instanceof Error
           ? err.message
           : isId
-            ? 'Gagal mengarahkan ke Galbay SSO.'
-            : 'Failed to redirect to Galbay SSO.'
+            ? 'Gagal mengarahkan ke Akun VZ.'
+            : 'Failed to redirect to VZ Account.'
       );
       setLoading(null);
     }
   };
 
-  const handleAuth0Login = async () => {
-    await runRedirectFlow('login', onLoginWithAuth0);
+  const handleVzLogin = async () => {
+    await runRedirectFlow('login', onLoginWithVzAccounts);
   };
 
-  const handleAuth0Signup = async () => {
-    await runRedirectFlow('signup', onSignupWithAuth0);
+  const handleVzSignup = async () => {
+    await runRedirectFlow('signup', onSignupWithVzAccounts);
   };
 
   const handlePreviewSignIn = async () => {
@@ -156,7 +161,7 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                 id="sso-modal-title"
                 className="font-display font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100 truncate"
               >
-                Galbay SSO · {auth0Config.domain}
+                {isId ? 'Akun VZ' : 'VZ Account'} · {accountsConfig.domain}
               </h2>
             </div>
           </div>
@@ -188,13 +193,19 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
             <div className="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 p-3.5 space-y-1.5">
               <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-medium text-sm">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{isId ? 'Sesi Galbay SSO Aktif' : 'Galbay SSO Session Active'}</span>
+                <span>{isId ? 'Sesi Akun VZ Aktif' : 'VZ Account Session Active'}</span>
               </div>
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 pt-0.5">
                 {authUser.name}
               </p>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-300 font-mono tabular-nums">
                 <span className="break-all">{authUser.email}</span>
+                {authUser.vzMail && authUser.vzMail !== authUser.email ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="break-all">{authUser.vzMail}</span>
+                  </>
+                ) : null}
                 <span aria-hidden="true">·</span>
                 <span>
                   {authUser.isAdmin
@@ -202,8 +213,8 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                       ? 'Operator Ekosistem'
                       : 'Ecosystem Operator'
                     : isId
-                      ? 'Anggota Galbay SSO'
-                      : 'Galbay SSO Member'}
+                      ? 'Anggota Akun VZ'
+                      : 'VZ Account Member'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="text-emerald-700 dark:text-emerald-400 font-medium">
@@ -214,24 +225,33 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
           ) : (
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
               {isId
-                ? 'Konversi lokal tetap gratis tanpa wajib masuk. Masuk Galbay SSO untuk kuota unggah 4× lebih besar, antrean prioritas, dan sinkronisasi riwayat lintas ekosistem vz.gay.'
-                : 'Local browser conversions stay free with no login required. Sign in with Galbay SSO for 4× upload quotas, priority queues, and synced history across vz.gay.'}
+                ? 'Konversi lokal tetap gratis tanpa wajib masuk. Masuk dengan Akun VZ untuk kuota unggah 4× lebih besar, antrean prioritas, dan sinkronisasi riwayat lintas ekosistem vz.gay.'
+                : 'Local browser conversions stay free with no login required. Sign in with your VZ Account for 4× upload quotas, priority queues, and synced history across vz.gay.'}
             </p>
           )}
 
           {/* Primary Actions placed prominently above the fold on mobile & PWA */}
           {authUser.isAuthenticated ? (
             <div className="flex flex-col sm:flex-row gap-2">
+              <a
+                href={myAccountUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full sm:flex-1 inline-flex items-center justify-center gap-2 h-11 sm:h-10 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-medium transition-colors whitespace-nowrap"
+              >
+                <span>{isId ? 'Kelola Profil di myaccount.vz.gay' : 'Manage Profile at myaccount.vz.gay'}</span>
+                <ExternalLink className="w-4 h-4 shrink-0" />
+              </a>
               <button
                 type="button"
                 onClick={() => {
                   onSignOut();
                   onClose();
                 }}
-                className="w-full sm:flex-1 inline-flex items-center justify-center gap-2 h-11 sm:h-10 px-4 rounded-lg border border-slate-200 dark:border-[#2A303E] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] cursor-pointer whitespace-nowrap"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-11 sm:h-10 px-4 rounded-lg border border-slate-200 dark:border-[#2A303E] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] cursor-pointer whitespace-nowrap"
               >
                 <LogOut className="w-4 h-4" />
-                <span>{isId ? 'Keluar dari Galbay SSO' : 'Sign Out from Galbay SSO'}</span>
+                <span>{isId ? 'Keluar' : 'Sign Out'}</span>
               </button>
             </div>
           ) : (
@@ -240,7 +260,7 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                 <button
                   type="button"
                   disabled={loading !== null}
-                  onClick={handleAuth0Login}
+                  onClick={handleVzLogin}
                   className="w-full sm:flex-1 inline-flex items-center justify-center gap-2 h-11 sm:h-10 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-medium transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
                 >
                   <LogIn className="w-4 h-4" />
@@ -250,15 +270,15 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                         ? 'Mengarahkan...'
                         : 'Redirecting...'
                       : isId
-                        ? 'Masuk dengan Galbay SSO'
-                        : 'Log In with Galbay SSO'}
+                        ? 'Masuk dengan Akun VZ'
+                        : 'Log In with VZ Account'}
                   </span>
                 </button>
 
                 <button
                   type="button"
                   disabled={loading !== null}
-                  onClick={handleAuth0Signup}
+                  onClick={handleVzSignup}
                   className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-11 sm:h-10 px-4 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#161A22] hover:bg-slate-50 dark:hover:bg-[#1C212B] text-slate-800 dark:text-slate-100 text-sm font-medium transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
                 >
                   <UserPlus className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
@@ -281,8 +301,8 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
                           ? 'Memverifikasi...'
                           : 'Verifying...'
                         : isId
-                          ? 'Pratinjau Anggota SSO (Lokal)'
-                          : 'Member SSO Preview (Local)'}
+                          ? 'Pratinjau Anggota Akun VZ (Lokal)'
+                          : 'VZ Account Member Preview (Local)'}
                     </span>
                   </button>
 
@@ -312,19 +332,30 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
 
           {/* Compact benefits box */}
           <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1218] p-3.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                {isId ? 'Keuntungan Akun Galbay SSO' : 'Galbay SSO Account Benefits'}
+                {isId ? 'Keuntungan Akun VZ' : 'VZ Account Benefits'}
               </span>
-              <a
-                href={portalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-[11px] font-mono text-[#2563EB] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
-              >
-                <span>{auth0Config.domain}</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
+              <div className="flex items-center gap-3">
+                <a
+                  href={myAccountUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-mono text-[#2563EB] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  <span>myaccount.vz.gay</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <a
+                  href={portalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 hover:text-[#2563EB] dark:hover:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  <span>{accountsConfig.domain}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
             </div>
             <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed list-disc pl-4">
               <li className="tabular-nums">
@@ -339,8 +370,8 @@ export const AuthSsoModal: React.FC<AuthSsoModalProps> = ({
               </li>
               <li>
                 {isId
-                  ? 'Sinkronisasi riwayat konversi dan tautan berbagi lintas ekosistem vz.gay.'
-                  : 'Synced conversion history and temporary share links across vz.gay.'}
+                  ? 'Sinkronisasi riwayat konversi, tautan berbagi, dan ringkasan aktivitas di myaccount.vz.gay.'
+                  : 'Synced conversion history, share links, and activity summary in myaccount.vz.gay.'}
               </li>
             </ul>
           </div>

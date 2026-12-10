@@ -209,10 +209,10 @@ export function validateFileAgainstQuota(
   if (fileBytes > maxAllowedBytes) {
     const actualMb = (fileBytes / (1024 * 1024)).toFixed(1);
     const upgradeHintId = !isAuthenticated
-      ? ` Masuk dengan Galbay SSO untuk menaikkan batas tier ini ${policy.guestDivisor}× menjadi ${ssoUpgradeMaxMb} MB.`
+      ? ` Masuk dengan Akun VZ untuk menaikkan batas tier ini ${policy.guestDivisor}× menjadi ${ssoUpgradeMaxMb} MB.`
       : '';
     const upgradeHintEn = !isAuthenticated
-      ? ` Sign in with Galbay SSO to raise this tier limit ${policy.guestDivisor}× to ${ssoUpgradeMaxMb} MB.`
+      ? ` Sign in with VZ Account to raise this tier limit ${policy.guestDivisor}× to ${ssoUpgradeMaxMb} MB.`
       : '';
     return {
       allowed: false,

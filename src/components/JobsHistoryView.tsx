@@ -1,9 +1,22 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Flame, RefreshCw, Search, Share2, ShieldCheck, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Clock,
+  Download,
+  Flame,
+  Loader2,
+  RefreshCw,
+  Search,
+  Share2,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import { COPY } from '../data/i18n';
 import type { Language, QueueStatusResponse, ServerConversionJob } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
 import { formatEtaLabel } from '../utils/containerPoolScheduler';
+import { formatRemainingCountdown, isShareExpired } from '../utils/shareLinkConfig';
+import { inferJobRetentionPolicy } from '../utils/retentionPolicy';
 import { CloudPoolCapacityPanel } from './CloudPoolCapacityPanel';
 
 interface JobsHistoryViewProps {
@@ -12,7 +25,7 @@ interface JobsHistoryViewProps {
   queueStatus: QueueStatusResponse | null;
   loading: boolean;
   onRefresh: () => Promise<void>;
-  onDeleteJob: (id: string) => Promise<void>;
+  onDeleteJob: (id: string, mode?: 'full' | 'files_only') => Promise<void>;
   onShareJob: (jobId: string) => Promise<void>;
   onDownloadJob?: (job: ServerConversionJob) => Promise<void>;
 }
@@ -31,6 +44,15 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchText, setSearchText] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null);
+  const [purgingId, setPurgingId] = useState<string | null>(null);
+  const [purgeBanner, setPurgeBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const filtered = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -56,20 +78,38 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
     failed: 'text-red-600 dark:text-red-400',
   };
 
+  const handleConfirmPurgeNow = async (job: ServerConversionJob) => {
+    setPurgingId(job.id);
+    setConfirmPurgeId(null);
+    try {
+      await onDeleteJob(job.id, 'full');
+      setPurgeBanner(
+        lang === 'id'
+          ? `Berkas "${job.inputFileName}" & tautan berbaginya telah dihapus permanen dari server.`
+          : `File "${job.inputFileName}" and its share links were permanently deleted from the server.`
+      );
+      window.setTimeout(() => setPurgeBanner(null), 5000);
+    } finally {
+      setPurgingId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div className="space-y-1">
           <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
-            REST API v1 · Retensi Berkas Server Maksimal 3 Jam
+            {lang === 'id'
+              ? 'Retensi Dinamis · 1 Jam (Berkas Ringan) · 3 Jam (Media/Arsip Besar) · Hapus Permanen Kapan Saja'
+              : 'Tiered Retention · 1h (Lightweight Files) · 3h (Media/Large Archives) · Instant Permanent Delete'}
           </p>
           <h1 className="font-display font-bold text-2xl text-slate-900 dark:text-slate-100">
             {t.navItems.jobs}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             {lang === 'id'
-              ? 'Pantau riwayat konversi lokal dan status antrean job dari aplikasi web maupun REST API v1.'
-              : 'Track local conversion records and cloud job statuses from the web app and REST API v1.'}
+              ? 'Pantau riwayat konversi, sisa masa simpan berkas, dan hapus berkas permanen seketika setelah diunduh demi privasi maksimal.'
+              : 'Track conversion history, remaining file retention timers, and permanently delete files immediately after download.'}
           </p>
         </div>
 
@@ -83,6 +123,16 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
           <span>{lang === 'id' ? 'Muat Ulang' : 'Refresh'}</span>
         </button>
       </div>
+
+      {purgeBanner ? (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 flex items-center gap-2.5 text-xs text-emerald-800 dark:text-emerald-300"
+        >
+          <Check className="w-4 h-4 shrink-0" />
+          <span>{purgeBanner}</span>
+        </div>
+      ) : null}
 
       {/* Live 4-Pool Container Capacity Panel */}
       <CloudPoolCapacityPanel lang={lang} queueStatus={queueStatus} />
@@ -137,142 +187,229 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1218] text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                <th className="py-3 px-4">Berkas & Job ID</th>
-                <th className="py-3 px-4">Konversi</th>
-                <th className="py-3 px-4">Sumber</th>
-                <th className="py-3 px-4">Jalur Tier</th>
-                <th className="py-3 px-4 text-right">Ukuran / Durasi</th>
+                <th className="py-3 px-4">{lang === 'id' ? 'Berkas & Job ID' : 'File & Job ID'}</th>
+                <th className="py-3 px-4">{lang === 'id' ? 'Konversi' : 'Conversion'}</th>
+                <th className="py-3 px-4">{lang === 'id' ? 'Retensi Server' : 'Retention'}</th>
+                <th className="py-3 px-4 text-right">{lang === 'id' ? 'Ukuran / Durasi' : 'Size / Time'}</th>
                 <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Aksi</th>
+                <th className="py-3 px-4 text-right">{lang === 'id' ? 'Unduh & Hapus Permanen' : 'Download & Delete'}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-[#232732]">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
+                  <td colSpan={6} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
                     {lang === 'id'
                       ? 'Belum ada catatan job yang sesuai dengan filter.'
                       : 'No job records match the active filter.'}
                   </td>
                 </tr>
               ) : (
-                filtered.map((job) => (
-                  <tr key={job.id} className="hover:bg-slate-50/70 dark:hover:bg-[#171B23] transition-colors">
-                    <td className="py-3 px-4 max-w-[260px]">
-                      <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {job.inputFileName}
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {job.id} {job.actorEmail ? `· ${job.actorEmail}` : '· publik'}
-                      </div>
-                      {job.notes ? (
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5" title={job.notes}>
-                          {job.notes}
+                filtered.map((job) => {
+                  const retention = inferJobRetentionPolicy(job);
+                  const isLocalOnly = job.executionTier === 'browser_edge' && !job.r2OutputKey && !job.r2InputKey;
+                  const expired = job.expiresAt ? isShareExpired(job.expiresAt, nowMs) : false;
+                  const hasActiveServerFile = !isLocalOnly && !expired && Boolean(job.r2OutputKey || job.r2InputKey || job.executionTier !== 'browser_edge');
+                  const countdown = job.expiresAt ? formatRemainingCountdown(job.expiresAt, lang, nowMs) : null;
+                  const isConfirming = confirmPurgeId === job.id;
+                  const isPurging = purgingId === job.id;
+
+                  return (
+                    <tr key={job.id} className="hover:bg-slate-50/70 dark:hover:bg-[#171B23] transition-colors">
+                      <td className="py-3 px-4 max-w-[260px]">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {job.inputFileName}
                         </div>
-                      ) : null}
-                    </td>
-                    <td className="py-3 px-4 font-mono uppercase whitespace-nowrap text-slate-800 dark:text-slate-200 font-semibold">
-                      .{job.sourceFormat} → .{job.targetFormat}
-                      {job.ocrEnabled ? (
-                        <span className="ml-1.5 text-[10px] font-medium normal-case text-[#2563EB] dark:text-blue-400">
-                          · OCR ({job.ocrLanguage || 'ind+eng'})
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="py-3 px-4 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
-                      {job.sourceApp}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap text-slate-600 dark:text-slate-300">
-                      {t.tiers[job.executionTier]}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
-                      <div>
-                        {formatBytes(job.inputBytes)} → {job.outputBytes !== null ? formatBytes(job.outputBytes) : '—'}
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        {job.durationMs !== null ? `${job.durationMs} ms` : 'async'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      {(() => {
-                        const live = queueStatus?.jobs[job.id];
-                        const isPriority =
-                          live?.priorityTier === 'sso_priority' || job.priorityTier === 'sso_priority';
-                        return (
+                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {job.id} · {job.sourceApp} {job.actorEmail ? `· ${job.actorEmail}` : '· publik'}
+                        </div>
+                        {job.notes ? (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5" title={job.notes}>
+                            {job.notes}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="py-3 px-4 font-mono uppercase whitespace-nowrap text-slate-800 dark:text-slate-200 font-semibold">
+                        <div>
+                          .{job.sourceFormat} → .{job.targetFormat}
+                        </div>
+                        <div className="text-[10px] font-sans font-normal normal-case text-slate-500 dark:text-slate-400 mt-0.5">
+                          {t.tiers[job.executionTier]}
+                          {job.ocrEnabled ? ` · OCR (${job.ocrLanguage || 'ind+eng'})` : ''}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {isLocalOnly ? (
                           <div className="space-y-0.5">
-                            <div className="flex items-center gap-1.5">
-                              <span className={`font-mono font-semibold uppercase text-[11px] ${statusTone[job.status]}`}>
-                                {job.status}
-                              </span>
-                              {isPriority && (job.status === 'queued' || job.status === 'processing') ? (
-                                <span
-                                  className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400"
-                                  title={lang === 'id' ? 'Jalur Prioritas Galbay SSO' : 'Galbay SSO Priority Lane'}
-                                >
-                                  <ShieldCheck className="w-3 h-3 shrink-0" />
-                                  <span>SSO</span>
-                                </span>
-                              ) : null}
+                            <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                              {lang === 'id' ? '0 B di server' : '0 B on server'}
+                            </span>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {lang === 'id' ? 'Lokal browser' : 'Browser local'}
                             </div>
-                            {live && live.status === 'queued' && live.queuePosition !== null ? (
-                              <div className="font-mono tabular-nums text-[10px] text-amber-700 dark:text-amber-400">
-                                #{live.queuePosition}/{Math.max(1, live.totalWaitingInPool)} · {formatEtaLabel(live.etaSeconds, lang)}
-                              </div>
-                            ) : live && live.status === 'processing' && live.assignedSlot !== null ? (
-                              <div className="inline-flex items-center gap-1 font-mono tabular-nums text-[10px] text-[#2563EB] dark:text-blue-400">
-                                <span>Slot #{live.assignedSlot}/{live.maxSlots}</span>
-                                {live.usedWarmSlot ? (
-                                  <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-400">
-                                    <Flame className="w-2.5 h-2.5 shrink-0" />
-                                    <span>Warm</span>
-                                  </span>
-                                ) : null}
-                              </div>
-                            ) : job.assignedSlot ? (
-                              <div className="font-mono tabular-nums text-[10px] text-slate-400">
-                                Slot #{job.assignedSlot}
+                          </div>
+                        ) : expired || (!job.r2OutputKey && !job.r2InputKey && job.status === 'completed') ? (
+                          <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                            {lang === 'id' ? 'Terhapus dari server' : 'Purged from server'}
+                          </span>
+                        ) : (
+                          <div className="space-y-0.5">
+                            <div className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                              <Clock className="w-3 h-3 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                              <span>
+                                {lang === 'id' ? `Auto-hapus ${retention.shortLabelId}` : `Auto-delete ${retention.shortLabelEn}`}
+                              </span>
+                            </div>
+                            {countdown && !countdown.expired ? (
+                              <div className="font-mono tabular-nums text-[10px] text-slate-500 dark:text-slate-400">
+                                {lang === 'id' ? 'Sisa' : 'Left'} {countdown.text}
                               </div>
                             ) : null}
                           </div>
-                        );
-                      })()}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center justify-end gap-1">
-                        {job.status === 'completed' && job.executionTier !== 'browser_edge' && onDownloadJob ? (
-                          <button
-                            type="button"
-                            onClick={() => onDownloadJob(job)}
-                            aria-label={`Unduh hasil ${job.id}`}
-                            title={lang === 'id' ? 'Unduh hasil konversi (retensi 3 jam)' : 'Download converted file (3h retention)'}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:text-emerald-400 dark:hover:bg-emerald-500/10 cursor-pointer"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </button>
-                        ) : null}
-                        {job.status === 'completed' && (job.r2OutputKey || job.executionTier !== 'browser_edge') ? (
-                          <button
-                            type="button"
-                            onClick={() => onShareJob(job.id)}
-                            aria-label={`Bagikan tautan ${job.id}`}
-                            title={lang === 'id' ? 'Bagikan tautan sementara (3 jam)' : 'Share temporary link (3 hours)'}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#2563EB] hover:bg-blue-50 dark:hover:text-blue-400 dark:hover:bg-blue-500/10 cursor-pointer"
-                          >
-                            <Share2 className="w-3.5 h-3.5" />
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() => onDeleteJob(job.id)}
-                          aria-label={`Hapus catatan ${job.id}`}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
+                        <div>
+                          {formatBytes(job.inputBytes)} → {job.outputBytes !== null ? formatBytes(job.outputBytes) : '—'}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {job.durationMs !== null ? `${job.durationMs} ms` : 'async'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {(() => {
+                          const live = queueStatus?.jobs[job.id];
+                          const isPriority =
+                            live?.priorityTier === 'sso_priority' || job.priorityTier === 'sso_priority';
+                          return (
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-1.5">
+                                <span className={`font-mono font-semibold uppercase text-[11px] ${statusTone[job.status]}`}>
+                                  {job.status}
+                                </span>
+                                {isPriority && (job.status === 'queued' || job.status === 'processing') ? (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400"
+                                    title={lang === 'id' ? 'Jalur Prioritas Akun VZ' : 'VZ Account Priority Lane'}
+                                  >
+                                    <ShieldCheck className="w-3 h-3 shrink-0" />
+                                    <span>VZ</span>
+                                  </span>
+                                ) : null}
+                              </div>
+                              {live && live.status === 'queued' && live.queuePosition !== null ? (
+                                <div className="font-mono tabular-nums text-[10px] text-amber-700 dark:text-amber-400">
+                                  #{live.queuePosition}/{Math.max(1, live.totalWaitingInPool)} · {formatEtaLabel(live.etaSeconds, lang)}
+                                </div>
+                              ) : live && live.status === 'processing' && live.assignedSlot !== null ? (
+                                <div className="inline-flex items-center gap-1 font-mono tabular-nums text-[10px] text-[#2563EB] dark:text-blue-400">
+                                  <span>Slot #{live.assignedSlot}/{live.maxSlots}</span>
+                                  {live.usedWarmSlot ? (
+                                    <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-400">
+                                      <Flame className="w-2.5 h-2.5 shrink-0" />
+                                      <span>Warm</span>
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ) : job.assignedSlot ? (
+                                <div className="font-mono tabular-nums text-[10px] text-slate-400">
+                                  Slot #{job.assignedSlot}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {job.status === 'completed' && hasActiveServerFile && onDownloadJob ? (
+                            <button
+                              type="button"
+                              onClick={() => onDownloadJob(job)}
+                              aria-label={`Unduh hasil ${job.id}`}
+                              title={
+                                lang === 'id'
+                                  ? `Unduh hasil konversi (retensi ${retention.shortLabelId})`
+                                  : `Download converted file (${retention.shortLabelEn} retention)`
+                              }
+                              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium transition-colors cursor-pointer"
+                            >
+                              <Download className="w-3 h-3 shrink-0" />
+                              <span>{lang === 'id' ? 'Unduh' : 'Download'}</span>
+                            </button>
+                          ) : null}
+
+                          {job.status === 'completed' && hasActiveServerFile ? (
+                            <button
+                              type="button"
+                              onClick={() => onShareJob(job.id)}
+                              aria-label={`Bagikan tautan ${job.id}`}
+                              title={
+                                lang === 'id'
+                                  ? `Bagikan tautan sementara (${retention.shortLabelId})`
+                                  : `Share temporary link (${retention.shortLabelEn})`
+                              }
+                              className="p-1.5 rounded-md border border-slate-200 dark:border-[#2A303E] text-slate-500 dark:text-slate-300 hover:text-[#2563EB] hover:border-blue-300 dark:hover:text-blue-400 cursor-pointer"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                            </button>
+                          ) : null}
+
+                          {isConfirming ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isPurging}
+                                onClick={() => handleConfirmPurgeNow(job)}
+                                data-testid={`confirm-purge-job-${job.id}`}
+                                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                              >
+                                {isPurging ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3 h-3" />
+                                )}
+                                <span>{lang === 'id' ? 'Ya, Hapus Permanen' : 'Confirm Delete'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmPurgeId(null)}
+                                className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2A303E] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2430] cursor-pointer"
+                              >
+                                {lang === 'id' ? 'Batal' : 'Cancel'}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isPurging}
+                              onClick={() => setConfirmPurgeId(job.id)}
+                              data-testid={`purge-job-${job.id}`}
+                              aria-label={
+                                lang === 'id'
+                                  ? `Hapus permanen berkas ${job.id}`
+                                  : `Permanently delete file ${job.id}`
+                              }
+                              title={
+                                lang === 'id'
+                                  ? 'Hapus permanen berkas dari server & cabut tautan berbagi sekarang juga'
+                                  : 'Permanently delete file from server & revoke share links immediately'
+                              }
+                              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60"
+                            >
+                              {isPurging ? (
+                                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              ) : (
+                                <Trash2 className="w-3 h-3 shrink-0" />
+                              )}
+                              <span>{lang === 'id' ? 'Hapus Permanen' : 'Delete Now'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

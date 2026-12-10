@@ -10,7 +10,7 @@ import {
   resolveAdaptiveUploadProfile,
 } from './r2MultipartAndStream';
 import { canExecutePairLocallyInBrowser } from './browserMediaEngine';
-import { shouldAutoOpenAuthModal } from './auth0Client';
+import { shouldAutoOpenAuthModal } from './vzAccountsClient';
 import {
   buildSafeFfmpegArgs,
   convertLengthToPdfPoints,

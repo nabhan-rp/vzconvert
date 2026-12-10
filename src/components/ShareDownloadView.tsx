@@ -14,6 +14,7 @@ import {
 import type { Language, ShareLinkRecord } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
 import { formatRemainingCountdown } from '../utils/shareLinkConfig';
+import { formatRetentionDurationLabel } from '../utils/retentionPolicy';
 
 interface ShareDownloadViewProps {
   token: string;
@@ -50,8 +51,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
           setNotFoundError(
             data.error ||
               (lang === 'id'
-                ? 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.'
-                : 'This share link has expired (3-hour retention limit) or the file has been deleted.')
+                ? 'Tautan berbagi telah kedaluwarsa (melewati batas retensi 1–3 jam) atau sudah dihapus permanen oleh pengirim.'
+                : 'This share link has expired (1–3 hour retention limit) or was permanently deleted by the sender.')
           );
           return;
         }
@@ -154,8 +155,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-md mx-auto">
               {notFoundError ||
                 (lang === 'id'
-                  ? 'Demi menjaga privasi, berkas sementara di VZ Convert otomatis dihapus permanen dari Cloudflare R2 setelah 3 jam (atau saat dicabut pengirim).'
-                  : 'For your privacy, temporary files on VZ Convert are permanently deleted from Cloudflare R2 after 3 hours (or when revoked by the sender).')}
+                  ? 'Demi menjaga privasi, berkas sementara di VZ Convert otomatis dihapus permanen dari penyimpanan server setelah 1 jam (berkas ringan) atau 3 jam (media/arsip besar), atau lebih cepat saat dihapus pengirim.'
+                  : 'For your privacy, temporary files on VZ Convert are permanently deleted from temporary storage after 1 hour (lightweight files) or 3 hours (large media/archives), or immediately when deleted by the sender.')}
             </p>
           </div>
 
@@ -191,8 +192,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
           <div className="space-y-2">
             <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
               {lang === 'id'
-                ? 'Tautan Unduhan Sementara · Retensi Otomatis 3 Jam'
-                : 'Temporary Download Link · Automatic 3-Hour Retention'}
+                ? `Tautan Unduhan Sementara · Retensi Otomatis ${formatRetentionDurationLabel(share.retentionSeconds, 'id')}`
+                : `Temporary Download Link · Automatic ${formatRetentionDurationLabel(share.retentionSeconds, 'en')} Retention`}
             </p>
             <h1 className="font-display font-bold text-xl sm:text-2xl text-slate-900 dark:text-slate-100 break-all">
               {share.fileName}
@@ -238,17 +239,17 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
                 className="inline-flex items-center gap-2 h-10 px-4 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:bg-slate-50 dark:hover:bg-[#1E2430] text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
               >
                 <Globe className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
-                <span>{lang === 'id' ? 'Unduh Langsung via CDN R2' : 'Direct R2 CDN Download'}</span>
+                <span>{lang === 'id' ? 'Unduh Langsung via CDN' : 'Direct CDN Download'}</span>
               </a>
             ) : null}
           </div>
 
-          {/* Direct R2 CDN Reference + QR Code */}
+          {/* Direct CDN Reference + QR Code */}
           <div className="pt-5 border-t border-slate-200 dark:border-[#232732] flex flex-col sm:flex-row sm:items-center justify-between gap-5">
             <div className="flex-1 min-w-0 space-y-2.5">
               <div className="space-y-1">
                 <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  {lang === 'id' ? 'Tautan Edge CDN R2 (Zero-Egress)' : 'Edge R2 CDN Direct URL (Zero-Egress)'}
+                  {lang === 'id' ? 'Tautan Unduhan Langsung CDN' : 'Direct Edge CDN URL'}
                 </p>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 min-w-0 block truncate px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0F1218] font-mono text-[11px] text-slate-700 dark:text-slate-300">
@@ -266,8 +267,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
                 {isLocalDevHost ? (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'id'
-                      ? `Mode pratinjau lokal memakai tombol "Unduh Berkas Sekarang". Tautan ${share.cdnDomain} aktif otomatis saat dideploy ke Cloudflare Workers + R2.`
-                      : `Local preview uses the "Download File Now" button. ${share.cdnDomain} resolves automatically once deployed to Cloudflare Workers + R2.`}
+                      ? `Mode pratinjau lokal memakai tombol "Unduh Berkas Sekarang". Tautan ${share.cdnDomain} aktif otomatis di server produksi.`
+                      : `Local preview uses the "Download File Now" button. ${share.cdnDomain} resolves automatically in production.`}
                   </p>
                 ) : null}
               </div>
@@ -282,8 +283,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span>
                   {lang === 'id'
-                    ? 'Otomatis lenyap & menampilkan 404 setelah 3 jam sejak dibuat.'
-                    : 'Automatically expires & returns HTTP 404 after 3 hours.'}
+                    ? `Otomatis lenyap & menampilkan 404 setelah ${formatRetentionDurationLabel(share.retentionSeconds, 'id')} sejak dibuat (atau lebih cepat jika dihapus pengirim).`
+                    : `Automatically expires & returns HTTP 404 after ${formatRetentionDurationLabel(share.retentionSeconds, 'en')} (or immediately if deleted by sender).`}
                 </span>
               </div>
             </div>

@@ -32,20 +32,25 @@ import {
   ContainerPoolCoordinator,
   resolvePoolKeyForJob,
 } from './src/utils/containerPoolScheduler';
+import type { AuthSessionUser } from './src/types/converter';
 import {
   buildContentSecurityPolicyHeader,
+  buildInternalUserSummaryPayload,
   buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
+  DEFAULT_VZ_ACCOUNTS_ISSUER,
+  doesDualIdentityOwnRecord,
   evictSessionCacheByBearer,
   isAllowedVzOrigin,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
   verifyAdminAccess,
-  verifyGalbayBearerToken,
   verifyHmacSha256Hex,
   verifyMutationCsrfGuard,
-} from './src/utils/auth0Verify';
+  verifyVzAccountsBearerToken,
+  type AuthVerifyOptions,
+} from './src/utils/vzAuthVerify';
 import { APP_VERSION } from './src/data/i18n';
 import {
   buildHumansTxt,
@@ -71,6 +76,10 @@ import {
   normalizeR2CdnBaseUrl,
   sanitizeShareFileName,
 } from './src/utils/shareLinkConfig';
+import {
+  formatRetentionDurationLabel,
+  resolveDynamicRetentionPolicy,
+} from './src/utils/retentionPolicy';
 import {
   buildFfmpegRoutingSnapshot,
   createInitialRouterState,
@@ -151,9 +160,10 @@ function pumpDevPool(poolKey: ContainerPoolKey) {
     }
 
     const startedAt = Date.now();
+    const jobRetentionLabel = formatRetentionDurationLabel(job.retentionSeconds ?? TEMP_RETENTION_SECONDS, 'id');
     job.status = 'processing';
     job.assignedSlot = lease.slotIndex;
-    job.notes = `Diproses di ${lease.poolName} (${lease.usedWarmSlot ? 'Warm Reuse · 0s cold-start' : 'Slot baru aktif'}) · Auto-hapus server 3 jam`;
+    job.notes = `Diproses di ${lease.poolName} (${lease.usedWarmSlot ? 'Warm Reuse · 0s cold-start' : 'Slot baru aktif'}) · Auto-hapus server ${jobRetentionLabel}`;
     job.updatedAt = new Date().toISOString();
 
     const simDurationMs = poolKey === 'media' || poolKey === 'niche' ? 4200 : 2800;
@@ -168,7 +178,7 @@ function pumpDevPool(poolKey: ContainerPoolKey) {
       if (job.status === 'processing') {
         job.status = 'offloaded';
         job.durationMs = elapsed;
-        job.notes = `Dijadwalkan & selesai di ${lease.poolName}${lease.usedWarmSlot ? ' (Warm Reuse)' : ''} · Mode preview lokal (di produksi Cloudflare Containers menyimpan hasil ke R2 3 jam).`;
+        job.notes = `Dijadwalkan & selesai di ${lease.poolName}${lease.usedWarmSlot ? ' (Warm Reuse)' : ''} · Mode preview lokal (auto-hapus server ${jobRetentionLabel}).`;
         job.updatedAt = new Date().toISOString();
         devHybridQuotaGuard.recordJobUsage({
           poolKey,
@@ -242,17 +252,38 @@ function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
   };
 }
 
+function resolveServerAuthOptions(): AuthVerifyOptions {
+  return {
+    accountsIssuer: process.env.VZ_ACCOUNTS_ISSUER || process.env.AUTH0_DOMAIN || DEFAULT_VZ_ACCOUNTS_ISSUER,
+    expectedAudience: process.env.VZ_OIDC_CLIENT_ID || process.env.AUTH0_AUDIENCE || undefined,
+    adminEmails: getAdminEmailsConfig(),
+    allowLocalDevFallback: !IS_PROD,
+  };
+}
+
+function redactGuestJobDual(job: ServerConversionJob): ServerConversionJob {
+  return {
+    ...redactGuestJob(job),
+    actorSub: null,
+    actorLegacySub: null,
+  };
+}
+
 function canActorAccessJob(
   job: ServerConversionJob,
-  actorEmail: string | null,
-  isAuthenticated: boolean,
+  session: Pick<AuthSessionUser, 'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'vzMail'>,
   isAdmin: boolean
 ): boolean {
   if (isAdmin) return true;
-  if (isAuthenticated && actorEmail) {
-    return Boolean(job.actorEmail && job.actorEmail.toLowerCase() === actorEmail.toLowerCase());
+  if (session.isAuthenticated) {
+    return doesDualIdentityOwnRecord(job, {
+      sub: session.sub,
+      legacyAuth0Sub: session.legacyAuth0Sub,
+      primaryEmail: session.email,
+      vzMail: session.vzMail,
+    });
   }
-  return job.actorEmail === null && job.sourceApp === 'portal';
+  return job.actorEmail === null && !job.actorSub && job.sourceApp === 'portal';
 }
 
 // In-memory job store mirroring D1 `conversion_jobs` table during local/preview runtime
@@ -545,8 +576,9 @@ function buildCapabilities(): SystemCapabilitiesResponse {
       serviceBindings: ['ConverterRPC (desk.vz.gay)', 'VZ_CONVERT_SERVICE (builder.vz.gay)', 'REST v1 (work.vz.gay)'],
     },
     r2CdnDomain: new URL(normalizeR2CdnBaseUrl(process.env.R2_CDN_URL)).hostname,
-    auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-    auth0Configured: Boolean(process.env.AUTH0_CLIENT_ID),
+    accountsIssuer: process.env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER,
+    oidcClientId: process.env.VZ_OIDC_CLIENT_ID || 'vzconvert',
+    oidcConfigured: true,
   };
 }
 
@@ -677,24 +709,66 @@ async function startServer() {
     res.json(buildCapabilities());
   });
 
-  // ── Galbay SSO Session Check & Session Cache Eviction on Logout ────────
+  // ── Strictly Read-Only Internal Endpoint for vzdashboard (myaccount.vz.gay) Service Binding ──
+  app.get('/internal/v1/user-summary', async (req, res) => {
+    const expectedSecret = (process.env.INTERNAL_RPC_SECRET || '').trim();
+    if (!expectedSecret) {
+      res.status(503).json({ ok: false, error: 'INTERNAL_RPC_NOT_CONFIGURED' });
+      return;
+    }
+    const providedSecret = String(req.headers['x-vz-internal-secret'] || '').trim();
+    if (!providedSecret || !(await timingSafeStringEqual(expectedSecret, providedSecret))) {
+      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      return;
+    }
+
+    const identity = {
+      sub: typeof req.headers['x-vz-user-sub'] === 'string' ? req.headers['x-vz-user-sub'] : null,
+      legacyAuth0Sub:
+        typeof req.headers['x-vz-legacy-sub'] === 'string' ? req.headers['x-vz-legacy-sub'] : null,
+      primaryEmail:
+        typeof req.headers['x-vz-user-email'] === 'string' ? req.headers['x-vz-user-email'] : null,
+      vzMail:
+        typeof req.headers['x-vz-mail'] === 'string'
+          ? req.headers['x-vz-mail']
+          : typeof req.headers['x-vz-user-vzmail'] === 'string'
+            ? req.headers['x-vz-user-vzmail']
+            : null,
+    };
+
+    // Strictly read-only filter over in-memory jobsStore (zero mutation!)
+    const matched = jobsStore.filter((job) => doesDualIdentityOwnRecord(job, identity));
+    const lastActivityAt =
+      matched.reduce<string | null>((latest, job) => {
+        if (!latest || job.createdAt > latest) return job.createdAt;
+        return latest;
+      }, null);
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json(
+      buildInternalUserSummaryPayload({
+        conversionCount: matched.length,
+        presetCount: 0,
+        lastActivityAt,
+      })
+    );
+  });
+
+  // ── Akun VZ Session Check & Session Cache Eviction on Logout ──────────
   app.get('/api/auth/session', async (req, res) => {
     const ip = req.ip || 'local';
     if (!checkRateLimit(`auth_session:${ip}`, 90, 60_000)) {
       res.status(429).json({ error: 'Terlalu banyak permintaan verifikasi sesi. Silakan tunggu sebentar.' });
       return;
     }
-    const user = await verifyGalbayBearerToken(req.headers.authorization, {
-      auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-      auth0Audience: process.env.AUTH0_AUDIENCE,
-      adminEmails: getAdminEmailsConfig(),
-      allowLocalDevFallback: !IS_PROD,
-    });
+    const user = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    const issuer = process.env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER;
     res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       ...user,
-      auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-      ssoLoginUrl: `https://${process.env.AUTH0_DOMAIN || 'accounts.vz.gay'}/authorize`,
+      accountsIssuer: issuer,
+      oidcClientId: process.env.VZ_OIDC_CLIENT_ID || 'vzconvert',
+      ssoLoginUrl: `${issuer}/oauth/authorize`,
     });
   });
 
@@ -711,17 +785,12 @@ async function startServer() {
       adminSecretHeader:
         typeof req.headers['x-vz-admin-secret'] === 'string' ? req.headers['x-vz-admin-secret'] : null,
       expectedEcosystemSecret: process.env.VZ_ECOSYSTEM_SHARED_SECRET,
-      authOptions: {
-        auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: process.env.AUTH0_AUDIENCE,
-        adminEmails: getAdminEmailsConfig(),
-        allowLocalDevFallback: !IS_PROD,
-      },
+      authOptions: resolveServerAuthOptions(),
     });
     if (!check.authorized) {
       res.status(403).json({
         error:
-          'Akses ditolak (403). Pengaturan routing FFmpeg hanya dapat diakses oleh Operator Admin di allowlist ADMIN_EMAILS atau header X-VZ-Admin-Secret (akun Galbay SSO publik bukan admin).',
+          'Akses ditolak (403). Pengaturan routing FFmpeg hanya dapat diakses oleh Operator Admin di allowlist ADMIN_EMAILS atau header X-VZ-Admin-Secret (akun publik bukan admin).',
       });
       return null;
     }
@@ -843,12 +912,7 @@ async function startServer() {
       adminSecretHeader:
         typeof req.headers['x-vz-admin-secret'] === 'string' ? req.headers['x-vz-admin-secret'] : null,
       expectedEcosystemSecret: process.env.VZ_ECOSYSTEM_SHARED_SECRET,
-      authOptions: {
-        auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: process.env.AUTH0_AUDIENCE,
-        adminEmails: getAdminEmailsConfig(),
-        allowLocalDevFallback: !IS_PROD,
-      },
+      authOptions: resolveServerAuthOptions(),
     });
 
   // ── Live Multi-Slot Pool Capacity & Anonymized Queue Telemetry ─────────
@@ -869,9 +933,9 @@ async function startServer() {
 
     for (const jid of rawIds) {
       const found = jobsStore.find((j) => j.id === jid);
-      if (found && canActorAccessJob(found, session.email, session.isAuthenticated, actor.authorized)) {
+      if (found && canActorAccessJob(found, session, actor.authorized)) {
         authorizedJobIds.add(found.id);
-        priorityByJobId.set(found.id, found.priorityTier || (found.actorEmail ? 'sso_priority' : 'standard'));
+        priorityByJobId.set(found.id, found.priorityTier || (found.actorEmail || found.actorSub ? 'sso_priority' : 'standard'));
       }
     }
 
@@ -882,7 +946,7 @@ async function startServer() {
     res.json(snapshot);
   });
 
-  // ── List & Inspect Conversion Jobs (Strict Per-User Scoping) ───────────
+  // ── List & Inspect Conversion Jobs (Dual-Identity Per-User Scoping) ────
   app.get('/api/v1/convert/jobs', async (req, res) => {
     purgeExpiredTempReferences();
     const actor = await resolveRequestActor(req);
@@ -893,10 +957,10 @@ async function startServer() {
     const queryText = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
     let filtered = jobsStore.filter((j) =>
-      canActorAccessJob(j, session.email, session.isAuthenticated, actor.authorized)
+      canActorAccessJob(j, session, actor.authorized)
     );
     if (!actor.authorized && !session.isAuthenticated) {
-      filtered = filtered.map(redactGuestJob);
+      filtered = filtered.map(redactGuestJobDual);
     }
 
     if (sourceFilter && sourceFilter !== 'all') {
@@ -930,7 +994,7 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(job, session.email, session.isAuthenticated, actor.authorized)) {
+    if (!canActorAccessJob(job, session, actor.authorized)) {
       res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
       return;
     }
@@ -939,7 +1003,7 @@ async function startServer() {
       return;
     }
     res.status(404).json({
-      error: 'Output container cloud hanya dihasilkan di lingkungan Cloudflare Workers Containers produksi.',
+      error: 'Output pemrosesan awan hanya tersedia pada lingkungan server produksi.',
     });
   });
 
@@ -951,11 +1015,11 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(job, session.email, session.isAuthenticated, actor.authorized)) {
+    if (!canActorAccessJob(job, session, actor.authorized)) {
       res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
       return;
     }
-    res.json({ job: !actor.authorized && !session.isAuthenticated ? redactGuestJob(job) : job });
+    res.json({ job: !actor.authorized && !session.isAuthenticated ? redactGuestJobDual(job) : job });
   });
 
   // ── Record Client-Side Local Conversion Telemetry (Metadata Only, No File Stored) ──
@@ -979,12 +1043,7 @@ async function startServer() {
       return;
     }
 
-    const session = await verifyGalbayBearerToken(req.headers.authorization, {
-      auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-      auth0Audience: process.env.AUTH0_AUDIENCE,
-      adminEmails: getAdminEmailsConfig(),
-      allowLocalDevFallback: !IS_PROD,
-    });
+    const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
 
     const sourceAppRaw = String(body.sourceApp || 'portal') as EcosystemSourceApp;
     const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
@@ -993,6 +1052,8 @@ async function startServer() {
     const record: ServerConversionJob = {
       id: `vzc_${crypto.randomBytes(5).toString('hex')}`,
       sourceApp,
+      actorSub: session.sub || null,
+      actorLegacySub: session.legacyAuth0Sub || null,
       actorEmail: session.email,
       inputFileName,
       sourceFormat,
@@ -1114,7 +1175,14 @@ async function startServer() {
     const tier = resolveExecutionTier(sourceFormat, targetFormat, inputBytes, ocrEnabled);
     const id = `vzc_${crypto.randomBytes(5).toString('hex')}`;
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + TEMP_FILE_RETENTION_MS).toISOString();
+    const retentionPolicy = resolveDynamicRetentionPolicy({
+      sourceFormat,
+      targetFormat,
+      fileName: inputFileName,
+      sizeBytes: inputBytes,
+      maxOverrideSeconds: TEMP_RETENTION_SECONDS,
+    });
+    const expiresAt = new Date(Date.now() + retentionPolicy.retentionSeconds * 1000).toISOString();
     const started = performance.now();
 
     let status: ServerConversionJob['status'] = 'queued';
@@ -1159,6 +1227,7 @@ async function startServer() {
     const poolKey = resolvePoolKeyForJob(tier, sourceFormat);
     const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
 
+    const retentionLabel = formatRetentionDurationLabel(retentionPolicy.retentionSeconds, 'id');
     // Cloud container tiers route through the multi-slot pool coordinator (4/4 Office/Asset, 2/2 Media/Niche)
     if (status === 'queued' && poolKey) {
       if (tier === 'azure_media_worker') {
@@ -1170,23 +1239,25 @@ async function startServer() {
           canOverrideHeader && isValidFfmpegRoutingMode(headerMode)
             ? headerMode
             : ffmpegRouterState.overrideMode ?? cfg.defaultMode;
-        notes = `Antrean Media FFmpeg (2 slot standard-2 · Mode ${activeMode}) · Auto-hapus server 3 jam.`;
+        notes = `Antrean Media FFmpeg (2 slot standard-2 · Mode ${activeMode}) · Auto-hapus server ${retentionLabel}.`;
       } else if (tier === 'cf_niche_container') {
         notes =
-          'Antrean Tier 4 SpecializedNicheContainer (2 slot standard-1 · Calibre/Inkscape/LibreDWG · sleep 45s) · Auto-hapus server 3 jam.';
+          `Antrean Tier 4 SpecializedNicheContainer (2 slot standard-1 · Calibre/Inkscape/LibreDWG · sleep 45s) · Auto-hapus server ${retentionLabel}.`;
       } else {
-        notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Antrean Tier 2 Cloudflare Container (${poolKey === 'asset' ? '4 slot Asset Lite' : '4 slot Office Basic'} · sleep 60s) · Auto-hapus server 3 jam.`;
+        notes = `${ocrEnabled ? `OCR Tesseract (${ocrLanguage}) + ` : ''}Antrean Tier 2 Cloudflare Container (${poolKey === 'asset' ? '4 slot Asset Lite' : '4 slot Office Basic'} · sleep 60s) · Auto-hapus server ${retentionLabel}.`;
       }
     } else if (status === 'queued') {
       status = 'completed';
       outputBytes = Math.max(256, Math.round((inputBytes || 4096) * 0.82));
-      notes = `Job tercatat dari ${sourceApp} melalui REST API v1${ocrEnabled ? ` · OCR (${ocrLanguage})` : ''} · Retensi maks. 3 jam.`;
+      notes = `Job tercatat dari ${sourceApp} melalui REST API v1${ocrEnabled ? ` · OCR (${ocrLanguage})` : ''} · Auto-hapus server ${retentionLabel}.`;
     }
 
     const durationMs = Math.max(1, Math.round(performance.now() - started));
     const job: ServerConversionJob = {
       id,
       sourceApp,
+      actorSub: session.sub || null,
+      actorLegacySub: session.legacyAuth0Sub || null,
       actorEmail: session.email,
       inputFileName,
       sourceFormat,
@@ -1204,6 +1275,8 @@ async function startServer() {
       r2OutputKey,
       durationMs: poolKey ? null : durationMs,
       notes,
+      retentionSeconds: retentionPolicy.retentionSeconds,
+      retentionTier: retentionPolicy.tier,
       expiresAt,
       createdAt: now,
       updatedAt: now,
@@ -1421,7 +1494,14 @@ async function startServer() {
 
         const id = `vzc_${crypto.randomBytes(5).toString('hex')}`;
         const now = new Date().toISOString();
-        const expiresAt = new Date(Date.now() + TEMP_FILE_RETENTION_MS).toISOString();
+        const urlRetention = resolveDynamicRetentionPolicy({
+          sourceFormat: guarded.sourceExt,
+          targetFormat: resolvedTargetExt,
+          fileName: guarded.fileName,
+          sizeBytes: ingestedBytes,
+          maxOverrideSeconds: TEMP_RETENTION_SECONDS,
+        });
+        const expiresAt = new Date(Date.now() + urlRetention.retentionSeconds * 1000).toISOString();
         const r2InputKey = buildSafeTempR2InputKey(id, guarded.fileName, guarded.sourceExt);
         const r2OutputKey = buildSafeTempR2OutputKey(id, guarded.fileName, resolvedTargetExt);
         const tier = resolveExecutionTier(guarded.sourceExt, resolvedTargetExt, ingestedBytes, itemOcrEnabled);
@@ -1431,6 +1511,8 @@ async function startServer() {
         const job: ServerConversionJob = {
           id,
           sourceApp,
+          actorSub: session.sub || null,
+          actorLegacySub: session.legacyAuth0Sub || null,
           actorEmail: session.email,
           inputFileName: guarded.fileName,
           sourceFormat: guarded.sourceExt,
@@ -1447,7 +1529,9 @@ async function startServer() {
           r2InputKey,
           r2OutputKey,
           durationMs: poolKey ? null : 25,
-          notes: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus 3 jam`,
+          notes: `Ingesti Server-Side (${guarded.providerLabel} · 0 B kuota klien) · Auto-hapus ${formatRetentionDurationLabel(urlRetention.retentionSeconds, 'id')}`,
+          retentionSeconds: urlRetention.retentionSeconds,
+          retentionTier: urlRetention.tier,
           expiresAt,
           createdAt: now,
           updatedAt: now,
@@ -1595,24 +1679,53 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(jobsStore[idx], session.email, session.isAuthenticated, actor.authorized)) {
+    if (!canActorAccessJob(jobsStore[idx], session, actor.authorized)) {
       res.status(403).json({ error: 'Akses ditolak (403). Anda tidak berwenang menghapus job milik pengguna lain.' });
       return;
     }
-    const removed = jobsStore.splice(idx, 1)[0];
-    if (removed) {
-      const activeTimer = devActiveTimers.get(removed.id);
-      if (activeTimer) {
-        clearTimeout(activeTimer);
-        devActiveTimers.delete(removed.id);
-      }
-      const removedPool = removed.poolKey || resolvePoolKeyForJob(removed.executionTier, removed.sourceFormat);
-      if (removedPool) {
-        devPoolCoordinator.releaseSlot({ jobId: removed.id, poolKey: removedPool });
-        pumpDevPool(removedPool);
+    const mode = req.query.mode === 'files_only' ? 'files_only' : 'full';
+    const targetJob = jobsStore[idx];
+    const purgedKeysCount = [targetJob.r2InputKey, targetJob.r2OutputKey].filter(Boolean).length;
+
+    // Cascade revoke any temporary share links tied to this job or its R2 output object
+    let revokedShareCount = 0;
+    for (const [tok, shareEntry] of shareStore.entries()) {
+      if (shareEntry.jobId === targetJob.id || (targetJob.r2OutputKey && shareEntry.r2Key === targetJob.r2OutputKey)) {
+        shareStore.delete(tok);
+        revokedShareCount += 1;
       }
     }
-    res.json({ deleted: true, id: req.params.id });
+
+    const activeTimer = devActiveTimers.get(targetJob.id);
+    if (activeTimer) {
+      clearTimeout(activeTimer);
+      devActiveTimers.delete(targetJob.id);
+    }
+    const removedPool = targetJob.poolKey || resolvePoolKeyForJob(targetJob.executionTier, targetJob.sourceFormat);
+    if (removedPool && (targetJob.status === 'queued' || targetJob.status === 'processing')) {
+      devPoolCoordinator.releaseSlot({ jobId: targetJob.id, poolKey: removedPool });
+      pumpDevPool(removedPool);
+    }
+
+    if (mode === 'files_only') {
+      const nowIso = new Date().toISOString();
+      targetJob.r2InputKey = null;
+      targetJob.r2OutputKey = null;
+      targetJob.expiresAt = nowIso;
+      targetJob.notes = 'Berkas sementara telah dihapus permanen oleh pengguna (privasi instan).';
+      targetJob.updatedAt = nowIso;
+    } else {
+      jobsStore.splice(idx, 1);
+    }
+
+    res.json({
+      deleted: true,
+      purgedFromServer: true,
+      mode,
+      id: req.params.id,
+      purgedR2KeysCount: purgedKeysCount,
+      revokedShareCount,
+    });
   });
 
   app.post('/api/v1/convert/jobs/:id/cancel', async (req, res) => {
@@ -1623,7 +1736,7 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(job, session.email, session.isAuthenticated, actor.authorized)) {
+    if (!canActorAccessJob(job, session, actor.authorized)) {
       res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
       return;
     }
@@ -1773,11 +1886,20 @@ async function startServer() {
     const poolKey = resolvePoolKeyForJob(tier, sourceFormat);
     const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + TEMP_FILE_RETENTION_MS).toISOString();
+    const mpRetention = resolveDynamicRetentionPolicy({
+      sourceFormat,
+      targetFormat,
+      fileName: inputFileName,
+      sizeBytes: inputBytes,
+      maxOverrideSeconds: TEMP_RETENTION_SECONDS,
+    });
+    const expiresAt = new Date(Date.now() + mpRetention.retentionSeconds * 1000).toISOString();
 
     const job: ServerConversionJob = {
       id: jobId,
       sourceApp: 'portal',
+      actorSub: session.sub || null,
+      actorLegacySub: session.legacyAuth0Sub || null,
       actorEmail: session.email,
       inputFileName,
       sourceFormat,
@@ -1794,7 +1916,9 @@ async function startServer() {
       r2InputKey: safeKey,
       r2OutputKey: buildSafeTempR2OutputKey(jobId, inputFileName, targetFormat),
       durationMs: null,
-      notes: 'Antrean Cloud Container · Auto-hapus server 3 jam.',
+      notes: `Antrean Cloud Container · Auto-hapus ${formatRetentionDurationLabel(mpRetention.retentionSeconds, 'id')}.`,
+      retentionSeconds: mpRetention.retentionSeconds,
+      retentionTier: mpRetention.tier,
       expiresAt,
       createdAt: now,
       updatedAt: now,
@@ -1926,12 +2050,7 @@ async function startServer() {
         return;
       }
 
-      const session = await verifyGalbayBearerToken(req.headers.authorization, {
-        auth0Domain: process.env.AUTH0_DOMAIN || 'accounts.vz.gay',
-        auth0Audience: process.env.AUTH0_AUDIENCE,
-        adminEmails: getAdminEmailsConfig(),
-        allowLocalDevFallback: !IS_PROD,
-      });
+      const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
 
       const rawHeaderName = String(req.headers['x-vz-file-name'] || 'vz-converted.bin');
       let decodedName = rawHeaderName;
@@ -1955,7 +2074,14 @@ async function startServer() {
       const r2Key = buildShareR2ObjectKey(token, safeFileName);
       const now = new Date();
       const createdAt = now.toISOString();
-      const expiresAt = new Date(now.getTime() + TEMP_FILE_RETENTION_MS).toISOString();
+      const shareRetention = resolveDynamicRetentionPolicy({
+        sourceFormat,
+        targetFormat,
+        fileName: safeFileName,
+        sizeBytes: rawBuf.byteLength,
+        maxOverrideSeconds: TEMP_RETENTION_SECONDS,
+      });
+      const expiresAt = new Date(now.getTime() + shareRetention.retentionSeconds * 1000).toISOString();
       const mimeType = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
       const providedSha = String(req.headers['x-vz-sha256'] || '').trim();
       const sha256 = /^[a-f0-9]{64}$/i.test(providedSha)
@@ -1975,7 +2101,7 @@ async function startServer() {
         r2Key,
         revokeHash: sha256HexNode(revokeToken),
         downloadsCount: 0,
-        retentionSeconds: TEMP_RETENTION_SECONDS,
+        retentionSeconds: shareRetention.retentionSeconds,
         createdAt,
         expiresAt,
         bytes: rawBuf,
@@ -1999,7 +2125,7 @@ async function startServer() {
       return;
     }
     const actor = await resolveRequestActor(req);
-    if (!canActorAccessJob(job, actor.user.email, actor.user.isAuthenticated, actor.authorized)) {
+    if (!canActorAccessJob(job, actor.user, actor.authorized)) {
       res.status(403).json({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' });
       return;
     }
@@ -2018,7 +2144,15 @@ async function startServer() {
     const mimeType = spec?.mimeType || 'application/octet-stream';
     const now = new Date();
     const createdAt = now.toISOString();
-    const expiresAt = job.expiresAt || new Date(now.getTime() + TEMP_FILE_RETENTION_MS).toISOString();
+    const jobShareRetention = resolveDynamicRetentionPolicy({
+      sourceFormat: job.sourceFormat,
+      targetFormat: job.targetFormat,
+      fileName: job.inputFileName,
+      sizeBytes: Math.max(job.inputBytes || 0, job.outputBytes || 0),
+      maxOverrideSeconds: TEMP_RETENTION_SECONDS,
+    });
+    const effectiveRetentionSeconds = job.retentionSeconds || jobShareRetention.retentionSeconds;
+    const expiresAt = job.expiresAt || new Date(now.getTime() + effectiveRetentionSeconds * 1000).toISOString();
     const sampleBytes = Buffer.from(
       `VZ Convert Preview Artifact\nJob ID: ${job.id}\nFile: ${safeFileName}\nR2 Key: ${job.r2OutputKey}\n`,
       'utf8'
@@ -2037,7 +2171,7 @@ async function startServer() {
       r2Key: job.r2OutputKey,
       revokeHash: sha256HexNode(revokeToken),
       downloadsCount: 0,
-      retentionSeconds: TEMP_RETENTION_SECONDS,
+      retentionSeconds: effectiveRetentionSeconds,
       createdAt,
       expiresAt,
       bytes: sampleBytes,

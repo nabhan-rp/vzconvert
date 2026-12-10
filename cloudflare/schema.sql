@@ -5,6 +5,8 @@
 CREATE TABLE IF NOT EXISTS conversion_jobs (
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL DEFAULT 'portal',
+  actor_sub TEXT,
+  actor_legacy_sub TEXT,
   actor_email TEXT,
   input_file_name TEXT NOT NULL,
   source_format TEXT NOT NULL,
@@ -32,6 +34,12 @@ CREATE INDEX IF NOT EXISTS idx_conversion_jobs_created
 
 CREATE INDEX IF NOT EXISTS idx_conversion_jobs_source_status
   ON conversion_jobs (source_app, status);
+
+CREATE INDEX IF NOT EXISTS idx_conversion_jobs_actor_sub
+  ON conversion_jobs (actor_sub, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conversion_jobs_actor_email
+  ON conversion_jobs (actor_email, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS abuse_reports (
   id TEXT PRIMARY KEY,

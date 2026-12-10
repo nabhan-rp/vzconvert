@@ -20,7 +20,7 @@ import type {
   QueueLifecyclePhase,
   ServerConversionJob,
 } from '../types/converter';
-import { computeHmacSha256Hex, timingSafeStringEqual } from './auth0Verify';
+import { computeHmacSha256Hex, timingSafeStringEqual } from './vzAuthVerify';
 import { sanitizeConversionOptions } from './advancedOptionsMatrix';
 
 export const DEFAULT_MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB per part (>= 5 MiB R2 minimum, <= 100 MB CF cap)

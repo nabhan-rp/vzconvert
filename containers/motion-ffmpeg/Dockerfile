@@ -337,21 +337,63 @@ const server = http.createServer(async (req, res) => {
           else if (rot === 180) filters.push('transpose=1,transpose=1');
           else if (rot === 270) filters.push('transpose=2');
 
-          if (typeof opts.aspectRatio === 'string' && AR_MAP[opts.aspectRatio]) {
-            const ar = AR_MAP[opts.aspectRatio];
-            filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
+          // Visual studio normalized crop rectangle (0..1)
+          if (opts.cropRect && typeof opts.cropRect === 'object') {
+            const cx = Number(opts.cropRect.x);
+            const cy = Number(opts.cropRect.y);
+            const cw = Number(opts.cropRect.w);
+            const ch = Number(opts.cropRect.h);
+            if ([cx, cy, cw, ch].every((n) => Number.isFinite(n)) && cw >= 0.02 && ch >= 0.02) {
+              const safeX = Math.max(0, Math.min(0.98, cx)).toFixed(5);
+              const safeY = Math.max(0, Math.min(0.98, cy)).toFixed(5);
+              const safeW = Math.max(0.02, Math.min(1 - Number(safeX), cw)).toFixed(5);
+              const safeH = Math.max(0.02, Math.min(1 - Number(safeY), ch)).toFixed(5);
+              filters.push(`crop='max(2,trunc(iw*${safeW}/2)*2)':'max(2,trunc(ih*${safeH}/2)*2)':'trunc(iw*${safeX}/2)*2':'trunc(ih*${safeY}/2)*2'`);
+            }
           }
-          const sFlag = typeof opts.videoScaleFilter === 'string' && SCALE_FLAGS.has(opts.videoScaleFilter) ? `:flags=${opts.videoScaleFilter}` : '';
+
+          if (typeof opts.aspectRatio === 'string') {
+            let ar = AR_MAP[opts.aspectRatio] || null;
+            if (!ar && opts.aspectRatio === 'custom') {
+              const arW = Number(opts.customAspectWidth);
+              const arH = Number(opts.customAspectHeight);
+              if (Number.isFinite(arW) && arW >= 1 && arW <= 999 && Number.isFinite(arH) && arH >= 1 && arH <= 999) {
+                ar = Number((arW / arH).toFixed(6));
+              }
+            }
+            if (ar && ar >= 0.05 && ar <= 20) {
+              filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
+            }
+          }
+          const resolvedFilter = typeof opts.videoScaleFilter === 'string' && (SCALE_FLAGS.has(opts.videoScaleFilter) || opts.videoScaleFilter === 'neighbor')
+            ? opts.videoScaleFilter
+            : (opts.upscaleMode === 'pixel' ? 'neighbor' : 'lanczos');
+          const sFlag = `:flags=${resolvedFilter}`;
+          const vResizeMode = ['contain','cover','pad','stretch'].includes(String(opts.resizeMode)) ? String(opts.resizeMode) : 'contain';
           if (opts.resolution === 'custom') {
             const cw = Number(opts.videoCustomWidth);
             const ch = Number(opts.videoCustomHeight);
-            const safeW = Number.isFinite(cw) && cw >= 64 && cw <= 7680 ? Math.max(64, Math.floor(cw / 2) * 2) : -2;
-            const safeH = Number.isFinite(ch) && ch >= 64 && ch <= 4320 ? Math.max(64, Math.floor(ch / 2) * 2) : -2;
-            if (safeW !== -2 || safeH !== -2) {
+            const safeW = Number.isFinite(cw) && cw >= 32 && cw <= 7680 ? Math.max(32, Math.floor(cw / 2) * 2) : -2;
+            const safeH = Number.isFinite(ch) && ch >= 32 && ch <= 4320 ? Math.max(32, Math.floor(ch / 2) * 2) : -2;
+            if (safeW !== -2 && safeH !== -2) {
+              if (vResizeMode === 'cover') {
+                filters.push(`scale=${safeW}:${safeH}:force_original_aspect_ratio=increase${sFlag},crop=${safeW}:${safeH}`);
+              } else if (vResizeMode === 'pad') {
+                const padColor = typeof opts.backgroundHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(opts.backgroundHex)
+                  ? opts.backgroundHex.replace('#', '0x')
+                  : 'black';
+                filters.push(`scale=${safeW}:${safeH}:force_original_aspect_ratio=decrease${sFlag},pad=${safeW}:${safeH}:(ow-iw)/2:(oh-ih)/2:color=${padColor}`);
+              } else if (vResizeMode === 'contain') {
+                filters.push(`scale=${safeW}:${safeH}:force_original_aspect_ratio=decrease${sFlag},scale=trunc(iw/2)*2:trunc(ih/2)*2`);
+              } else {
+                filters.push(`scale=${safeW}:${safeH}${sFlag}`);
+              }
+            } else if (safeW !== -2 || safeH !== -2) {
               filters.push(`scale=${safeW}:${safeH}${sFlag}`);
             }
           } else if (typeof opts.resolution === 'string' && RES_H[opts.resolution]) {
-            filters.push(`scale=-2:'min(${RES_H[opts.resolution]},ih)'${sFlag}`);
+            // Allow intentional upscaling & downscaling when user explicitly chooses a resolution preset
+            filters.push(`scale=-2:${RES_H[opts.resolution]}${sFlag}`);
           } else if (dstExt !== 'gif' && ['3gp','3g2','mp4','mov','mkv','m4v'].includes(dstExt)) {
             filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
           }

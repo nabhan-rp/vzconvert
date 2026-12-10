@@ -116,6 +116,12 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
     subheadline = 'Organize, Merge, Split, Compress, Sign, Redact, Compare, Repair, Translate & OCR 2-Mode + PIN Anti-Copy';
     accentBadge = 'PDF STUDIO LENGKAP + OCR 2-MODE (DUAL-LAYER & REFLOWED)';
     accentDetail = '6 Bahasa OCR · Anti-Copy PIN (qpdf) · Ekspor Skema .vzform ke forms.vz.gay';
+  } else if (rawPath === '/media-studio' || params.view === 'media-studio') {
+    kicker = `convert.vz.gay/media-studio · Media Studio Lite (Foto, Vektor, Video & Audio)`;
+    headline = 'Media Studio Lite & Kanvas Visual';
+    subheadline = 'Crop Interaktif, Putar, Upscale Tajam, Render Ulang SVG/Vektor, Trim Video & Gelombang Audio Lokal';
+    accentBadge = 'KANVAS VISUAL INTERAKTIF · FOTO · VEKTOR · VIDEO · AUDIO';
+    accentDetail = 'Pratinjau & pengeditan cepat di browser; Studio penuh segera hadir di media.vz.gay / studio.vz.gay';
   } else if (rawPath === '/vz-package' || params.view === 'vz-package') {
     kicker = `convert.vz.gay/vz-package · VZ Open Package v2.0.0`;
     headline = 'Inspektor & Konverter Paket .vz*';
@@ -234,6 +240,7 @@ ${categoryLines}
 
 - \`/\` — Workspace Konverter Multi-Ekstensi (${totalFormats} Format), Split/Merge Media & Arsip (ZIP-in-ZIP)
 - \`/pdf-studio\` — PDF Studio Lengkap (Organize, Merge, Split, Compress, Sign, Annotate, Crop, Redact, Flatten, Forms + VZ Forms \`forms.vz.gay\`, Compare, Repair, PDF/A, Translate 2-Mode) & OCR 2-Mode (Ekstrak Teks + Searchable PDF & PIN Anti-Copy)
+- \`/media-studio\` — Media Studio Lite (Kanvas visual crop/putar/ubah ukuran foto & vektor SVG tajam, trim video, dan gelombang audio interaktif di browser; edisi penuh coming soon di \`media.vz.gay\` / \`studio.vz.gay\`)
 - \`/vz-package\` — Inspektor & Konverter Paket Native \`.vz*\` (VZ Open Package v2.0.0) & \`.vzbk\`
 - \`/jobs\` — Riwayat & Antrean Job Konversi (Per-User Scoping)
 - \`/api-docs\` (\`/ecosystem\`) — Dokumentasi REST API v1, Sandbox & Integrasi Ekosistem (\`ConverterRPC\`)
@@ -416,6 +423,7 @@ export function buildSitemapXml(): string {
   const coreUrls: Array<{ loc: string; priority: string; changefreq: string }> = [
     { loc: 'https://convert.vz.gay/', priority: '1.0', changefreq: 'daily' },
     { loc: 'https://convert.vz.gay/pdf-studio', priority: '0.9', changefreq: 'weekly' },
+    { loc: 'https://convert.vz.gay/media-studio', priority: '0.9', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/vz-package', priority: '0.9', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/api-docs', priority: '0.9', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/changelog', priority: '0.9', changefreq: 'daily' },

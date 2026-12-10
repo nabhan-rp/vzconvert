@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { readVerifiedLocalStorage, writeVerifiedLocalStorage } from './auth0Client';
+import { readVerifiedLocalStorage, writeVerifiedLocalStorage } from './vzAccountsClient';
 import {
   detectDeviceOfflineCapabilities,
   type DeviceOfflineCapabilities,

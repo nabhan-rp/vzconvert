@@ -38,6 +38,14 @@ export const CONVERSION_JOBS_D1_MIGRATIONS: readonly D1ColumnMigration[] = [
     column: 'assigned_slot',
     alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN assigned_slot INTEGER',
   },
+  {
+    column: 'actor_sub',
+    alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN actor_sub TEXT',
+  },
+  {
+    column: 'actor_legacy_sub',
+    alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN actor_legacy_sub TEXT',
+  },
 ];
 
 const STATIC_ASSET_EXT_REGEX =
@@ -55,7 +63,7 @@ const STATIC_ASSET_EXT_REGEX =
 export function isSpaHtmlNavigationRoute(method: string, pathname: string): boolean {
   const upperMethod = method.toUpperCase();
   if (upperMethod !== 'GET' && upperMethod !== 'HEAD') return false;
-  if (pathname.startsWith('/api/')) return false;
+  if (pathname.startsWith('/api/') || pathname.startsWith('/internal/')) return false;
   if (extractShareTokenFromPath(pathname)) return true;
 
   const seo = resolveDynamicSeoMeta(pathname);

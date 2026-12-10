@@ -26,6 +26,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   const isId = lang === 'id';
   const isSecondaryViewActive =
     mobileSidebarOpen ||
+    activeView === 'media-studio' ||
     activeView === 'ecosystem' ||
     activeView === 'changelog' ||
     activeView === 'legal';

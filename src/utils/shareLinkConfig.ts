@@ -4,7 +4,7 @@
  *  1. Share Page Link (`https://convert.vz.gay/s/<token>`) with instant TTL enforcement, live countdown, QR code & HTTP 404 on expiry.
  *  2. Direct R2 CDN Link (`https://convert.vz.cdn.jajanserver.biz.id/temp/shares/<token>/<safeFileName>`) for zero-egress edge download.
  */
-import { sanitizeR2ObjectKey } from './auth0Verify';
+import { sanitizeR2ObjectKey } from './vzAuthVerify';
 
 export const DEFAULT_R2_CDN_DOMAIN = 'convert.vz.cdn.jajanserver.biz.id';
 export const DEFAULT_SHARE_TTL_SECONDS = 10_800; // Strict 3 hours (180 minutes)

@@ -104,8 +104,8 @@ export const LiveQueueStatusCard: React.FC<LiveQueueStatusCardProps> = ({
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {lang === 'id'
-                  ? 'Jalur Prioritas Galbay SSO aktif'
-                  : 'Galbay SSO Priority Lane active'}
+                  ? 'Jalur Prioritas Akun VZ aktif'
+                  : 'VZ Account Priority Lane active'}
               </span>
             </span>
           ) : (
@@ -123,8 +123,8 @@ export const LiveQueueStatusCard: React.FC<LiveQueueStatusCardProps> = ({
                 className="font-medium text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
               >
                 {lang === 'id'
-                  ? 'Masuk Galbay SSO untuk Jalur Prioritas'
-                  : 'Sign in with Galbay SSO for Priority Lane'}
+                  ? 'Masuk Akun VZ untuk Jalur Prioritas'
+                  : 'Sign in with VZ Account for Priority Lane'}
               </button>
             </>
           )}

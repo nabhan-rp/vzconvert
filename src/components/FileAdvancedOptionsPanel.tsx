@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Camera,
+  Crop,
   Film,
   FileArchive,
   FileSpreadsheet,
@@ -13,7 +14,14 @@ import {
   ScanText,
   Sliders,
 } from 'lucide-react';
-import type { ConversionOptions, ConversionQueueItem, Language, OcrLanguageCode } from '../types/converter';
+import type {
+  ConversionOptions,
+  ConversionQueueItem,
+  ImageResizeMode,
+  ImageUpscaleMode,
+  Language,
+  OcrLanguageCode,
+} from '../types/converter';
 import {
   resolvePdfDimensionsPt,
   type AdvancedOptionsCapabilities,
@@ -27,12 +35,16 @@ import {
   LARGE_VIDEO_THUMBNAIL_DEFER_BYTES,
   resolveAdaptiveUploadProfile,
 } from '../utils/r2MultipartAndStream';
+import { computeImageResizePlan, QUICK_IMAGE_SIZE_PRESETS } from '../utils/resizeGeometry';
+import { PreviewExpandCornerButton } from './VisualMediaStudio';
 
 interface FileAdvancedOptionsPanelProps {
   item: ConversionQueueItem;
   lang: Language;
   capabilities: AdvancedOptionsCapabilities;
   onUpdateOptions: (id: string, patch: Partial<ConversionOptions>) => void;
+  onOpenVisualStudio?: (item: ConversionQueueItem) => void;
+  onReconvertItem?: (id: string) => void;
 }
 
 const VIDEO_CODEC_LABELS: Record<VideoCodecOption, string> = {
@@ -69,6 +81,8 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
   lang,
   capabilities,
   onUpdateOptions,
+  onOpenVisualStudio,
+  onReconvertItem,
 }) => {
   const isId = lang === 'id';
   const opts = item.options || {};
@@ -226,6 +240,9 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             mediaSplitDurationSec: undefined,
             mediaSplitBundleZip: undefined,
             aspectRatio: undefined,
+            customAspectWidth: undefined,
+            customAspectHeight: undefined,
+            cropRect: undefined,
             rotate: undefined,
             audioCodec: undefined,
             audioBitrate: undefined,
@@ -236,6 +253,8 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             quality: undefined,
             maxWidth: undefined,
             maxHeight: undefined,
+            resizeMode: undefined,
+            upscaleMode: undefined,
             stripMetadata: undefined,
             stripGpsOnly: undefined,
             exifArtist: undefined,
@@ -296,24 +315,66 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
         </button>
       </div>
 
-      {/* Lightweight single-frame thumbnail preview (zero video decoding playback, prevents lag/SIGILL) */}
+      {/* Dirty-Options Notice & One-Click Re-Convert CTA when editing an already-completed item */}
+      {item.optionsDirty && (item.status === 'completed' || item.status === 'offloaded') && onReconvertItem && (
+        <div
+          data-testid={`reconvert-banner-${item.id}`}
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md border border-amber-300/80 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span>
+            {isId
+              ? 'Opsi ukuran/tampilan berubah setelah konversi terakhir. Klik Konversi Ulang agar hasil unduhan memakai pengaturan terbaru.'
+              : 'Resize/display options changed after the last run. Click Re-convert to update the downloadable output.'}
+          </span>
+          <button
+            type="button"
+            data-testid={`panel-reconvert-btn-${item.id}`}
+            onClick={() => onReconvertItem(item.id)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            {isId ? 'Konversi Ulang' : 'Re-convert'}
+          </button>
+        </div>
+      )}
+
+      {/* Lightweight single-frame / waveform preview + Corner Expand to Visual Canvas Studio */}
       {capabilities.supportsThumbnailPreview && (
-        <div className="flex items-center gap-3 p-2.5 rounded-md bg-white dark:bg-[#13161C] border border-gray-200 dark:border-gray-800">
-          <div className="w-24 h-16 shrink-0 rounded bg-gray-100 dark:bg-[#0B0D12] border border-gray-200 dark:border-gray-800 overflow-hidden flex items-center justify-center">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 p-2.5 rounded-md bg-white dark:bg-[#13161C] border border-gray-200 dark:border-gray-800">
+          <div className="relative w-28 h-16 shrink-0 rounded bg-gray-100 dark:bg-[#0B0D12] border border-gray-200 dark:border-gray-800 overflow-hidden flex items-center justify-center group">
             {thumb ? (
               <img
                 src={thumb.dataUrl}
                 alt={item.file.name}
-                style={rotationPreviewStyle}
+                style={thumb.isAudio ? undefined : rotationPreviewStyle}
                 className="max-w-full max-h-full object-contain transition-transform duration-150"
               />
             ) : (
               <Camera className="w-4 h-4 text-gray-400" />
             )}
+            {onOpenVisualStudio ? (
+              <PreviewExpandCornerButton
+                lang={lang}
+                testId={`expand-visual-studio-${item.id}`}
+                onClick={() => onOpenVisualStudio(item)}
+              />
+            ) : null}
           </div>
           <div className="min-w-0 flex-1 text-xs">
-            <div className="font-medium text-gray-800 dark:text-gray-200 flex items-center gap-2">
-              <span>{isId ? 'Pratinjau Frame Ringan' : 'Lightweight Frame Preview'}</span>
+            <div className="font-medium text-gray-800 dark:text-gray-200 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>
+                {thumb?.isAudio
+                  ? isId
+                    ? 'Pratinjau Gelombang Audio'
+                    : 'Audio Waveform Preview'
+                  : thumb?.isVector
+                    ? isId
+                      ? 'Pratinjau Vektor Skalabel'
+                      : 'Scalable Vector Preview'
+                    : isId
+                      ? 'Pratinjau Frame Ringan'
+                      : 'Lightweight Frame Preview'}
+              </span>
               {opts.rotate ? (
                 <span className="text-[11px] font-mono text-blue-600 dark:text-blue-400">
                   {opts.rotate}°
@@ -321,45 +382,72 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
               ) : null}
               {opts.aspectRatio && opts.aspectRatio !== 'original' ? (
                 <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
-                  · {opts.aspectRatio}
+                  · {opts.aspectRatio === 'custom' && opts.customAspectWidth && opts.customAspectHeight
+                    ? `${opts.customAspectWidth}:${opts.customAspectHeight}`
+                    : opts.aspectRatio}
+                </span>
+              ) : null}
+              {opts.cropRect ? (
+                <span className="text-[11px] font-mono text-blue-600 dark:text-blue-400">
+                  · Crop {Math.round(opts.cropRect.w * 100)}%×{Math.round(opts.cropRect.h * 100)}%
                 </span>
               ) : null}
             </div>
-            <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5 tabular-nums">
+            <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5 font-mono tabular-nums">
               {thumbLoading
                 ? isId
-                  ? 'Mengambil 1 cuplikan frame ringan...'
-                  : 'Capturing 1 lightweight frame...'
+                  ? 'Memuat pratinjau ringan...'
+                  : 'Loading lightweight preview...'
                 : thumb
-                  ? `${thumb.width} × ${thumb.height} px${
-                      typeof thumb.durationSec === 'number'
-                        ? ` · ${Math.floor(thumb.durationSec / 60)}m ${Math.round(thumb.durationSec % 60)}s`
-                        : ''
-                    } · ${isId ? 'Mode screenshot ringan (hemat RAM/CPU)' : 'Screenshot mode (low RAM/CPU)'}`
+                  ? thumb.isVector
+                    ? `${isId ? 'Vektor ∞' : 'Vector ∞'} (viewBox ${thumb.viewBoxLabel || `${thumb.width}×${thumb.height}`}) · ${isId ? 'Bebas diperbesar tanpa blur' : 'Lossless upscale to any px'}`
+                    : thumb.isAudio
+                      ? `${
+                          typeof thumb.durationSec === 'number'
+                            ? `${Math.floor(thumb.durationSec / 60)}m ${Math.round(thumb.durationSec % 60)}s · `
+                            : ''
+                        }${isId ? 'Gelombang audio lokal (klik Preview untuk kanvas & trim)' : 'Local audio waveform (click Preview for canvas & trim)'}`
+                      : `${thumb.width} × ${thumb.height} px${
+                          typeof thumb.durationSec === 'number'
+                            ? ` · ${Math.floor(thumb.durationSec / 60)}m ${Math.round(thumb.durationSec % 60)}s`
+                            : ''
+                        } · ${isId ? 'Mode ringan' : 'Lightweight mode'}`
                   : deferLargeVideoThumb && !thumbFailed
                     ? isId
-                      ? 'Mode hemat memori aktif untuk video besar (> 48 MB). Klik tombol di samping bila ingin mengambil 1 cuplikan frame.'
+                      ? 'Mode hemat memori aktif untuk video besar (> 48 MB). Klik tombol di samping untuk mengambil 1 cuplikan frame.'
                       : 'Memory-saver active for large videos (> 48 MB). Click the button to capture 1 frame preview.'
                     : isId
                       ? 'Pratinjau codec sumber tidak didukung oleh browser, konversi tetap berjalan di server.'
                       : 'Source codec preview not decoded by browser; server conversion still works normally.'}
             </p>
           </div>
-          {!thumb && !thumbLoading && (
-            <button
-              type="button"
-              onClick={() => void loadThumbnail()}
-              className="shrink-0 px-2.5 py-1.5 text-[11px] font-medium rounded border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
-            >
-              {deferLargeVideoThumb && !thumbFailed
-                ? isId
-                  ? 'Muat Pratinjau Frame (Hemat Memori)'
-                  : 'Load Frame Preview (Low-RAM)'
-                : isId
-                  ? 'Ambil Frame'
-                  : 'Capture Frame'}
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenVisualStudio && (
+              <button
+                type="button"
+                onClick={() => onOpenVisualStudio(item)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium rounded border border-blue-200 dark:border-blue-500/40 bg-blue-50/70 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/20 cursor-pointer whitespace-nowrap"
+              >
+                <Crop className="w-3 h-3" />
+                {isId ? 'Edit di Kanvas' : 'Edit Canvas'}
+              </button>
+            )}
+            {!thumb && !thumbLoading && (
+              <button
+                type="button"
+                onClick={() => void loadThumbnail()}
+                className="shrink-0 px-2.5 py-1.5 text-[11px] font-medium rounded border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer whitespace-nowrap"
+              >
+                {deferLargeVideoThumb && !thumbFailed
+                  ? isId
+                    ? 'Muat Frame'
+                    : 'Load Frame'
+                  : isId
+                    ? 'Ambil Frame'
+                    : 'Capture Frame'}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -507,7 +595,7 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             )}
 
             {capabilities.supportsResolution && opts.resolution === 'custom' && (
-              <div className="sm:col-span-2 grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div className="sm:col-span-2 lg:col-span-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div>
                   <label className={labelCls} htmlFor={`vcw-${item.id}`}>
                     {isId ? 'Lebar Kustom (px)' : 'Custom Width (px)'}
@@ -518,7 +606,7 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                     min={32}
                     max={7680}
                     step={2}
-                    placeholder="mis. 320"
+                    placeholder="mis. 1920"
                     value={opts.videoCustomWidth ?? ''}
                     onChange={(e) =>
                       onUpdateOptions(item.id, {
@@ -538,7 +626,7 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                     min={32}
                     max={4320}
                     step={2}
-                    placeholder="mis. 180"
+                    placeholder="mis. 1080"
                     value={opts.videoCustomHeight ?? ''}
                     onChange={(e) =>
                       onUpdateOptions(item.id, {
@@ -549,6 +637,26 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   />
                 </div>
                 <div>
+                  <label className={labelCls} htmlFor={`vfit-${item.id}`}>
+                    {isId ? 'Mode Fit Video' : 'Video Fit Mode'}
+                  </label>
+                  <select
+                    id={`vfit-${item.id}`}
+                    value={opts.resizeMode || 'contain'}
+                    onChange={(e) =>
+                      onUpdateOptions(item.id, {
+                        resizeMode: e.target.value as ImageResizeMode,
+                      })
+                    }
+                    className={inputCls}
+                  >
+                    <option value="contain">{isId ? 'Proporsional (Fit)' : 'Proportional (Fit)'}</option>
+                    <option value="cover">{isId ? 'Potong Tepat (Cover)' : 'Exact Crop (Cover)'}</option>
+                    <option value="pad">{isId ? 'Kanvas + Pad' : 'Canvas + Pad'}</option>
+                    <option value="stretch">{isId ? 'Regangkan (Stretch)' : 'Stretch'}</option>
+                  </select>
+                </div>
+                <div>
                   <label className={labelCls} htmlFor={`vscale-${item.id}`}>
                     {isId ? 'Detail Scaling' : 'Scaling Detail'}
                   </label>
@@ -557,14 +665,15 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                     value={opts.videoScaleFilter || 'lanczos'}
                     onChange={(e) =>
                       onUpdateOptions(item.id, {
-                        videoScaleFilter: e.target.value as 'lanczos' | 'bicubic' | 'bilinear',
+                        videoScaleFilter: e.target.value as 'lanczos' | 'bicubic' | 'bilinear' | 'neighbor',
                       })
                     }
                     className={inputCls}
                   >
-                    <option value="lanczos">Lanczos ({isId ? 'Tajam / Detail' : 'Sharp / Detailed'})</option>
+                    <option value="lanczos">Lanczos ({isId ? 'Tajam / Upscale' : 'Sharp / Upscale'})</option>
                     <option value="bicubic">Bicubic ({isId ? 'Seimbang' : 'Balanced'})</option>
                     <option value="bilinear">Bilinear ({isId ? 'Cepat' : 'Fast'})</option>
+                    <option value="neighbor">Neighbor ({isId ? 'Pixel-Art' : 'Pixel-Art'})</option>
                   </select>
                 </div>
               </div>
@@ -574,6 +683,9 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
               (opts.resolution === '240p' ||
                 opts.resolution === '144p' ||
                 opts.resolution === '96p' ||
+                opts.resolution === '1080p' ||
+                opts.resolution === '1440p' ||
+                opts.resolution === '2160p' ||
                 opts.resolution === 'custom') && (
                 <div className="sm:col-span-2 lg:col-span-3">
                   <label className="inline-flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
@@ -585,8 +697,8 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                     />
                     <span>
                       {isId
-                        ? 'Aktifkan penajaman detail (Unsharp) agar teks & objek tetap jelas di resolusi rendah (240p / 144p / 96p / Kustom)'
-                        : 'Enable detail sharpening (Unsharp) to keep text & edges crisp at low resolutions (240p / 144p / 96p / Custom)'}
+                        ? 'Aktifkan penajaman detail (Unsharp) agar tepi & teks tetap tajam saat upscale maupun resolusi rendah'
+                        : 'Enable detail sharpening (Unsharp) to keep edges & text crisp during upscaling or low resolutions'}
                     </span>
                   </label>
                 </div>
@@ -601,11 +713,18 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   id={`ar-${item.id}`}
                   aria-label={isId ? 'Rasio Aspek' : 'Aspect Ratio'}
                   value={opts.aspectRatio || 'original'}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextAr = e.target.value as ConversionOptions['aspectRatio'];
                     onUpdateOptions(item.id, {
-                      aspectRatio: e.target.value as ConversionOptions['aspectRatio'],
-                    })
-                  }
+                      aspectRatio: nextAr,
+                      ...(nextAr === 'custom'
+                        ? {
+                            customAspectWidth: opts.customAspectWidth ?? 16,
+                            customAspectHeight: opts.customAspectHeight ?? 10,
+                          }
+                        : {}),
+                    });
+                  }}
                   className={inputCls}
                 >
                   <option value="original">{isId ? 'Asli (Original)' : 'Original'}</option>
@@ -614,7 +733,40 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   <option value="4:3">4:3 (Klasik)</option>
                   <option value="1:1">1:1 (Persegi / Feed)</option>
                   <option value="21:9">21:9 (Ultrawide)</option>
+                  <option value="custom">{isId ? 'Kustom (W : H)' : 'Custom (W : H)'}</option>
                 </select>
+                {opts.aspectRatio === 'custom' && (
+                  <div className="grid grid-cols-2 gap-1.5 mt-1.5">
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      aria-label={isId ? 'Rasio Lebar Video' : 'Video Custom Aspect Width'}
+                      placeholder="16"
+                      value={opts.customAspectWidth ?? 16}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          customAspectWidth: e.target.value ? Number(e.target.value) : 16,
+                        })
+                      }
+                      className={inputCls}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      aria-label={isId ? 'Rasio Tinggi Video' : 'Video Custom Aspect Height'}
+                      placeholder="10"
+                      value={opts.customAspectHeight ?? 10}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          customAspectHeight: e.target.value ? Number(e.target.value) : 10,
+                        })
+                      }
+                      className={inputCls}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1259,11 +1411,18 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   id={`imgar-${item.id}`}
                   aria-label={isId ? 'Rasio Aspek Gambar' : 'Image Aspect Ratio'}
                   value={opts.aspectRatio || 'original'}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextAr = e.target.value as ConversionOptions['aspectRatio'];
                     onUpdateOptions(item.id, {
-                      aspectRatio: e.target.value as ConversionOptions['aspectRatio'],
-                    })
-                  }
+                      aspectRatio: nextAr,
+                      ...(nextAr === 'custom'
+                        ? {
+                            customAspectWidth: opts.customAspectWidth ?? 16,
+                            customAspectHeight: opts.customAspectHeight ?? 10,
+                          }
+                        : {}),
+                    });
+                  }}
                   className={inputCls}
                 >
                   <option value="original">{isId ? 'Asli (Original)' : 'Original'}</option>
@@ -1274,7 +1433,41 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
                   <option value="9:16">9:16 (Story)</option>
                   <option value="3:2">3:2 (DSLR)</option>
                   <option value="4:5">4:5 (Feed)</option>
+                  <option value="21:9">21:9 (Ultrawide)</option>
+                  <option value="custom">{isId ? 'Kustom (W : H)' : 'Custom (W : H)'}</option>
                 </select>
+                {opts.aspectRatio === 'custom' && (
+                  <div className="grid grid-cols-2 gap-1.5 mt-1.5">
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      aria-label={isId ? 'Rasio Lebar Kustom' : 'Custom Aspect Width'}
+                      placeholder="16"
+                      value={opts.customAspectWidth ?? 16}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          customAspectWidth: e.target.value ? Number(e.target.value) : 16,
+                        })
+                      }
+                      className={inputCls}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      aria-label={isId ? 'Rasio Tinggi Kustom' : 'Custom Aspect Height'}
+                      placeholder="10"
+                      value={opts.customAspectHeight ?? 10}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          customAspectHeight: e.target.value ? Number(e.target.value) : 10,
+                        })
+                      }
+                      className={inputCls}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1306,45 +1499,165 @@ export const FileAdvancedOptionsPanel: React.FC<FileAdvancedOptionsPanelProps> =
             )}
 
             {capabilities.supportsResizeDimensions && (
-              <div className="grid grid-cols-2 gap-1.5">
-                <div>
-                  <label className={labelCls} htmlFor={`imgw-${item.id}`}>
-                    {isId ? 'Maks Lebar' : 'Max Width'}
-                  </label>
-                  <input
-                    id={`imgw-${item.id}`}
-                    type="number"
-                    min={16}
-                    max={12000}
-                    placeholder="px"
-                    value={opts.maxWidth || ''}
-                    onChange={(e) =>
-                      onUpdateOptions(item.id, {
-                        maxWidth: e.target.value ? Number(e.target.value) : undefined,
-                      })
-                    }
-                    className={inputCls}
-                  />
+              <div className="sm:col-span-2 lg:col-span-4 pt-2 border-t border-gray-200 dark:border-gray-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-gray-700 dark:text-gray-300">
+                    {isId
+                      ? 'Ubah Ukuran Gambar / Vektor (Upscale Tajam & Downscale)'
+                      : 'Resize Image / Vector (Crisp Upscale & Downscale)'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {QUICK_IMAGE_SIZE_PRESETS.map((preset) => {
+                      const active = opts.maxWidth === preset.width && opts.maxHeight === preset.height;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          title={preset.hint[lang]}
+                          onClick={() =>
+                            onUpdateOptions(item.id, {
+                              maxWidth: preset.width,
+                              maxHeight: preset.height,
+                              resizeMode: opts.resizeMode || preset.recommendedMode,
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded text-[10px] font-mono tabular-nums border transition-colors cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'bg-white dark:bg-[#13161C] border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:border-blue-500'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div>
-                  <label className={labelCls} htmlFor={`imgh-${item.id}`}>
-                    {isId ? 'Maks Tinggi' : 'Max Height'}
-                  </label>
-                  <input
-                    id={`imgh-${item.id}`}
-                    type="number"
-                    min={16}
-                    max={12000}
-                    placeholder="px"
-                    value={opts.maxHeight || ''}
-                    onChange={(e) =>
-                      onUpdateOptions(item.id, {
-                        maxHeight: e.target.value ? Number(e.target.value) : undefined,
-                      })
-                    }
-                    className={inputCls}
-                  />
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div>
+                    <label className={labelCls} htmlFor={`imgw-${item.id}`}>
+                      {isId ? 'Lebar (px)' : 'Width (px)'}
+                    </label>
+                    <input
+                      id={`imgw-${item.id}`}
+                      type="number"
+                      min={16}
+                      max={12000}
+                      placeholder={isId ? 'Otomatis' : 'Auto'}
+                      value={opts.maxWidth || ''}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          maxWidth: e.target.value ? Number(e.target.value) : undefined,
+                        })
+                      }
+                      className={`${inputCls} font-mono tabular-nums`}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor={`imgh-${item.id}`}>
+                      {isId ? 'Tinggi (px)' : 'Height (px)'}
+                    </label>
+                    <input
+                      id={`imgh-${item.id}`}
+                      type="number"
+                      min={16}
+                      max={12000}
+                      placeholder={isId ? 'Otomatis' : 'Auto'}
+                      value={opts.maxHeight || ''}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          maxHeight: e.target.value ? Number(e.target.value) : undefined,
+                        })
+                      }
+                      className={`${inputCls} font-mono tabular-nums`}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor={`imgfit-${item.id}`}>
+                      {isId ? 'Mode Penyesuaian' : 'Resize Fit Mode'}
+                    </label>
+                    <select
+                      id={`imgfit-${item.id}`}
+                      aria-label={isId ? 'Mode Penyesuaian Ukuran' : 'Resize Fit Mode'}
+                      value={opts.resizeMode || 'contain'}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          resizeMode: e.target.value as ImageResizeMode,
+                        })
+                      }
+                      className={inputCls}
+                    >
+                      <option value="contain">{isId ? 'Proporsional (Fit)' : 'Proportional (Fit)'}</option>
+                      <option value="cover">{isId ? 'Potong Tepat (Cover)' : 'Exact Crop (Cover)'}</option>
+                      <option value="pad">{isId ? 'Kanvas + Latar (Pad)' : 'Exact Canvas (Pad)'}</option>
+                      <option value="stretch">{isId ? 'Regangkan (Stretch)' : 'Stretch'}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor={`imgup-${item.id}`}>
+                      {isId ? 'Metode Skala' : 'Scale Quality'}
+                    </label>
+                    <select
+                      id={`imgup-${item.id}`}
+                      aria-label={isId ? 'Metode Skala Gambar' : 'Image Scaling Method'}
+                      value={opts.upscaleMode || 'sharp'}
+                      onChange={(e) =>
+                        onUpdateOptions(item.id, {
+                          upscaleMode: e.target.value as ImageUpscaleMode,
+                        })
+                      }
+                      className={inputCls}
+                    >
+                      <option value="sharp">{isId ? 'Tajam Bertahap (Unsharp)' : 'Stepped Sharp (Unsharp)'}</option>
+                      <option value="smooth">{isId ? 'Halus (Foto)' : 'Smooth (Photo)'}</option>
+                      <option value="pixel">{isId ? 'Pixel-Art (Nearest)' : 'Pixel-Art (Nearest)'}</option>
+                    </select>
+                  </div>
                 </div>
+
+                {/* Live Projected Output Dimensions */}
+                {(() => {
+                  const previewW = thumb?.width || 512;
+                  const previewH = thumb?.height || 512;
+                  const isVec = Boolean(thumb?.isVector || item.sourceExt.toLowerCase() === 'svg');
+                  const plan = computeImageResizePlan({
+                    sourceWidth: previewW,
+                    sourceHeight: previewH,
+                    targetExt: item.targetExt,
+                    options: opts,
+                    isVectorSource: isVec,
+                    enforceBrowserCanvasLimit: true,
+                  });
+                  return (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-gray-600 dark:text-gray-400">
+                      <span>
+                        {isId ? 'Proyeksi keluaran:' : 'Projected output:'}{' '}
+                        <strong className="text-blue-700 dark:text-blue-400">
+                          {plan.canvasW} × {plan.canvasH} px
+                        </strong>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {isVec
+                          ? isId
+                            ? 'Render ulang vektor langsung (tanpa blur)'
+                            : 'Direct lossless vector rasterization'
+                          : plan.isUpscale
+                            ? isId
+                              ? `Upscale ${plan.scaleFactor.toFixed(1)}× (${plan.upscaleMode === 'pixel' ? 'Pixel-Art' : plan.upscaleMode === 'smooth' ? 'Halus' : 'Tajam bertahap'})`
+                              : `Upscale ${plan.scaleFactor.toFixed(1)}× (${plan.upscaleMode})`
+                            : plan.isDownscale
+                              ? isId
+                                ? 'Downscale presisi'
+                                : 'Precision downscale'
+                              : isId
+                                ? 'Sesuai ukuran sumber'
+                                : 'Original size'}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>

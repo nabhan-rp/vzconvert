@@ -1,4 +1,5 @@
-import type { ConversionOptions, OcrLanguageCode } from '../types/converter';
+import type { ConversionOptions, ImageResizeMode, ImageUpscaleMode, OcrLanguageCode } from '../types/converter';
+import { resolveAspectRatioFloat, sanitizeCropRect } from './resizeGeometry';
 
 export type AdvancedOptionGroup =
   | 'video'
@@ -190,7 +191,9 @@ export function getAdvancedOptionsCapabilities(
   const dst = normalizeExtLower(targetExtRaw);
 
   const supportsThumbnailPreview =
-    THUMBNAIL_VIDEO_SOURCES.has(src) || THUMBNAIL_IMAGE_SOURCES.has(src);
+    THUMBNAIL_VIDEO_SOURCES.has(src) ||
+    THUMBNAIL_IMAGE_SOURCES.has(src) ||
+    AUDIO_OUTPUT_EXTS.has(src);
   const supportsOcr = OCR_SOURCE_EXTS.has(src) && OCR_TARGET_EXTS.has(dst);
 
   const base: AdvancedOptionsCapabilities = {
@@ -374,11 +377,13 @@ const ALLOWED_VIDEO_BITRATES = new Set(['auto', '500k', '1000k', '1500k', '2500k
 const ALLOWED_AUDIO_BITRATES = new Set(['auto', '64k', '96k', '128k', '160k', '192k', '256k', '320k']);
 const ALLOWED_FPS = new Set([12, 15, 24, 25, 30, 48, 50, 60, 120]);
 const ALLOWED_SLOW_MOTION = new Set(['none', '0.75x', '0.5x', '0.25x']);
-const ALLOWED_ASPECT_RATIOS = new Set(['original', '16:9', '9:16', '4:3', '3:4', '1:1', '21:9', '3:2', '4:5']);
+const ALLOWED_ASPECT_RATIOS = new Set(['original', '16:9', '9:16', '4:3', '3:4', '1:1', '21:9', '3:2', '4:5', 'custom']);
+const ALLOWED_RESIZE_MODES = new Set<ImageResizeMode>(['contain', 'cover', 'pad', 'stretch']);
+const ALLOWED_UPSCALE_MODES = new Set<ImageUpscaleMode>(['sharp', 'smooth', 'pixel']);
 const ALLOWED_RESOLUTIONS = new Set([
   'original', '2160p', '1440p', '1080p', '720p', '480p', '360p', '240p', '144p', '96p', 'custom',
 ]);
-const ALLOWED_SCALE_FILTERS = new Set(['lanczos', 'bicubic', 'bilinear']);
+const ALLOWED_SCALE_FILTERS = new Set(['lanczos', 'bicubic', 'bilinear', 'neighbor']);
 const ALLOWED_SPLIT_MODES = new Set(['ranges', 'equal_parts', 'fixed_duration']);
 const ALLOWED_ARCHIVE_MERGE_MODES = new Set(['extract_repack', 'nested_zip']);
 const ALLOWED_ROTATE = new Set([0, 90, 180, 270]);
@@ -502,12 +507,32 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   const maxHeight = clampInt(input.maxHeight, 16, 12000);
   if (maxHeight !== undefined) out.maxHeight = maxHeight;
 
+  if (typeof input.resizeMode === 'string' && ALLOWED_RESIZE_MODES.has(input.resizeMode as ImageResizeMode)) {
+    out.resizeMode = input.resizeMode as ImageResizeMode;
+  }
+
+  if (typeof input.upscaleMode === 'string' && ALLOWED_UPSCALE_MODES.has(input.upscaleMode as ImageUpscaleMode)) {
+    out.upscaleMode = input.upscaleMode as ImageUpscaleMode;
+  }
+
   if (typeof input.backgroundHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(input.backgroundHex.trim())) {
     out.backgroundHex = input.backgroundHex.trim().toLowerCase();
   }
 
   if (typeof input.aspectRatio === 'string' && ALLOWED_ASPECT_RATIOS.has(input.aspectRatio)) {
     out.aspectRatio = input.aspectRatio as ConversionOptions['aspectRatio'];
+  }
+
+  const customAspectWidth = clampFloat(input.customAspectWidth, 1, 999);
+  const customAspectHeight = clampFloat(input.customAspectHeight, 1, 999);
+  if (customAspectWidth !== undefined && customAspectHeight !== undefined) {
+    out.customAspectWidth = Number(customAspectWidth.toFixed(2));
+    out.customAspectHeight = Number(customAspectHeight.toFixed(2));
+  }
+
+  const safeCrop = sanitizeCropRect(input.cropRect);
+  if (safeCrop) {
+    out.cropRect = safeCrop;
   }
 
   const rotateNum = Number(input.rotate);
@@ -565,7 +590,7 @@ export function sanitizeConversionOptions(raw: unknown): ConversionOptions {
   const videoCustomHeight = clampInt(input.videoCustomHeight, 32, 4320);
   if (videoCustomHeight !== undefined) out.videoCustomHeight = videoCustomHeight - (videoCustomHeight % 2);
   if (typeof input.videoScaleFilter === 'string' && ALLOWED_SCALE_FILTERS.has(input.videoScaleFilter)) {
-    out.videoScaleFilter = input.videoScaleFilter as 'lanczos' | 'bicubic' | 'bilinear';
+    out.videoScaleFilter = input.videoScaleFilter as 'lanczos' | 'bicubic' | 'bilinear' | 'neighbor';
   }
   if (typeof input.videoSharpen === 'boolean') out.videoSharpen = input.videoSharpen;
 
@@ -862,21 +887,52 @@ export function buildSafeFfmpegArgs(
     else if (opts.rotate === 180) filters.push('transpose=1,transpose=1');
     else if (opts.rotate === 270) filters.push('transpose=2');
 
-    // Aspect ratio center-crop
-    if (opts.aspectRatio && opts.aspectRatio !== 'original' && ASPECT_RATIO_FLOAT[opts.aspectRatio]) {
-      const ar = ASPECT_RATIO_FLOAT[opts.aspectRatio];
-      filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
+    // Visual studio normalized crop rectangle (applied before aspect ratio & scaling)
+    if (opts.cropRect) {
+      const { x, y, w, h } = opts.cropRect;
+      filters.push(
+        `crop='max(2,trunc(iw*${w}/2)*2)':'max(2,trunc(ih*${h}/2)*2)':'trunc(iw*${x}/2)*2':'trunc(ih*${y}/2)*2'`
+      );
     }
 
-    // Resolution scaling (supports presets down to 240p/144p/96p + custom WxH + scaling algorithm + sharpen detail)
-    const scaleFlags = opts.videoScaleFilter || 'lanczos';
+    // Aspect ratio center-crop (supports built-in presets + custom W:H)
+    const ar = resolveAspectRatioFloat(opts.aspectRatio, opts.customAspectWidth, opts.customAspectHeight);
+    if (ar) {
+      const arStr = Number(ar.toFixed(6));
+      filters.push(`crop='if(gt(iw/ih,${arStr}),trunc(ih*(${arStr})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${arStr}),trunc(ih/2)*2,trunc(iw/(${arStr})/2)*2)'`);
+    }
+
+    // Resolution scaling (supports both upscale and downscale, fit modes contain/cover/pad/stretch, and pixel-art neighbor)
+    const scaleFlags = opts.videoScaleFilter || (opts.upscaleMode === 'pixel' ? 'neighbor' : 'lanczos');
+    const vResizeMode = opts.resizeMode || 'contain';
     if (opts.resolution === 'custom' && (opts.videoCustomWidth || opts.videoCustomHeight)) {
       const cw = opts.videoCustomWidth ? Math.max(32, opts.videoCustomWidth - (opts.videoCustomWidth % 2)) : -2;
       const ch = opts.videoCustomHeight ? Math.max(32, opts.videoCustomHeight - (opts.videoCustomHeight % 2)) : -2;
-      filters.push(`scale=${cw}:${ch}:flags=${scaleFlags}`);
+      if (cw !== -2 && ch !== -2) {
+        if (vResizeMode === 'cover') {
+          filters.push(
+            `scale=${cw}:${ch}:force_original_aspect_ratio=increase:flags=${scaleFlags},crop=${cw}:${ch}`
+          );
+        } else if (vResizeMode === 'pad') {
+          const padHex = opts.backgroundHex ? opts.backgroundHex.replace('#', '0x') : 'black';
+          filters.push(
+            `scale=${cw}:${ch}:force_original_aspect_ratio=decrease:flags=${scaleFlags},pad=${cw}:${ch}:(ow-iw)/2:(oh-ih)/2:color=${padHex}`
+          );
+        } else if (vResizeMode === 'contain') {
+          filters.push(
+            `scale=${cw}:${ch}:force_original_aspect_ratio=decrease:flags=${scaleFlags},scale=trunc(iw/2)*2:trunc(ih/2)*2`
+          );
+        } else {
+          // 'stretch'
+          filters.push(`scale=${cw}:${ch}:flags=${scaleFlags}`);
+        }
+      } else {
+        filters.push(`scale=${cw}:${ch}:flags=${scaleFlags}`);
+      }
     } else if (opts.resolution && opts.resolution !== 'original' && RESOLUTION_HEIGHT[opts.resolution]) {
+      // Allow intentional upscaling & downscaling to the requested target height with Lanczos/selected filter
       const targetH = RESOLUTION_HEIGHT[opts.resolution];
-      filters.push(`scale=-2:'min(${targetH},ih)':flags=${scaleFlags}`);
+      filters.push(`scale=-2:${targetH}:flags=${scaleFlags}`);
     } else if (!isGif && (dst === '3gp' || dst === '3g2' || dst === 'mp4' || dst === 'mov' || dst === 'mkv' || dst === 'm4v')) {
       // Ensure even dimensions for H.264/MPEG4 yuv420p compatibility
       filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');

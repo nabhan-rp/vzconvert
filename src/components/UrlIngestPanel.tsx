@@ -485,8 +485,8 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
             <span>
               {mode === 'converter_batch'
                 ? isId
-                  ? 'Konversi dari Tautan URL (Penarikan Langsung Server-ke-R2 · 0 Byte Kuota Klien)'
-                  : 'Convert from URL Links (Direct Server-to-R2 Pull · 0 Byte Client Quota)'
+                  ? 'Konversi dari Tautan URL (Penarikan Langsung di Server · 0 Byte Kuota Klien)'
+                  : 'Convert from URL Links (Direct Server Pull · 0 Byte Client Quota)'
                 : mode === 'pdf_studio'
                   ? isId
                     ? 'Muat PDF / Gambar dari Tautan URL via Server'
@@ -855,8 +855,8 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             {isId
-              ? 'Server-to-R2 Stream ($0 Ingress) · Auto-Probe Metadata & Proteksi SSRF/Magic-Byte Aktif'
-              : 'Server-to-R2 Stream ($0 Ingress) · Auto-Probe Metadata & SSRF/Magic-Byte Guard Active'}
+              ? 'Penarikan Langsung Server (0 Byte Kuota Klien) · Auto-Probe Metadata & Proteksi SSRF/Magic-Byte Aktif'
+              : 'Direct Server Stream (0 Byte Client Quota) · Auto-Probe Metadata & SSRF/Magic-Byte Guard Active'}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -867,7 +867,7 @@ export const UrlIngestPanel: React.FC<UrlIngestPanelProps> = ({
                 className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-300 dark:border-[#2A303E] bg-white dark:bg-[#181C24] hover:bg-slate-100 dark:hover:bg-[#1E2430] text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
               >
                 <ShieldCheck className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
-                <span>{isId ? 'SSO 50 URL & 4× MB' : 'SSO 50 URLs & 4× MB'}</span>
+                <span>{isId ? 'Akun VZ: 50 URL & 4× MB' : 'VZ Account: 50 URLs & 4× MB'}</span>
               </button>
             ) : null}
 

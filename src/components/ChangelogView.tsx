@@ -15,7 +15,7 @@ const TAG_LABELS: Record<ChangelogCategoryTag | 'all', { id: string; en: string 
   all: { id: 'Semua Rilis', en: 'All Releases' },
   architecture: { id: 'Arsitektur & 4-Tier Container', en: 'Architecture & 4-Tier Containers' },
   formats: { id: 'Format & OCR', en: 'Formats & OCR' },
-  security: { id: 'Keamanan & SSO Auth0', en: 'Security & Auth0 SSO' },
+  security: { id: 'Keamanan & Akun VZ', en: 'Security & VZ Account' },
   seo: { id: 'SEO & AI Crawler', en: 'SEO & AI Crawlers' },
 };
 
@@ -71,8 +71,8 @@ export const ChangelogView: React.FC<ChangelogViewProps> = ({ lang }) => {
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
             {lang === 'id'
-              ? `Catatan evolusi teknis VZ Convert dari v0.1.0-dev hingga ${APP_VERSION} mencakup arsitektur Hybrid Multi-Pool 4-Tier Containers (scale-to-zero, penjadwal multi-slot & Smart Quota Guard), Mode Konversi Offline PWA, penguatan keamanan Galbay SSO, serta indeks AI crawler.`
-              : `Technical release history for VZ Convert from v0.1.0-dev to ${APP_VERSION} covering the Hybrid Multi-Pool 4-Tier Containers architecture (scale-to-zero, multi-slot scheduler & Smart Quota Guard), PWA Offline Conversion Mode, Galbay SSO hardening, and AI crawler manifests.`}
+              ? `Catatan evolusi teknis VZ Convert dari v0.1.0-dev hingga ${APP_VERSION} mencakup arsitektur Hybrid Multi-Pool 4-Tier (scale-to-zero, penjadwal multi-slot & Smart Quota Guard), Mode Konversi Offline PWA, autentikasi Akun VZ OIDC PKCE, serta indeks AI crawler.`
+              : `Technical release history for VZ Convert from v0.1.0-dev to ${APP_VERSION} covering the Hybrid Multi-Pool 4-Tier architecture (scale-to-zero, multi-slot scheduler & Smart Quota Guard), PWA Offline Conversion Mode, VZ Account OIDC PKCE hardening, and AI crawler manifests.`}
           </p>
         </div>
 

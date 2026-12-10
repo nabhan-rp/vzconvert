@@ -66,6 +66,12 @@ import {
   isLocalAdobeCorelFormat,
   parseAdobeCorelFile,
 } from './adobeCorelEngine';
+import {
+  computeImageResizePlan,
+  parseFirstTimeRange,
+  parseSvgDimensions,
+  prepareSvgForTargetRaster,
+} from './resizeGeometry';
 
 const LOCAL_DOC_TARGETS = new Set(['md', 'txt', 'html', 'rtf', 'docx', 'odt', 'vzdoc', 'vzform', 'epub', 'pdf', 'json', 'csv']);
 const LOCAL_IMAGE_TARGETS = new Set(['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'ico', 'svg', 'pdf', 'txt', 'docx', 'md', 'json', 'csv', 'html']);
@@ -203,61 +209,218 @@ async function loadImageElement(blob: Blob): Promise<HTMLImageElement> {
   }
 }
 
-async function convertImageInBrowser(
-  file: File,
-  targetExt: string,
-  options: ConversionOptions
-): Promise<{ blob: Blob; mimeType: string; notes?: string; previewDataUrl?: string }> {
-  const img = await loadImageElement(file);
-  const srcW = img.naturalWidth || 800;
-  const srcH = img.naturalHeight || 600;
+/**
+ * Applies a calibrated 3×3 luminance-preserving Unsharp Mask directly on RGBA pixels
+ * so upscaled raster images retain crisp edges without color fringing or harsh halos.
+ */
+function applyCalibratedUnsharpMask(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  amount: number
+): void {
+  if (width * height > 16_000_000 || amount <= 0.02 || width < 3 || height < 3) return;
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const src = imgData.data;
+  const out = new Uint8ClampedArray(src.length);
+  out.set(src);
 
-  // Optional center-crop by requested aspectRatio
-  let cropX = 0;
-  let cropY = 0;
-  let cropW = srcW;
-  let cropH = srcH;
-  const AR_TABLE: Record<string, number> = {
-    '16:9': 16 / 9,
-    '9:16': 9 / 16,
-    '4:3': 4 / 3,
-    '3:4': 3 / 4,
-    '1:1': 1,
-    '21:9': 21 / 9,
-    '3:2': 3 / 2,
-    '4:5': 4 / 5,
-  };
-  if (options.aspectRatio && options.aspectRatio !== 'original' && AR_TABLE[options.aspectRatio]) {
-    const desired = AR_TABLE[options.aspectRatio];
-    const current = srcW / srcH;
-    if (current > desired) {
-      cropW = Math.max(1, Math.round(srcH * desired));
-      cropX = Math.floor((srcW - cropW) / 2);
-    } else if (current < desired) {
-      cropH = Math.max(1, Math.round(srcW / desired));
-      cropY = Math.floor((srcH - cropH) / 2);
+  const rowStride = width * 4;
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * rowStride;
+    for (let x = 1; x < width - 1; x++) {
+      const i = rowOff + x * 4;
+      // Preserve fully transparent pixels untouched
+      if (src[i + 3] === 0) continue;
+      for (let c = 0; c < 3; c++) {
+        const idx = i + c;
+        const center = src[idx];
+        // Gaussian-like 3×3 blur kernel (weights: center 4, edges 2, corners 1 -> sum 16)
+        const blur =
+          (src[idx - rowStride - 4] +
+            src[idx - rowStride] * 2 +
+            src[idx - rowStride + 4] +
+            src[idx - 4] * 2 +
+            center * 4 +
+            src[idx + 4] * 2 +
+            src[idx + rowStride - 4] +
+            src[idx + rowStride] * 2 +
+            src[idx + rowStride + 4]) >>
+          4;
+        const diff = center - blur;
+        // Subtle noise floor threshold (3/255) avoids amplifying JPEG grain
+        if (Math.abs(diff) > 3) {
+          out[idx] = Math.max(0, Math.min(255, Math.round(center + diff * amount)));
+        }
+      }
     }
   }
 
-  const rot = options.rotate === 90 || options.rotate === 180 || options.rotate === 270 ? options.rotate : 0;
-  const swapped = rot === 90 || rot === 270;
-  let targetW = swapped ? cropH : cropW;
-  let targetH = swapped ? cropW : cropH;
+  imgData.data.set(out);
+  ctx.putImageData(imgData, 0, 0);
+}
 
-  if (targetExt === 'ico') {
-    targetW = Math.min(options.maxWidth || 64, 256);
-    targetH = targetW;
+/**
+ * Progressive stepped resampling canvas helper (at most 2× per step up, 0.5× per step down).
+ * Produces significantly sharper results than single-pass Canvas drawImage on large scale changes.
+ */
+function resampleSourceToCanvas(params: {
+  source: CanvasImageSource;
+  cropX: number;
+  cropY: number;
+  cropW: number;
+  cropH: number;
+  targetW: number;
+  targetH: number;
+  upscaleMode: 'sharp' | 'smooth' | 'pixel';
+  scaleFactor: number;
+}): HTMLCanvasElement {
+  const { source, cropX, cropY, cropW, cropH, targetW, targetH, upscaleMode, scaleFactor } = params;
+
+  // Step 0: Isolate the cropped source region into a clean canvas
+  let current = document.createElement('canvas');
+  current.width = Math.max(1, cropW);
+  current.height = Math.max(1, cropH);
+  const c0 = current.getContext('2d');
+  if (!c0) throw new Error('Kanvas 2D browser tidak tersedia.');
+  c0.imageSmoothingEnabled = upscaleMode !== 'pixel';
+  if (upscaleMode !== 'pixel') c0.imageSmoothingQuality = 'high';
+  c0.drawImage(source, cropX, cropY, cropW, cropH, 0, 0, current.width, current.height);
+
+  if (current.width === targetW && current.height === targetH) {
+    return current;
+  }
+
+  // Pixel-art / nearest-neighbor mode: crisp single-step integer/pixel scaling without blur
+  if (upscaleMode === 'pixel') {
+    const out = document.createElement('canvas');
+    out.width = targetW;
+    out.height = targetH;
+    const octx = out.getContext('2d');
+    if (!octx) throw new Error('Kanvas 2D browser tidak tersedia.');
+    octx.imageSmoothingEnabled = false;
+    octx.drawImage(current, 0, 0, current.width, current.height, 0, 0, targetW, targetH);
+    return out;
+  }
+
+  // Progressive stepped upscaling (<= 1.85× per step) and downscaling (>= 0.5× per step)
+  let safetySteps = 0;
+  while ((current.width !== targetW || current.height !== targetH) && safetySteps < 10) {
+    safetySteps += 1;
+    let nextW = targetW;
+    let nextH = targetH;
+
+    if (targetW > current.width * 1.85) {
+      nextW = Math.min(targetW, Math.round(current.width * 1.85));
+    } else if (targetW < current.width * 0.5) {
+      nextW = Math.max(targetW, Math.round(current.width * 0.5));
+    }
+
+    if (targetH > current.height * 1.85) {
+      nextH = Math.min(targetH, Math.round(current.height * 1.85));
+    } else if (targetH < current.height * 0.5) {
+      nextH = Math.max(targetH, Math.round(current.height * 0.5));
+    }
+
+    const stepCanvas = document.createElement('canvas');
+    stepCanvas.width = Math.max(1, nextW);
+    stepCanvas.height = Math.max(1, nextH);
+    const sctx = stepCanvas.getContext('2d');
+    if (!sctx) throw new Error('Kanvas 2D browser tidak tersedia.');
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(current, 0, 0, current.width, current.height, 0, 0, stepCanvas.width, stepCanvas.height);
+    current = stepCanvas;
+  }
+
+  // Apply gentle calibrated Unsharp Mask on sharp upscale to counter interpolation softness
+  if (upscaleMode === 'sharp' && scaleFactor > 1.05) {
+    const finalCtx = current.getContext('2d');
+    if (finalCtx) {
+      const amount = Math.min(0.68, 0.28 + Math.log2(scaleFactor) * 0.16);
+      applyCalibratedUnsharpMask(finalCtx, current.width, current.height, amount);
+    }
+  }
+
+  return current;
+}
+
+export async function convertImageInBrowser(
+  file: File,
+  targetExt: string,
+  options: ConversionOptions
+): Promise<{
+  blob: Blob;
+  mimeType: string;
+  notes?: string;
+  previewDataUrl?: string;
+  outputWidth: number;
+  outputHeight: number;
+}> {
+  const isSvgInput =
+    file.type === 'image/svg+xml' || /\.svg$/i.test(file.name);
+
+  let srcW: number;
+  let srcH: number;
+  let rawSvgText: string | null = null;
+  let loadedRasterImg: HTMLImageElement | null = null;
+
+  if (isSvgInput) {
+    rawSvgText = await file.text();
+    const svgMeta = parseSvgDimensions(rawSvgText);
+    srcW = svgMeta.intrinsicWidth;
+    srcH = svgMeta.intrinsicHeight;
   } else {
-    if (options.maxWidth && targetW > options.maxWidth) {
-      const ratio = options.maxWidth / targetW;
-      targetW = Math.round(options.maxWidth);
-      targetH = Math.max(1, Math.round(targetH * ratio));
-    }
-    if (options.maxHeight && targetH > options.maxHeight) {
-      const ratio = options.maxHeight / targetH;
-      targetH = Math.round(options.maxHeight);
-      targetW = Math.max(1, Math.round(targetW * ratio));
-    }
+    loadedRasterImg = await loadImageElement(file);
+    srcW = loadedRasterImg.naturalWidth || 800;
+    srcH = loadedRasterImg.naturalHeight || 600;
+  }
+
+  const plan = computeImageResizePlan({
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+    targetExt,
+    options,
+    isVectorSource: isSvgInput,
+    enforceBrowserCanvasLimit: true,
+  });
+
+  const targetW = plan.canvasW;
+  const targetH = plan.canvasH;
+  const rot = plan.rotate;
+  const swapped = rot === 90 || rot === 270;
+  const preRotDrawW = swapped ? plan.drawH : plan.drawW;
+  const preRotDrawH = swapped ? plan.drawW : plan.drawH;
+
+  // Build crisp pre-rotation bitmap:
+  // - For SVG: rewrite root <svg> width/height/viewBox directly to preRotDrawW × preRotDrawH so Chrome/Firefox/Safari rasterizes vector curves natively with ZERO 150×150 blur!
+  // - For Raster: progressive stepped resampling + calibrated Unsharp Mask (or Pixel-Art Nearest-Neighbor)
+  let preparedBitmap: CanvasImageSource;
+  if (isSvgInput && rawSvgText) {
+    const rewrittenSvg = prepareSvgForTargetRaster({
+      svgText: rawSvgText,
+      targetW: preRotDrawW,
+      targetH: preRotDrawH,
+      resizeMode: plan.resizeMode,
+      cropXRatio: plan.cropX / Math.max(1, srcW),
+      cropYRatio: plan.cropY / Math.max(1, srcH),
+      cropWRatio: plan.cropW / Math.max(1, srcW),
+      cropHRatio: plan.cropH / Math.max(1, srcH),
+    });
+    const svgBlob = new Blob([rewrittenSvg], { type: 'image/svg+xml;charset=utf-8' });
+    preparedBitmap = await loadImageElement(svgBlob);
+  } else {
+    preparedBitmap = resampleSourceToCanvas({
+      source: loadedRasterImg!,
+      cropX: plan.cropX,
+      cropY: plan.cropY,
+      cropW: plan.cropW,
+      cropH: plan.cropH,
+      targetW: preRotDrawW,
+      targetH: preRotDrawH,
+      upscaleMode: plan.upscaleMode,
+      scaleFactor: plan.scaleFactor,
+    });
   }
 
   const canvas = document.createElement('canvas');
@@ -266,26 +429,66 @@ async function convertImageInBrowser(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Kanvas 2D browser tidak tersedia.');
 
-  if (targetExt === 'jpg' || targetExt === 'jpeg' || targetExt === 'bmp') {
+  ctx.imageSmoothingEnabled = plan.upscaleMode !== 'pixel' || isSvgInput;
+  if (ctx.imageSmoothingEnabled) ctx.imageSmoothingQuality = 'high';
+
+  const shouldFillBg =
+    targetExt === 'jpg' ||
+    targetExt === 'jpeg' ||
+    targetExt === 'bmp' ||
+    (plan.resizeMode === 'pad' && Boolean(options.backgroundHex));
+
+  if (shouldFillBg) {
     ctx.fillStyle = options.backgroundHex || '#FFFFFF';
     ctx.fillRect(0, 0, targetW, targetH);
   }
 
   ctx.save();
   if (rot !== 0) {
-    ctx.translate(targetW / 2, targetH / 2);
+    ctx.translate(plan.drawX + plan.drawW / 2, plan.drawY + plan.drawH / 2);
     ctx.rotate((rot * Math.PI) / 180);
-    const drawW = swapped ? targetH : targetW;
-    const drawH = swapped ? targetW : targetH;
-    ctx.drawImage(img, cropX, cropY, cropW, cropH, -drawW / 2, -drawH / 2, drawW, drawH);
+    ctx.drawImage(preparedBitmap, -preRotDrawW / 2, -preRotDrawH / 2, preRotDrawW, preRotDrawH);
   } else {
-    ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, targetW, targetH);
+    ctx.drawImage(preparedBitmap, plan.drawX, plan.drawY, plan.drawW, plan.drawH);
   }
   ctx.restore();
 
-  const quality = Math.min(Math.max((options.quality ?? 86) / 100, 0.1), 1);
+  const quality = Math.min(Math.max((options.quality ?? 88) / 100, 0.1), 1);
+  const scaleTag = isSvgInput
+    ? 'Render vektor tajam'
+    : plan.isUpscale
+      ? plan.upscaleMode === 'pixel'
+        ? `Upscale Pixel-Art ${plan.scaleFactor.toFixed(1)}×`
+        : plan.upscaleMode === 'smooth'
+          ? `Upscale Halus ${plan.scaleFactor.toFixed(1)}×`
+          : `Upscale Tajam ${plan.scaleFactor.toFixed(1)}×`
+      : plan.isDownscale
+        ? 'Downscale presisi'
+        : 'Ukuran asli';
 
   if (targetExt === 'svg') {
+    if (isSvgInput && rawSvgText && rot === 0 && !options.backgroundHex) {
+      // Keep pure vector markup when SVG -> SVG is resized/cropped!
+      const pureSvg = prepareSvgForTargetRaster({
+        svgText: rawSvgText,
+        targetW,
+        targetH,
+        resizeMode: plan.resizeMode,
+        cropXRatio: plan.cropX / Math.max(1, srcW),
+        cropYRatio: plan.cropY / Math.max(1, srcH),
+        cropWRatio: plan.cropW / Math.max(1, srcW),
+        cropHRatio: plan.cropH / Math.max(1, srcH),
+      });
+      const blob = new Blob([pureSvg], { type: 'image/svg+xml;charset=utf-8' });
+      return {
+        blob,
+        mimeType: 'image/svg+xml',
+        previewDataUrl: canvas.toDataURL('image/png'),
+        outputWidth: targetW,
+        outputHeight: targetH,
+        notes: `SVG vektor murni (${targetW}×${targetH} px).`,
+      };
+    }
     const pngDataUrl = canvas.toDataURL('image/png');
     const svgText = `<svg xmlns="http://www.w3.org/2000/svg" width="${targetW}" height="${targetH}" viewBox="0 0 ${targetW} ${targetH}"><image href="${pngDataUrl}" width="${targetW}" height="${targetH}"/></svg>`;
     const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
@@ -293,7 +496,9 @@ async function convertImageInBrowser(
       blob,
       mimeType: 'image/svg+xml',
       previewDataUrl: pngDataUrl,
-      notes: `Dibungkus sebagai SVG tersemat (${targetW}×${targetH} px).`,
+      outputWidth: targetW,
+      outputHeight: targetH,
+      notes: `Dibungkus sebagai SVG tersemat (${targetW}×${targetH} px · ${scaleTag}).`,
     };
   }
 
@@ -304,7 +509,9 @@ async function convertImageInBrowser(
       blob: uint8ToBlob(bmpBytes, 'image/bmp'),
       mimeType: 'image/bmp',
       previewDataUrl: canvas.toDataURL('image/png'),
-      notes: `BMP 24-bit (${targetW}×${targetH} px).`,
+      outputWidth: targetW,
+      outputHeight: targetH,
+      notes: `BMP 24-bit (${targetW}×${targetH} px · ${scaleTag}).`,
     };
   }
 
@@ -318,7 +525,9 @@ async function convertImageInBrowser(
       blob: uint8ToBlob(icoBytes, 'image/x-icon'),
       mimeType: 'image/x-icon',
       previewDataUrl: canvas.toDataURL('image/png'),
-      notes: `Favicon ICO (${targetW}×${targetH} px).`,
+      outputWidth: targetW,
+      outputHeight: targetH,
+      notes: `Favicon ICO (${targetW}×${targetH} px · ${scaleTag}).`,
     };
   }
 
@@ -347,6 +556,8 @@ async function convertImageInBrowser(
       blob: uint8ToBlob(pdfRes.bytes, 'application/pdf'),
       mimeType: 'application/pdf',
       previewDataUrl: canvas.toDataURL('image/png'),
+      outputWidth: targetW,
+      outputHeight: targetH,
       notes: `Gambar disematkan ke halaman PDF (${options.pageSize || 'A4'} · ${targetW}×${targetH} px).`,
     };
   }
@@ -462,14 +673,17 @@ async function convertImageInBrowser(
     blob: finalBlob,
     mimeType: finalMime,
     previewDataUrl: canvas.toDataURL(finalMime === 'image/png' ? 'image/png' : 'image/webp', 0.8),
-    notes: fallbackNote || `${targetW}×${targetH} px · ${metadataNote}`,
+    outputWidth: targetW,
+    outputHeight: targetH,
+    notes: fallbackNote || `${targetW}×${targetH} px · ${scaleTag} · ${metadataNote}`,
   };
 }
 
 /**
  * Decodes browser-supported audio (MP3/OGG/WebM/WAV) via Web Audio API and encodes clean 16-bit PCM WAV.
+ * Also supports visual trim ranges (`mediaSplitEnabled` + `mediaSplitRanges`) locally at $0!
  */
-async function convertAudioToWavInBrowser(
+export async function convertAudioToWavInBrowser(
   file: File,
   options: ConversionOptions
 ): Promise<{ blob: Blob; notes: string }> {
@@ -479,9 +693,24 @@ async function convertAudioToWavInBrowser(
   try {
     const raw = await file.arrayBuffer();
     const decoded = await ctx.decodeAudioData(raw.slice(0));
-    const numChannels = options.mono ? 1 : Math.min(decoded.numberOfChannels, 2);
+    const numChannels = options.mono || options.audioChannels === 'mono' ? 1 : Math.min(decoded.numberOfChannels, 2);
     const sampleRate = decoded.sampleRate;
-    const length = decoded.length;
+
+    let startSample = 0;
+    let endSample = decoded.length;
+    let trimNote = '';
+    if (options.mediaSplitEnabled && options.mediaSplitRanges) {
+      const [startSec, endSec] = parseFirstTimeRange(options.mediaSplitRanges, decoded.duration);
+      const sIdx = Math.max(0, Math.min(decoded.length - 1, Math.floor(startSec * sampleRate)));
+      const eIdx = Math.max(sIdx + 1, Math.min(decoded.length, Math.ceil(endSec * sampleRate)));
+      if (sIdx > 0 || eIdx < decoded.length) {
+        startSample = sIdx;
+        endSample = eIdx;
+        trimNote = ` · Trim ${startSec.toFixed(1)}s–${endSec.toFixed(1)}s`;
+      }
+    }
+
+    const length = Math.max(1, endSample - startSample);
     const bytesPerSample = 2;
     const dataSize = length * numChannels * bytesPerSample;
     const buffer = new ArrayBuffer(44 + dataSize);
@@ -505,9 +734,10 @@ async function convertAudioToWavInBrowser(
     view.setUint32(40, dataSize, true);
 
     let offset = 44;
-    for (let i = 0; i < length; i++) {
+    for (let i = startSample; i < endSample; i++) {
       for (let ch = 0; ch < numChannels; ch++) {
-        const sample = Math.max(-1, Math.min(1, decoded.getChannelData(ch)[i] || 0));
+        const channelData = decoded.getChannelData(Math.min(ch, decoded.numberOfChannels - 1));
+        const sample = Math.max(-1, Math.min(1, channelData[i] || 0));
         view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
         offset += 2;
       }
@@ -536,7 +766,7 @@ async function convertAudioToWavInBrowser(
 
     return {
       blob: uint8ToBlob(wavBytes, 'audio/wav'),
-      notes: `PCM 16-bit · ${sampleRate} Hz · ${numChannels === 1 ? 'Mono' : 'Stereo'} · ${decoded.duration.toFixed(1)}s${wavMetaTagged ? ' · RIFF INFO ditulis' : ''}`,
+      notes: `PCM 16-bit · ${sampleRate} Hz · ${numChannels === 1 ? 'Mono' : 'Stereo'} · ${(length / sampleRate).toFixed(1)}s${trimNote}${wavMetaTagged ? ' · RIFF INFO ditulis' : ''}`,
     };
   } finally {
     void ctx.close();
@@ -613,6 +843,8 @@ export async function executeClientConversion(
       tier: 'browser_edge',
       ocrApplied: Boolean(options.ocrEnabled),
       previewDataUrl: imgRes.previewDataUrl,
+      outputWidth: imgRes.outputWidth,
+      outputHeight: imgRes.outputHeight,
       notes: options.ocrEnabled
         ? `${imgRes.notes || 'Selesai'} · OCR ditandai (${options.ocrLanguage || 'ind+eng'})`
         : imgRes.notes,
@@ -1359,12 +1591,127 @@ export interface LightweightThumbnailResult {
   width: number;
   height: number;
   durationSec?: number;
+  isVector?: boolean;
+  viewBoxLabel?: string;
+  isAudio?: boolean;
+  audioPeaks?: number[];
 }
 
 const IMAGE_THUMB_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'ico', 'svg']);
+const AUDIO_THUMB_EXTS = new Set([
+  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4r', 'aac', 'flac', 'opus', 'wma', 'aiff', 'aif', 'ac3', 'amr', 'mka', 'weba',
+]);
 
 /**
- * Captures a single small (<= 240px) JPEG thumbnail frame from an image or video File.
+ * Extracts normalized waveform amplitude bars (`0.06..1.0`) from an Audio File via Web Audio API.
+ * Falls back gracefully to a fast deterministic byte-envelope sampler if the browser lacks a native codec.
+ */
+export async function extractAudioWaveformPeaks(
+  file: File,
+  barCount = 96
+): Promise<{ peaks: number[]; durationSec?: number }> {
+  const safeBars = Math.max(24, Math.min(240, Math.round(barCount)));
+  const AudioCtx =
+    typeof window !== 'undefined'
+      ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      : undefined;
+
+  // Attempt native Web Audio decode for files <= 48 MB to keep memory crisp
+  if (AudioCtx && file.size > 0 && file.size <= 48 * 1024 * 1024) {
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioCtx();
+      const raw = await file.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(raw.slice(0));
+      const chan = decoded.getChannelData(0);
+      const blockSize = Math.max(1, Math.floor(chan.length / safeBars));
+      const peaks: number[] = [];
+      let maxPeak = 0.01;
+      for (let i = 0; i < safeBars; i++) {
+        const start = i * blockSize;
+        const end = Math.min(chan.length, start + blockSize);
+        const stride = Math.max(1, Math.floor((end - start) / 64));
+        let peak = 0;
+        for (let j = start; j < end; j += stride) {
+          const v = Math.abs(chan[j]);
+          if (v > peak) peak = v;
+        }
+        peaks.push(peak);
+        if (peak > maxPeak) maxPeak = peak;
+      }
+      return {
+        peaks: peaks.map((p) => Number(Math.max(0.06, Math.min(1, p / maxPeak)).toFixed(3))),
+        durationSec: Number.isFinite(decoded.duration) && decoded.duration > 0 ? decoded.duration : undefined,
+      };
+    } catch {
+      // Fall through to deterministic byte-envelope sampler below
+    } finally {
+      if (ctx) {
+        try {
+          await ctx.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  // Deterministic lightweight fallback waveform (works even for AC3/WMA/AMR or large audio files)
+  try {
+    const slice = await file.slice(0, Math.min(file.size, 256 * 1024)).arrayBuffer();
+    const bytes = new Uint8Array(slice);
+    const peaks: number[] = [];
+    const step = Math.max(1, Math.floor(bytes.length / safeBars));
+    for (let i = 0; i < safeBars; i++) {
+      const idx = Math.min(bytes.length - 1, i * step);
+      let acc = 0;
+      const samples = Math.min(32, Math.max(1, bytes.length - idx));
+      for (let k = 0; k < samples; k++) {
+        acc += Math.abs(bytes[idx + k] - 128) / 128;
+      }
+      const val = Math.max(0.1, Math.min(1, (acc / samples) * 1.45));
+      peaks.push(Number(val.toFixed(3)));
+    }
+    return { peaks };
+  } catch {
+    return {
+      peaks: Array.from({ length: safeBars }, (_, i) => Number((0.25 + 0.55 * Math.abs(Math.sin(i * 0.35))).toFixed(3))),
+    };
+  }
+}
+
+function renderAudioWaveformThumbDataUrl(peaks: number[], width = 220, height = 64): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.fillStyle = '#0F172A';
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle center baseline
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
+  ctx.fillRect(6, Math.floor(height / 2), width - 12, 1);
+
+  const count = peaks.length || 1;
+  const usableW = width - 12;
+  const barStep = usableW / count;
+  const barW = Math.max(1.5, barStep * 0.65);
+
+  for (let i = 0; i < count; i++) {
+    const p = Math.max(0.08, Math.min(1, peaks[i]));
+    const barH = Math.max(3, Math.round(p * (height - 14)));
+    const x = 6 + i * barStep;
+    const y = Math.round((height - barH) / 2);
+    ctx.fillStyle = i % 3 === 0 ? '#38BDF8' : '#3B82F6';
+    ctx.fillRect(x, y, barW, barH);
+  }
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Captures a single small (<= 240px) thumbnail frame from an image, SVG vector, video, or audio waveform.
  * Uses offscreen `<video preload="metadata">` without playback and immediately releases
  * the object URL + video buffer to avoid browser lag, high RAM, or SIGILL crashes on large files.
  */
@@ -1377,6 +1724,36 @@ export async function captureLightweightMediaThumbnail(
   const ext = normalizeExtension(sourceExt);
 
   try {
+    // 1. SVG Vector: read real viewBox dimensions so UI never misreports 150×150 as a hard cap!
+    if (ext === 'svg' || file.type === 'image/svg+xml') {
+      const svgText = await file.text();
+      const meta = parseSvgDimensions(svgText);
+      const scale = maxThumbWidth / Math.max(meta.intrinsicWidth, meta.intrinsicHeight);
+      const w = Math.max(32, Math.round(meta.intrinsicWidth * scale));
+      const h = Math.max(32, Math.round(meta.intrinsicHeight * scale));
+      const crispSvg = prepareSvgForTargetRaster({
+        svgText,
+        targetW: w,
+        targetH: h,
+        resizeMode: 'contain',
+      });
+      const img = await loadImageElement(new Blob([crispSvg], { type: 'image/svg+xml;charset=utf-8' }));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, w, h);
+      return {
+        dataUrl: canvas.toDataURL('image/png'),
+        width: meta.intrinsicWidth,
+        height: meta.intrinsicHeight,
+        isVector: true,
+        viewBoxLabel: meta.viewBoxLabel,
+      };
+    }
+
+    // 2. Raster Image thumbnail
     if (IMAGE_THUMB_EXTS.has(ext) || file.type.startsWith('image/')) {
       const img = await loadImageElement(file);
       const natW = img.naturalWidth || 1;
@@ -1397,7 +1774,21 @@ export async function captureLightweightMediaThumbnail(
       };
     }
 
-    // Video lightweight single-frame capture (never starts playback; immediate teardown)
+    // 3. Audio lightweight waveform preview thumbnail
+    if (AUDIO_THUMB_EXTS.has(ext) || file.type.startsWith('audio/')) {
+      const { peaks, durationSec } = await extractAudioWaveformPeaks(file, 64);
+      const dataUrl = renderAudioWaveformThumbDataUrl(peaks, 220, 64);
+      return {
+        dataUrl,
+        width: 220,
+        height: 64,
+        durationSec,
+        isAudio: true,
+        audioPeaks: peaks,
+      };
+    }
+
+    // 4. Video lightweight single-frame capture (never starts playback; immediate teardown)
     const objectUrl = URL.createObjectURL(file);
     return await new Promise<LightweightThumbnailResult | null>((resolve) => {
       const video = document.createElement('video');
