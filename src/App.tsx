@@ -1305,6 +1305,10 @@ export default function App() {
             ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
             options: targetItem.options,
             authBearerToken,
+            reuseSourceJobId: targetItem.remoteJobId ?? null,
+            cachedSourceSha256: targetItem.sourceSha256 ?? null,
+            serverExpiresAt: targetItem.serverExpiresAt ?? null,
+            purgedFromServer: Boolean(targetItem.purgedFromServer),
             signal: abortController.signal,
             onProgress: ({ uploadedBytes, totalBytes, percent, speedBps, etaSeconds, uploadId }) => {
               setQueue((prev) =>
@@ -1330,6 +1334,8 @@ export default function App() {
           uploadCompleted = true;
           const createdJob = uploadOutcome.job;
           const initialTelemetry = uploadOutcome.queueTelemetry;
+          const reusedR2Source = Boolean(uploadOutcome.reusedR2Source || createdJob.reusedR2Source);
+          const resolvedSha256 = uploadOutcome.sourceSha256 || createdJob.sourceSha256 || targetItem.sourceSha256 || null;
           const postUploadPhase =
             createdJob.status === 'processing'
               ? 'processing'
@@ -1351,6 +1357,9 @@ export default function App() {
                     totalUploadBytes: targetItem.file.size,
                     progress: 100,
                     remoteJobId: createdJob.id,
+                    sourceSha256: resolvedSha256,
+                    reusedR2Source,
+                    purgedFromServer: false,
                     serverExpiresAt: createdJob.expiresAt ?? null,
                     serverRetentionSeconds: createdJob.retentionSeconds ?? null,
                     queueTelemetry: initialTelemetry ?? item.queueTelemetry,

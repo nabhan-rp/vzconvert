@@ -1090,6 +1090,17 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                             </span>
                           </>
                         ) : null}
+                        {item.reusedR2Source ? (
+                          <>
+                            <span>·</span>
+                            <span
+                              data-testid={`queue-reused-hash-${item.id}`}
+                              className="font-sans font-medium text-emerald-700 dark:text-emerald-400"
+                            >
+                              {lang === 'id' ? '0 B upload ulang · SHA-256 terverifikasi' : '0 B re-upload · SHA-256 verified'}
+                            </span>
+                          </>
+                        ) : null}
                       </div>
                       </div>
                     </div>

@@ -77,6 +77,12 @@ import {
   sanitizeShareFileName,
 } from './src/utils/shareLinkConfig';
 import {
+  evaluateR2SourceReuse,
+  normalizeReusableJobId,
+  normalizeSha256Hex,
+  selectDeletableR2Keys,
+} from './src/utils/r2SourceReuse';
+import {
   formatRetentionDurationLabel,
   resolveDynamicRetentionPolicy,
 } from './src/utils/retentionPolicy';
@@ -243,12 +249,29 @@ const ALLOWED_OCR_LANGS: ReadonlySet<OcrLanguageCode> = new Set([
   'chi_sim',
 ]);
 
+const devR2InputMetaStore = new Map<string, { sizeBytes: number; sha256: string; expiresAt: string }>();
+
+function getDevActiveSharedInputKeys(excludeJobIds: ReadonlyArray<string>, nowMs: number): Set<string> {
+  const excluded = new Set(excludeJobIds);
+  const active = new Set<string>();
+  for (const j of jobsStore) {
+    if (excluded.has(j.id)) continue;
+    if (!j.r2InputKey) continue;
+    const expMs = j.expiresAt ? Date.parse(j.expiresAt) : Number.POSITIVE_INFINITY;
+    if (!Number.isFinite(expMs) || expMs > nowMs) {
+      active.add(j.r2InputKey);
+    }
+  }
+  return active;
+}
+
 function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
   return {
     ...job,
     actorEmail: null,
     r2InputKey: null,
     r2OutputKey: null,
+    sourceSha256: null,
   };
 }
 
@@ -1091,6 +1114,7 @@ async function startServer() {
         ? (req.body as Record<string, unknown>)
         : {}) as Record<string, unknown>;
       const reqContentType = String(req.headers['content-type'] || '').toLowerCase();
+      let uploadedFileSha256: string | null = null;
       if (reqContentType.includes('multipart/form-data') && Buffer.isBuffer(req.body)) {
         try {
           const parsedForm = await new Request('http://localhost/upload', {
@@ -1101,10 +1125,14 @@ async function startServer() {
           const rawFile = parsedForm.get('file');
           let uploadedSize = 0;
           let uploadedName = '';
-          if (rawFile && typeof rawFile === 'object' && 'size' in rawFile) {
+          if (rawFile && typeof rawFile === 'object' && 'size' in rawFile && 'arrayBuffer' in rawFile) {
             const blob = rawFile as Blob & { name?: string };
             uploadedSize = blob.size;
             uploadedName = typeof blob.name === 'string' ? blob.name : '';
+            const rawBytes = new Uint8Array(await blob.arrayBuffer());
+            if (rawBytes.byteLength > 0) {
+              uploadedFileSha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
+            }
           }
           body = {
             sourceApp: parsedForm.get('sourceApp') || 'portal',
@@ -1182,8 +1210,70 @@ async function startServer() {
       sizeBytes: inputBytes,
       maxOverrideSeconds: TEMP_RETENTION_SECONDS,
     });
-    const expiresAt = new Date(Date.now() + retentionPolicy.retentionSeconds * 1000).toISOString();
+    let expiresAt = new Date(Date.now() + retentionPolicy.retentionSeconds * 1000).toISOString();
     const started = performance.now();
+
+    let resolvedSourceSha256: string | null = uploadedFileSha256 || normalizeSha256Hex(body.sourceSha256);
+    let reusedR2Source = false;
+
+    const requestedReuseJobId =
+      !uploadedFileSha256 && !r2InputKey ? normalizeReusableJobId(body.reuseSourceJobId) : null;
+    if (requestedReuseJobId) {
+      const sourceJob = jobsStore.find((j) => j.id === requestedReuseJobId);
+      if (!sourceJob) {
+        res.status(409).json({
+          code: 'REUSE_UNAVAILABLE',
+          reuseUnavailable: true,
+          reason: 'source_job_not_found',
+          error: 'Berkas sumber lama tidak ditemukan atau sudah kedaluwarsa.',
+        });
+        return;
+      }
+      const actorCanAccessSource = canActorAccessJob(sourceJob, session, actor.authorized);
+      if (!actorCanAccessSource) {
+        res.status(403).json({
+          error: 'Akses ditolak (403). Tidak berwenang memakai ulang berkas milik pengguna lain.',
+        });
+        return;
+      }
+      const storedMeta = sourceJob.r2InputKey ? devR2InputMetaStore.get(sourceJob.r2InputKey) : undefined;
+      const reuseEval = await evaluateR2SourceReuse({
+        actorCanAccessSource,
+        sourceR2InputKey: sourceJob.r2InputKey,
+        sourceFormat: sourceJob.sourceFormat,
+        requestedSourceFormat: sourceFormat,
+        sourceInputBytes: sourceJob.inputBytes,
+        requestedInputBytes: inputBytes,
+        sourceSha256: sourceJob.sourceSha256 || storedMeta?.sha256 || null,
+        requestedSha256: typeof body.sourceSha256 === 'string' ? body.sourceSha256 : null,
+        sourceExpiresAt: sourceJob.expiresAt,
+        r2ObjectMeta: storedMeta
+          ? { exists: true, sizeBytes: storedMeta.sizeBytes, customExpiresAt: storedMeta.expiresAt }
+          : { exists: false },
+      });
+      if (!reuseEval.allowed || !reuseEval.r2InputKey) {
+        res.status(409).json({
+          code: 'REUSE_UNAVAILABLE',
+          reuseUnavailable: true,
+          reason: reuseEval.reason || 'reuse_rejected',
+          error: 'Berkas sumber R2 sudah kedaluwarsa atau hash berbeda. Mengunggah ulang berkas.',
+        });
+        return;
+      }
+      r2InputKey = reuseEval.r2InputKey;
+      resolvedSourceSha256 = reuseEval.verifiedSha256;
+      reusedR2Source = true;
+      if (reuseEval.effectiveExpiresAt) {
+        expiresAt = reuseEval.effectiveExpiresAt;
+      }
+    } else if (uploadedFileSha256 && !r2InputKey) {
+      r2InputKey = buildSafeTempR2InputKey(id, inputFileName, sourceFormat);
+      devR2InputMetaStore.set(r2InputKey, {
+        sizeBytes: inputBytes,
+        sha256: uploadedFileSha256,
+        expiresAt,
+      });
+    }
 
     let status: ServerConversionJob['status'] = 'queued';
     let outputBytes: number | null = null;
@@ -1273,8 +1363,12 @@ async function startServer() {
       ocrLanguage,
       r2InputKey,
       r2OutputKey,
+      sourceSha256: resolvedSourceSha256,
+      reusedR2Source,
       durationMs: poolKey ? null : durationMs,
-      notes,
+      notes: reusedR2Source
+        ? `Konversi ulang hemat R2 (0 B upload ulang · SHA-256 terverifikasi) · Auto-hapus server ${retentionLabel}.`
+        : notes,
       retentionSeconds: retentionPolicy.retentionSeconds,
       retentionTier: retentionPolicy.tier,
       expiresAt,
@@ -1300,8 +1394,10 @@ async function startServer() {
       }
     }
 
+    const safeJob = !actor.authorized && !session.isAuthenticated ? redactGuestJobDual(job) : job;
     res.status(202).json({
-      job,
+      job: safeJob,
+      reusedR2Source,
       ...(initialTelemetry ? { queueTelemetry: initialTelemetry } : {}),
       ...(outputPreview ? { outputPreview } : {}),
     });
@@ -1685,7 +1781,15 @@ async function startServer() {
     }
     const mode = req.query.mode === 'files_only' ? 'files_only' : 'full';
     const targetJob = jobsStore[idx];
-    const purgedKeysCount = [targetJob.r2InputKey, targetJob.r2OutputKey].filter(Boolean).length;
+    const stillActiveInputs = getDevActiveSharedInputKeys([targetJob.id], Date.now());
+    const deletableKeys = selectDeletableR2Keys(
+      [targetJob.r2InputKey, targetJob.r2OutputKey],
+      stillActiveInputs
+    );
+    for (const delKey of deletableKeys) {
+      devR2InputMetaStore.delete(delKey);
+    }
+    const purgedKeysCount = deletableKeys.length;
 
     // Cascade revoke any temporary share links tied to this job or its R2 output object
     let revokedShareCount = 0;
@@ -1895,6 +1999,15 @@ async function startServer() {
     });
     const expiresAt = new Date(Date.now() + mpRetention.retentionSeconds * 1000).toISOString();
 
+    const mpSourceSha256 = normalizeSha256Hex(body.sourceSha256);
+    if (mpSourceSha256) {
+      devR2InputMetaStore.set(safeKey, {
+        sizeBytes: inputBytes,
+        sha256: mpSourceSha256,
+        expiresAt,
+      });
+    }
+
     const job: ServerConversionJob = {
       id: jobId,
       sourceApp: 'portal',
@@ -1915,6 +2028,7 @@ async function startServer() {
       ocrLanguage,
       r2InputKey: safeKey,
       r2OutputKey: buildSafeTempR2OutputKey(jobId, inputFileName, targetFormat),
+      sourceSha256: mpSourceSha256,
       durationMs: null,
       notes: `Antrean Cloud Container · Auto-hapus ${formatRetentionDurationLabel(mpRetention.retentionSeconds, 'id')}.`,
       retentionSeconds: mpRetention.retentionSeconds,

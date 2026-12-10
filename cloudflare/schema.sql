@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS conversion_jobs (
   ocr_language TEXT,
   r2_input_key TEXT,
   r2_output_key TEXT,
+  source_sha256 TEXT,
   duration_ms INTEGER,
   notes TEXT,
   expires_at TEXT,
@@ -40,6 +41,9 @@ CREATE INDEX IF NOT EXISTS idx_conversion_jobs_actor_sub
 
 CREATE INDEX IF NOT EXISTS idx_conversion_jobs_actor_email
   ON conversion_jobs (actor_email, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conversion_jobs_r2_input_key
+  ON conversion_jobs (r2_input_key);
 
 CREATE TABLE IF NOT EXISTS abuse_reports (
   id TEXT PRIMARY KEY,

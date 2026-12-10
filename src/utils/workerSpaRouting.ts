@@ -46,6 +46,10 @@ export const CONVERSION_JOBS_D1_MIGRATIONS: readonly D1ColumnMigration[] = [
     column: 'actor_legacy_sub',
     alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN actor_legacy_sub TEXT',
   },
+  {
+    column: 'source_sha256',
+    alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN source_sha256 TEXT',
+  },
 ];
 
 const STATIC_ASSET_EXT_REGEX =

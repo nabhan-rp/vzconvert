@@ -145,6 +145,13 @@ import {
 } from '../src/utils/remoteUrlIngestion';
 import { inspectVzOrZipArchive } from '../src/utils/vzPackageEngine';
 import { getSupportedTargets } from '../src/data/formats';
+import {
+  computeBytesSha256Hex,
+  evaluateR2SourceReuse,
+  normalizeReusableJobId,
+  normalizeSha256Hex,
+  selectDeletableR2Keys,
+} from '../src/utils/r2SourceReuse';
 
 interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -181,7 +188,7 @@ interface R2MultipartUploadLike {
 
 interface R2BucketLike {
   get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; body?: ReadableStream<Uint8Array> | null; size: number } | null>;
-  head?(key: string): Promise<{ size: number; uploaded: Date } | null>;
+  head?(key: string): Promise<{ size: number; uploaded: Date; customMetadata?: Record<string, string> } | null>;
   put(
     key: string,
     value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array | string,
@@ -670,7 +677,7 @@ async function persistWorkerCircuitToKv(
 let ddlInitialized = false;
 
 const D1_SCHEMA_STATEMENTS: readonly string[] = [
-  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_sub TEXT, actor_legacy_sub TEXT, actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_sub TEXT, actor_legacy_sub TEXT, actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, source_sha256 TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   'CREATE TABLE IF NOT EXISTS abuse_reports (id TEXT PRIMARY KEY, category TEXT NOT NULL, reporter_email TEXT NOT NULL, reference_url TEXT, details TEXT NOT NULL, created_at TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS shared_files (token TEXT PRIMARY KEY, job_id TEXT, actor_email TEXT, file_name TEXT NOT NULL, source_format TEXT, target_format TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT, r2_key TEXT NOT NULL, revoke_hash TEXT NOT NULL, downloads_count INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER NOT NULL DEFAULT 10800, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)',
 ];
@@ -877,6 +884,7 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
     ocrLanguage: row.ocr_language ? (String(row.ocr_language) as OcrLanguageCode) : null,
     r2InputKey: row.r2_input_key ? String(row.r2_input_key) : null,
     r2OutputKey: row.r2_output_key ? String(row.r2_output_key) : null,
+    sourceSha256: row.source_sha256 ? normalizeSha256Hex(row.source_sha256) : null,
     durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
     notes: row.notes ? String(row.notes) : null,
     retentionSeconds,
@@ -895,6 +903,7 @@ function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
     actorEmail: null,
     r2InputKey: null,
     r2OutputKey: null,
+    sourceSha256: null,
   };
 }
 
@@ -913,6 +922,47 @@ function canActorAccessJob(
     });
   }
   return job.actorEmail === null && !job.actorSub && job.sourceApp === 'portal';
+}
+
+async function findActiveSharedR2InputKeys(
+  db: D1DatabaseLike | undefined,
+  candidateInputKeys: ReadonlyArray<string | null | undefined>,
+  excludeJobIds: ReadonlyArray<string>,
+  nowIso: string
+): Promise<Set<string>> {
+  const stillActive = new Set<string>();
+  if (!db) return stillActive;
+
+  const uniqueKeys = Array.from(
+    new Set(
+      candidateInputKeys
+        .map((k) => sanitizeR2ObjectKey(k))
+        .filter((k): k is string => Boolean(k && k.startsWith('temp/')))
+    )
+  );
+  if (uniqueKeys.length === 0) return stillActive;
+
+  const excluded = new Set(excludeJobIds.filter(Boolean));
+  for (const key of uniqueKeys) {
+    try {
+      const refs = await db
+        .prepare(
+          `SELECT id FROM conversion_jobs
+           WHERE r2_input_key = ?
+             AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .bind(key, nowIso)
+        .all<{ id?: string }>();
+      const hasOtherActive = (refs.results || []).some((r) => r.id && !excluded.has(String(r.id)));
+      if (hasOtherActive) {
+        stillActive.add(key);
+      }
+    } catch {
+      // Fail-safe: do not delete potentially shared input key if D1 query transiently errors
+      stillActive.add(key);
+    }
+  }
+  return stillActive;
 }
 
 const GLOBAL_POOL_COORDINATOR_NAME = 'global-pool-coordinator';
@@ -952,6 +1002,9 @@ async function enqueueConversionJobRecord(
     ocrEnabled?: boolean;
     ocrLanguage?: OcrLanguageCode | null;
     r2InputKey?: string | null;
+    sourceSha256?: string | null;
+    reusedR2Source?: boolean;
+    expiresAtOverride?: string | null;
     ffmpegModeOverride?: FfmpegRoutingMode;
     options?: ConversionOptions;
     notesPrefix?: string;
@@ -961,6 +1014,7 @@ async function enqueueConversionJobRecord(
   const src = normalizeExtension(params.sourceFormat);
   const tgt = normalizeExtension(params.targetFormat);
   const safeR2Key = sanitizeR2ObjectKey(params.r2InputKey);
+  const normalizedSourceSha256 = normalizeSha256Hex(params.sourceSha256);
   const ocrEnabled = Boolean(params.ocrEnabled);
   const ocrLanguage: OcrLanguageCode | null =
     ocrEnabled && params.ocrLanguage && ALLOWED_OCR_LANGS.has(params.ocrLanguage)
@@ -987,7 +1041,11 @@ async function enqueueConversionJobRecord(
     maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : undefined,
   });
   const retentionSeconds = retentionPolicy.retentionSeconds;
-  const expiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
+  const defaultExpiresAt = new Date(Date.now() + retentionSeconds * 1000).toISOString();
+  const expiresAt =
+    params.expiresAtOverride && Number.isFinite(Date.parse(params.expiresAtOverride))
+      ? params.expiresAtOverride
+      : defaultExpiresAt;
   const r2OutputKey = buildSafeTempR2OutputKey(id, safeFileName, tgt);
   const notes =
     params.notesPrefix ||
@@ -995,8 +1053,8 @@ async function enqueueConversionJobRecord(
 
   await env.CONVERT_DB.prepare(
     `INSERT INTO conversion_jobs
-     (id, source_app, actor_sub, actor_legacy_sub, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, notes, expires_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (id, source_app, actor_sub, actor_legacy_sub, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, source_sha256, notes, expires_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
@@ -1016,6 +1074,7 @@ async function enqueueConversionJobRecord(
       ocrLanguage,
       safeR2Key,
       r2OutputKey,
+      normalizedSourceSha256,
       notes,
       expiresAt,
       now,
@@ -1070,8 +1129,12 @@ async function enqueueConversionJobRecord(
     ocrLanguage,
     r2InputKey: safeR2Key,
     r2OutputKey,
+    sourceSha256: normalizedSourceSha256,
+    reusedR2Source: Boolean(params.reusedR2Source),
     durationMs: null,
     notes,
+    retentionSeconds,
+    retentionTier: retentionPolicy.tier,
     expiresAt,
     createdAt: now,
     updatedAt: now,
@@ -2049,13 +2112,15 @@ async function handleWorkerFetch(
 
       const mode = url.searchParams.get('mode') === 'files_only' ? 'files_only' : 'full';
       const nowIso = new Date().toISOString();
-      const keysToDeleteSet = new Set<string>();
-      for (const candidate of [job.r2InputKey, job.r2OutputKey]) {
-        const safeKey = sanitizeR2ObjectKey(candidate);
-        if (safeKey && safeKey.startsWith('temp/')) {
-          keysToDeleteSet.add(safeKey);
-        }
-      }
+      const stillActiveInputs = await findActiveSharedR2InputKeys(
+        env.CONVERT_DB,
+        [job.r2InputKey],
+        [jobId],
+        nowIso
+      );
+      const keysToDeleteSet = new Set<string>(
+        selectDeletableR2Keys([job.r2InputKey, job.r2OutputKey], stillActiveInputs)
+      );
 
       // Cascade revoke any shared_files linked to this job or its R2 output object
       let revokedShareCount = 0;
@@ -2156,10 +2221,11 @@ async function handleWorkerFetch(
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
 
+      const cancelNowIso = new Date().toISOString();
       await env.CONVERT_DB.prepare(
         'UPDATE conversion_jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ?'
       )
-        .bind('failed', 'Dibatalkan oleh pengguna.', new Date().toISOString(), jobId)
+        .bind('failed', 'Dibatalkan oleh pengguna.', cancelNowIso, jobId)
         .run();
 
       if (env.JOB_TRACKER_DO && job.poolKey) {
@@ -2180,7 +2246,13 @@ async function handleWorkerFetch(
       }
 
       if (env.CONVERT_TEMP_R2?.delete) {
-        const keysToDelete = [job.r2InputKey, job.r2OutputKey].filter((k): k is string => Boolean(k));
+        const stillActiveInputs = await findActiveSharedR2InputKeys(
+          env.CONVERT_DB,
+          [job.r2InputKey],
+          [jobId],
+          cancelNowIso
+        );
+        const keysToDelete = selectDeletableR2Keys([job.r2InputKey, job.r2OutputKey], stillActiveInputs);
         if (keysToDelete.length > 0) {
           try {
             await env.CONVERT_TEMP_R2.delete(keysToDelete);
@@ -2246,6 +2318,7 @@ async function handleWorkerFetch(
       const retentionSeconds = retentionPolicy.retentionSeconds;
       const expiresAtIso = new Date(Date.now() + retentionSeconds * 1000).toISOString();
 
+      const mpInitSourceSha256 = normalizeSha256Hex(body.sourceSha256);
       let uploadId = '';
       if (env.CONVERT_TEMP_R2.createMultipartUpload) {
         const mp = await env.CONVERT_TEMP_R2.createMultipartUpload(r2InputKey, {
@@ -2255,6 +2328,7 @@ async function handleWorkerFetch(
             sourceFormat: src,
             targetFormat: tgt,
             expiresAt: expiresAtIso,
+            ...(mpInitSourceSha256 ? { sourceSha256: mpInitSourceSha256 } : {}),
           },
         });
         uploadId = mp.uploadId;
@@ -2420,6 +2494,7 @@ async function handleWorkerFetch(
       const retentionSeconds = retentionPolicy.retentionSeconds;
       const sanitizedOptions = sanitizeConversionOptions(body.options);
 
+      const mpSourceSha256 = normalizeSha256Hex(body.sourceSha256);
       const job = await enqueueConversionJobRecord(env, {
         jobIdOverride: jobId,
         sourceApp,
@@ -2433,6 +2508,7 @@ async function handleWorkerFetch(
         ocrEnabled,
         ocrLanguage,
         r2InputKey: safeKey,
+        sourceSha256: mpSourceSha256,
         options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
         notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`,
       });
@@ -3207,7 +3283,112 @@ async function handleWorkerFetch(
         maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : undefined,
       });
       const retentionSeconds = retentionPolicy.retentionSeconds;
-      if (uploadedFileBytes && uploadedFileBytes.byteLength > 0 && env.CONVERT_TEMP_R2) {
+      let resolvedSourceSha256: string | null = null;
+      let reusedR2Source = false;
+      let reusedExpiresAtOverride: string | null = null;
+
+      // Zero-reupload R2 source reuse (< 1h / < 3h) with actor ownership + constant-time SHA-256 verification
+      const requestedReuseJobId =
+        !uploadedFileBytes && !r2InputKey ? normalizeReusableJobId(body.reuseSourceJobId) : null;
+      if (requestedReuseJobId) {
+        await ensureD1Schema(env.CONVERT_DB);
+        const sourceRow = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?')
+          .bind(requestedReuseJobId)
+          .first();
+        if (!sourceRow) {
+          return jsonResponse(
+            {
+              code: 'REUSE_UNAVAILABLE',
+              reuseUnavailable: true,
+              reason: 'source_job_not_found',
+              error: 'Berkas sumber lama tidak ditemukan atau sudah kedaluwarsa. Mengunggah ulang otomatis.',
+            },
+            409,
+            origin
+          );
+        }
+        const sourceJob = mapDbRowToJob(sourceRow);
+        const actorCanAccessSource = canActorAccessJob(sourceJob, session, adminCheck.authorized);
+        if (!actorCanAccessSource) {
+          return jsonResponse(
+            { error: 'Akses ditolak (403). Tidak berwenang memakai ulang berkas milik pengguna lain.' },
+            403,
+            origin
+          );
+        }
+
+        let r2ObjectMeta: { exists: boolean; sizeBytes?: number | null; customExpiresAt?: string | null } | undefined;
+        let effectiveServerSha256 = sourceJob.sourceSha256 || null;
+        const candidateSafeKey = sanitizeR2ObjectKey(sourceJob.r2InputKey);
+
+        if (candidateSafeKey && candidateSafeKey.startsWith('temp/') && env.CONVERT_TEMP_R2) {
+          if (env.CONVERT_TEMP_R2.head) {
+            const headObj = await env.CONVERT_TEMP_R2.head(candidateSafeKey);
+            if (!headObj) {
+              r2ObjectMeta = { exists: false };
+            } else {
+              r2ObjectMeta = {
+                exists: true,
+                sizeBytes: headObj.size,
+                customExpiresAt: headObj.customMetadata?.expiresAt ?? null,
+              };
+              if (!effectiveServerSha256 && headObj.customMetadata?.sourceSha256) {
+                effectiveServerSha256 = normalizeSha256Hex(headObj.customMetadata.sourceSha256);
+              }
+            }
+          }
+          // Legacy pre-migration fallback: compute SHA-256 on the fly for small R2 objects (<= 32 MiB)
+          if (!effectiveServerSha256 && (!r2ObjectMeta || r2ObjectMeta.exists) && sourceJob.inputBytes <= 32 * 1024 * 1024) {
+            const obj = await env.CONVERT_TEMP_R2.get(candidateSafeKey);
+            if (!obj) {
+              r2ObjectMeta = { exists: false };
+            } else {
+              const objBytes = new Uint8Array(await obj.arrayBuffer());
+              effectiveServerSha256 = await computeBytesSha256Hex(objBytes);
+              r2ObjectMeta = {
+                exists: true,
+                sizeBytes: objBytes.byteLength,
+                customExpiresAt: r2ObjectMeta?.customExpiresAt ?? null,
+              };
+              await env.CONVERT_DB.prepare('UPDATE conversion_jobs SET source_sha256 = ? WHERE id = ?')
+                .bind(effectiveServerSha256, sourceJob.id)
+                .run();
+            }
+          }
+        }
+
+        const reuseEval = await evaluateR2SourceReuse({
+          actorCanAccessSource,
+          sourceR2InputKey: sourceJob.r2InputKey,
+          sourceFormat: sourceJob.sourceFormat,
+          requestedSourceFormat: src,
+          sourceInputBytes: sourceJob.inputBytes,
+          requestedInputBytes: inputBytes,
+          sourceSha256: effectiveServerSha256,
+          requestedSha256: typeof body.sourceSha256 === 'string' ? body.sourceSha256 : null,
+          sourceExpiresAt: sourceJob.expiresAt,
+          r2ObjectMeta,
+        });
+
+        if (!reuseEval.allowed || !reuseEval.r2InputKey) {
+          return jsonResponse(
+            {
+              code: 'REUSE_UNAVAILABLE',
+              reuseUnavailable: true,
+              reason: reuseEval.reason || 'reuse_rejected',
+              error: 'Berkas sumber R2 sudah kedaluwarsa atau hash berbeda. Mengunggah ulang berkas.',
+            },
+            409,
+            origin
+          );
+        }
+
+        r2InputKey = reuseEval.r2InputKey;
+        resolvedSourceSha256 = reuseEval.verifiedSha256;
+        reusedR2Source = true;
+        reusedExpiresAtOverride = reuseEval.effectiveExpiresAt;
+      } else if (uploadedFileBytes && uploadedFileBytes.byteLength > 0 && env.CONVERT_TEMP_R2) {
+        resolvedSourceSha256 = await computeBytesSha256Hex(uploadedFileBytes);
         const confinedInputKey = buildSafeTempR2InputKey(jobId, inputFileName, src);
         await env.CONVERT_TEMP_R2.put(confinedInputKey, uploadedFileBytes, {
           httpMetadata: { contentType: uploadedFileMime },
@@ -3215,10 +3396,13 @@ async function handleWorkerFetch(
             jobId,
             sourceFormat: src,
             targetFormat: tgt,
+            sourceSha256: resolvedSourceSha256,
             expiresAt: new Date(Date.now() + retentionSeconds * 1000).toISOString(),
           },
         });
         r2InputKey = confinedInputKey;
+      } else {
+        resolvedSourceSha256 = normalizeSha256Hex(body.sourceSha256);
       }
 
       const sanitizedOptions = sanitizeConversionOptions(body.options);
@@ -3235,12 +3419,17 @@ async function handleWorkerFetch(
         ocrEnabled,
         ocrLanguage,
         r2InputKey,
+        sourceSha256: resolvedSourceSha256,
+        reusedR2Source,
+        expiresAtOverride: reusedExpiresAtOverride,
         ffmpegModeOverride,
         options: Object.keys(sanitizedOptions).length > 0 ? sanitizedOptions : undefined,
-        notesPrefix: `Antrean REST API v1 (${sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`,
+        notesPrefix: reusedR2Source
+          ? `Konversi ulang hemat R2 (0 B upload ulang · SHA-256 terverifikasi) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`
+          : `Antrean REST API v1 (${sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`,
       });
       const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
-      return jsonResponse({ job: safeJob }, 202, origin);
+      return jsonResponse({ job: safeJob, reusedR2Source }, 202, origin);
     }
 
     // ── Legal Abuse / DMCA Reporting Endpoint ────────────────────────────
@@ -4712,9 +4901,10 @@ export default {
     const fallbackCutoffIso = new Date(fallbackCutoffMs).toISOString();
     const d1ExpiredKeys = new Set<string>();
 
+    const activeInputKeysSnapshot = new Set<string>();
     if (env.CONVERT_DB) {
       await ensureD1Schema(env.CONVERT_DB);
-      // 1. Collect & clear expired conversion jobs (honoring per-job 1h vs 3h `expires_at`)
+      // 1. Collect & clear expired conversion jobs (honoring per-job 1h vs 3h `expires_at` + shared input refs)
       try {
         const expiredJobs = await env.CONVERT_DB.prepare(
           `SELECT id, r2_input_key, r2_output_key
@@ -4724,12 +4914,23 @@ export default {
         )
           .bind(nowIso, fallbackCutoffIso)
           .all<{ id: string; r2_input_key?: string | null; r2_output_key?: string | null }>();
+        const expiredIds = (expiredJobs.results || []).map((r) => String(r.id));
+        const expiredInputCandidates = (expiredJobs.results || []).map((r) => r.r2_input_key);
+        const stillActiveInputs = await findActiveSharedR2InputKeys(
+          env.CONVERT_DB,
+          expiredInputCandidates,
+          expiredIds,
+          nowIso
+        );
+        for (const k of stillActiveInputs) activeInputKeysSnapshot.add(k);
+
         for (const row of expiredJobs.results || []) {
-          for (const candidate of [row.r2_input_key, row.r2_output_key]) {
-            const safeKey = sanitizeR2ObjectKey(candidate);
-            if (safeKey && safeKey.startsWith('temp/')) {
-              d1ExpiredKeys.add(safeKey);
-            }
+          const deletableForRow = selectDeletableR2Keys(
+            [row.r2_input_key, row.r2_output_key],
+            stillActiveInputs
+          );
+          for (const key of deletableForRow) {
+            d1ExpiredKeys.add(key);
           }
         }
       } catch {
@@ -4788,6 +4989,7 @@ export default {
         });
         const expiredKeys = listed.objects
           .filter((obj) => {
+            if (activeInputKeysSnapshot.has(obj.key)) return false;
             const metaExp = obj.customMetadata?.expiresAt;
             if (metaExp) {
               const parsedExp = Date.parse(metaExp);

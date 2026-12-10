@@ -22,6 +22,12 @@ import type {
 } from '../types/converter';
 import { computeHmacSha256Hex, timingSafeStringEqual } from './vzAuthVerify';
 import { sanitizeConversionOptions } from './advancedOptionsMatrix';
+import {
+  canAttemptClientR2Reuse,
+  computeBlobSha256Hex,
+  normalizeReusableJobId,
+  normalizeSha256Hex,
+} from './r2SourceReuse';
 
 export const DEFAULT_MULTIPART_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB per part (>= 5 MiB R2 minimum, <= 100 MB CF cap)
 export const LOW_END_MULTIPART_CHUNK_BYTES = 5 * 1024 * 1024; // 5 MiB per part for RAM <= 4 GB (desktop & mobile) or mobile viewports
@@ -644,6 +650,10 @@ export interface BrowserCloudUploadParams {
   ocrLanguage: OcrLanguageCode;
   options?: ConversionOptions;
   authBearerToken?: string | null;
+  reuseSourceJobId?: string | null;
+  cachedSourceSha256?: string | null;
+  serverExpiresAt?: string | null;
+  purgedFromServer?: boolean;
   signal: AbortSignal;
   onProgress: (progress: {
     uploadedBytes: number;
@@ -658,6 +668,8 @@ export interface BrowserCloudUploadParams {
 export interface BrowserCloudUploadResult {
   job: ServerConversionJob;
   queueTelemetry?: JobQueueTelemetry;
+  sourceSha256?: string | null;
+  reusedR2Source?: boolean;
 }
 
 /**
@@ -777,6 +789,79 @@ export async function uploadCloudJobWithProgressAndMultipart(
 
   params.onProgress({ uploadedBytes: 0, totalBytes, percent: 0, speedBps: 0, etaSeconds: null });
 
+  // Compute or reuse cached SHA-256 of the source file (hardware WebCrypto <= 32 MiB, streaming 4 MiB chunks > 32 MiB)
+  let sourceSha256: string | null = normalizeSha256Hex(params.cachedSourceSha256);
+  if (!sourceSha256 && totalBytes > 0) {
+    try {
+      sourceSha256 = await computeBlobSha256Hex(params.file, params.signal);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      sourceSha256 = null;
+    }
+  }
+
+  // Fast Path 0: Zero-reupload R2 source reuse (< 1h / < 3h) with SHA-256 proof-of-possession
+  const candidateReuseJobId = normalizeReusableJobId(params.reuseSourceJobId);
+  if (
+    candidateReuseJobId &&
+    sourceSha256 &&
+    canAttemptClientR2Reuse({
+      remoteJobId: candidateReuseJobId,
+      purgedFromServer: params.purgedFromServer,
+      serverExpiresAt: params.serverExpiresAt,
+    })
+  ) {
+    const reuseRes = await fetch('/api/v1/convert/jobs', {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        sourceApp: 'portal',
+        reuseSourceJobId: candidateReuseJobId,
+        sourceSha256,
+        inputFileName: params.file.name,
+        sourceFormat: params.sourceExt,
+        targetFormat: params.targetExt,
+        inputBytes: totalBytes,
+        ocrEnabled: Boolean(params.ocrEnabled),
+        ocrLanguage: params.ocrLanguage || 'ind+eng',
+        ...(hasSanitizedOpts ? { options: sanitizedOpts } : {}),
+      }),
+      signal: params.signal,
+    });
+
+    const reuseJson = (await reuseRes.json().catch(() => ({}))) as {
+      job?: ServerConversionJob;
+      queueTelemetry?: JobQueueTelemetry;
+      reusedR2Source?: boolean;
+      reuseUnavailable?: boolean;
+      code?: string;
+      error?: string;
+    };
+
+    if (reuseRes.ok && reuseJson.job) {
+      params.onProgress({ uploadedBytes: totalBytes, totalBytes, percent: 100, speedBps: 0, etaSeconds: 0 });
+      return {
+        job: reuseJson.job,
+        queueTelemetry: reuseJson.queueTelemetry,
+        sourceSha256,
+        reusedR2Source: Boolean(reuseJson.reusedR2Source ?? reuseJson.job.reusedR2Source ?? true),
+      };
+    }
+
+    // Only fall back to fresh upload when server reports the cached R2 object is unavailable/expired/mismatched
+    const canFallback =
+      reuseRes.status === 409 &&
+      (reuseJson.reuseUnavailable || reuseJson.code === 'REUSE_UNAVAILABLE');
+    if (!canFallback) {
+      throw new Error(reuseJson.error || `Gagal memulai konversi ulang (HTTP ${reuseRes.status}).`);
+    }
+  }
+
   const adaptiveProfile = resolveAdaptiveUploadProfile();
 
   // Path A: Small files (<= 5 MiB on low-end/mobile, <= 20 MiB on standard desktop) -> Single XHR with real byte progress
@@ -790,6 +875,9 @@ export async function uploadCloudJobWithProgressAndMultipart(
     form.append('inputBytes', String(totalBytes));
     form.append('ocrEnabled', String(Boolean(params.ocrEnabled)));
     form.append('ocrLanguage', params.ocrLanguage || 'ind+eng');
+    if (sourceSha256) {
+      form.append('sourceSha256', sourceSha256);
+    }
     if (hasSanitizedOpts) {
       form.append('options', JSON.stringify(sanitizedOpts));
     }
@@ -807,7 +895,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
       },
     });
 
-    let parsed: { job?: ServerConversionJob; queueTelemetry?: JobQueueTelemetry; error?: string } = {};
+    let parsed: { job?: ServerConversionJob; queueTelemetry?: JobQueueTelemetry; reusedR2Source?: boolean; error?: string } = {};
     try {
       parsed = JSON.parse(res.responseText);
     } catch {
@@ -817,7 +905,12 @@ export async function uploadCloudJobWithProgressAndMultipart(
       throw new Error(parsed.error || `Gagal mengunggah berkas (HTTP ${res.status}).`);
     }
     params.onProgress({ uploadedBytes: totalBytes, totalBytes, percent: 100, speedBps: ewmaSpeedBps, etaSeconds: 0 });
-    return { job: parsed.job, queueTelemetry: parsed.queueTelemetry };
+    return {
+      job: parsed.job,
+      queueTelemetry: parsed.queueTelemetry,
+      sourceSha256: sourceSha256 || parsed.job.sourceSha256 || null,
+      reusedR2Source: Boolean(parsed.reusedR2Source),
+    };
   }
 
   // Path B: Large files (> 5 MiB low-end/mobile or > 20 MiB desktop, up to 768 MiB)
@@ -838,6 +931,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
       mimeType: params.file.type || 'application/octet-stream',
       ocrEnabled: Boolean(params.ocrEnabled),
       ocrLanguage: params.ocrLanguage || 'ind+eng',
+      ...(sourceSha256 ? { sourceSha256 } : {}),
     }),
     signal: params.signal,
   });
@@ -959,6 +1053,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
         inputBytes: totalBytes,
         ocrEnabled: Boolean(params.ocrEnabled),
         ocrLanguage: params.ocrLanguage || 'ind+eng',
+        ...(sourceSha256 ? { sourceSha256 } : {}),
         ...(hasSanitizedOpts ? { options: sanitizedOpts } : {}),
         parts: completedParts,
       }),
@@ -989,6 +1084,8 @@ export async function uploadCloudJobWithProgressAndMultipart(
     return {
       job: completeJson.job,
       queueTelemetry: completeJson.queueTelemetry,
+      sourceSha256: sourceSha256 || completeJson.job.sourceSha256 || null,
+      reusedR2Source: false,
     };
   } catch (err) {
     // Immediately abort R2 multipart upload on cancellation OR part failure so zero orphan parts consume R2 quota

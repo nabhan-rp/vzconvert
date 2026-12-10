@@ -330,6 +330,8 @@ export interface ConversionQueueItem {
   result?: ConversionResultPayload;
   shareLink?: ShareLinkRecord;
   remoteJobId?: string;
+  sourceSha256?: string | null;
+  reusedR2Source?: boolean;
   remoteSourceUrl?: string;
   remoteProvider?: string;
   remoteProviderLabel?: string;
@@ -362,6 +364,8 @@ export interface ServerConversionJob {
   ocrLanguage?: OcrLanguageCode | null;
   r2InputKey: string | null;
   r2OutputKey: string | null;
+  sourceSha256?: string | null;
+  reusedR2Source?: boolean;
   durationMs: number | null;
   notes: string | null;
   retentionSeconds?: number | null;
