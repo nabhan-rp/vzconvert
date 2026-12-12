@@ -1639,6 +1639,90 @@ test('Legacy Auth0 recovery enriches via accounts.vz.gay /internal/v1/security/o
   assert.ok(String(receivedRevokeBody || '').includes(`token=${encodeURIComponent(tokenVerified)}`));
 });
 
+test('Reload session persistence: AES-256-GCM sealed HttpOnly vz_auth_session cookie round-trip, tamper rejection, header precedence, TTL clamping, and SameSite attributes', async () => {
+  const {
+    AUTH_SESSION_COOKIE_NAME,
+    buildAuthSessionSetCookieHeader,
+    buildClearAuthSessionCookieHeader,
+    computeAuthCookieMaxAgeSeconds,
+    resolveEffectiveAuthHeader,
+    sealAuthSessionCookieValue,
+    unsealAuthSessionCookieValue,
+  } = await import('./vzAuthVerify');
+
+  const secret = 'vz-auth-cookie-test-secret-2026';
+  const rawToken = 'vz_test_access_token_eyJhbGciOiJSUzI1NiJ9.payload.sig';
+
+  // 1. AES-256-GCM seal & unseal round-trip
+  const sealed = await sealAuthSessionCookieValue(`Bearer ${rawToken}`, secret);
+  assert.ok(sealed && sealed.startsWith('as1.'), 'Sealed cookie value must start with as1. prefix');
+  assert.equal(sealed.includes(rawToken), false, 'Raw Bearer token must never appear plaintext in cookie');
+
+  const unsealed = await unsealAuthSessionCookieValue(sealed, secret);
+  assert.equal(unsealed, rawToken);
+
+  // 2. Tamper & wrong-secret rejection
+  assert.equal(await unsealAuthSessionCookieValue(`${sealed}X`, secret), null);
+  assert.equal(await unsealAuthSessionCookieValue(sealed, 'wrong-secret'), null);
+  assert.equal(await unsealAuthSessionCookieValue('bad.prefix.value', secret), null);
+
+  // 3. Precedence: explicit Authorization header > sealed HttpOnly cookie > none
+  const cookieHeader = `foo=bar; ${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(sealed)}; baz=qux`;
+  const fromCookie = await resolveEffectiveAuthHeader(null, cookieHeader, secret);
+  assert.deepEqual(fromCookie, { authHeader: `Bearer ${rawToken}`, source: 'cookie' });
+
+  const fromHeader = await resolveEffectiveAuthHeader('Bearer explicit_override_tok', cookieHeader, secret);
+  assert.deepEqual(fromHeader, { authHeader: 'Bearer explicit_override_tok', source: 'header' });
+
+  const fromNone = await resolveEffectiveAuthHeader(null, 'foo=bar', secret);
+  assert.deepEqual(fromNone, { authHeader: null, source: 'none' });
+
+  // 4. Max-Age clamping against JWT exp claim & local preview tokens
+  const b64u = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const nowSec = 1_800_000_000;
+  const jwtValid = `${b64u({ alg: 'RS256' })}.${b64u({ sub: 'vz_1', exp: nowSec + 1800 })}.sig`;
+  const jwtExpired = `${b64u({ alg: 'RS256' })}.${b64u({ sub: 'vz_1', exp: nowSec - 10 })}.sig`;
+  assert.equal(computeAuthCookieMaxAgeSeconds(jwtValid, nowSec), 1800);
+  assert.equal(computeAuthCookieMaxAgeSeconds(jwtExpired, nowSec), 0);
+  assert.equal(computeAuthCookieMaxAgeSeconds('Bearer vz-local-dev-preview', nowSec), 8 * 3600);
+
+  // 5. Cookie flags per origin: convert.vz.gay uses SameSite=Lax; HTTPS preview iframe uses SameSite=None; Partitioned; localhost HTTP uses SameSite=Lax without Secure
+  const prodCookie = buildAuthSessionSetCookieHeader(sealed, {
+    isSecure: true,
+    hostname: 'convert.vz.gay',
+    maxAgeSeconds: 1800,
+  });
+  assert.ok(prodCookie.includes('HttpOnly'));
+  assert.ok(prodCookie.includes('Secure'));
+  assert.ok(prodCookie.includes('SameSite=Lax'));
+  assert.equal(prodCookie.includes('Partitioned'), false);
+  assert.ok(prodCookie.includes('Max-Age=1800'));
+
+  const previewCookie = buildAuthSessionSetCookieHeader(sealed, {
+    isSecure: true,
+    hostname: 'ais-dev-demo.us-west1.run.app',
+    maxAgeSeconds: 3600,
+  });
+  assert.ok(previewCookie.includes('HttpOnly'));
+  assert.ok(previewCookie.includes('Secure'));
+  assert.ok(previewCookie.includes('SameSite=None'));
+  assert.ok(previewCookie.includes('Partitioned'));
+
+  const localCookie = buildAuthSessionSetCookieHeader(sealed, {
+    isSecure: false,
+    hostname: 'localhost',
+    maxAgeSeconds: 3600,
+  });
+  assert.ok(localCookie.includes('HttpOnly'));
+  assert.ok(localCookie.includes('SameSite=Lax'));
+  assert.equal(localCookie.includes('Secure'), false);
+
+  const clearProd = buildClearAuthSessionCookieHeader({ isSecure: true, hostname: 'convert.vz.gay' });
+  assert.ok(clearProd.includes(`${AUTH_SESSION_COOKIE_NAME}=`));
+  assert.ok(clearProd.includes('Max-Age=0'));
+  assert.ok(clearProd.includes('SameSite=Lax'));
+});
+
 
 
 

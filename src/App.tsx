@@ -298,7 +298,7 @@ export default function App() {
     } finally {
       setJobsLoading(false);
     }
-  }, [authBearerToken]);
+  }, [authBearerToken, authUser.isAuthenticated, authUser.sub]);
 
   const fetchQueueStatus = useCallback(
     async (explicitJobIds?: string[]) => {
@@ -343,7 +343,7 @@ export default function App() {
         // Ignore transient offline / polling errors
       }
     },
-    [authBearerToken]
+    [authBearerToken, authUser.isAuthenticated, authUser.sub]
   );
 
   useEffect(() => {
@@ -505,6 +505,58 @@ export default function App() {
           provider: 'vzaccounts',
           authMethod: serverAuthMethod,
         });
+        return;
+      }
+
+      // No in-memory OIDC callback token: restore persistent HttpOnly sealed session cookie if present
+      try {
+        const cookieSessionRes = await fetch('/api/auth/session', {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        if (!active || !cookieSessionRes.ok) return;
+        const verified = (await cookieSessionRes.json()) as AuthSessionUser & {
+          pendingGuestClaim?: PendingGuestClaimSummary;
+        };
+        if (!active) return;
+        if (verified.isAuthenticated) {
+          const prevSub = readLastActiveAccountSub();
+          const nextSub = verified.sub || null;
+          if (prevSub && nextSub && prevSub !== nextSub) {
+            wipeAllSessionClientState();
+            broadcastAuthSyncEvent('account_switch', nextSub);
+          }
+          writeLastActiveAccountSub(nextSub);
+          const pendingClaim =
+            verified.pendingGuestClaim && verified.pendingGuestClaim.count > 0
+              ? verified.pendingGuestClaim
+              : null;
+          const recoveredCount = Number(verified.recoveredLegacyCount || 0);
+          setAuthError(null);
+          setAuthModalOpen(false);
+          setRecoveredLegacyCount(recoveredCount);
+          setPendingGuestClaim(pendingClaim);
+          setAuthUser({
+            isAuthenticated: true,
+            isAdmin: Boolean(verified.isAdmin),
+            role: verified.role || (verified.isAdmin ? 'admin' : 'member'),
+            sub: nextSub,
+            legacyAuth0Sub: verified.legacyAuth0Sub || null,
+            hasLegacyAuth0Link: Boolean(verified.hasLegacyAuth0Link),
+            recoveredLegacyCount: recoveredCount,
+            pendingGuestClaimCount: pendingClaim?.count || 0,
+            email: verified.email || verified.vzMail || 'user@vz.gay',
+            vzMail: verified.vzMail || null,
+            username: verified.username || null,
+            name: verified.name || verified.username || verified.email || 'Pengguna Akun VZ',
+            provider: verified.provider || 'vzaccounts',
+            authMethod: verified.authMethod || 'jwt-jwks',
+          });
+        } else {
+          writeLastActiveAccountSub(null);
+        }
+      } catch {
+        // Stay cleanly in guest mode when offline or session endpoint unavailable
       }
     });
     return () => {
@@ -551,7 +603,7 @@ export default function App() {
 
   const handleResolveGuestClaim = useCallback(
     async (action: 'claim' | 'discard') => {
-      if (!authBearerToken) return;
+      if (!authUser.isAuthenticated && !authBearerToken) return;
       setGuestClaimBusy(action);
       setGuestClaimError(null);
       try {
@@ -561,7 +613,7 @@ export default function App() {
           headers: {
             'Content-Type': 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
-            Authorization: `Bearer ${authBearerToken}`,
+            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
           },
           body: JSON.stringify({ action }),
         });
@@ -602,7 +654,7 @@ export default function App() {
         setGuestClaimBusy(null);
       }
     },
-    [authBearerToken, fetchJobs, lang]
+    [authUser.isAuthenticated, authBearerToken, fetchJobs, lang]
   );
 
   const handleLoginWithVzAccounts = useCallback(async () => {

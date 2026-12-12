@@ -384,6 +384,212 @@ export function buildClearGuestSessionCookieHeader(isSecure: boolean): string {
   return attrs.join('; ');
 }
 
+export const AUTH_SESSION_COOKIE_NAME = 'vz_auth_session';
+export const AUTH_SESSION_COOKIE_MAX_TTL_SECONDS = 7 * 86_400; // Capped to JWT exp (never outlives token)
+
+function uint8ArrayToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64 =
+    typeof btoa === 'function'
+      ? btoa(binary)
+      : Buffer.from(bytes).toString('base64');
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function deriveAuthCookieAesKey(secret: string, usages: KeyUsage[]): Promise<CryptoKey> {
+  const keyMaterial = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`${secret}:vz_auth_session_cookie:v1`)
+  );
+  return crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, usages);
+}
+
+/**
+ * Encrypts a verified Akun VZ Bearer token into an authenticated AES-256-GCM cookie value
+ * (`as1.<iv_b64url>.<ct_b64url>`) so the session survives browser reloads (F5) in an
+ * `HttpOnly` cookie that JavaScript/XSS cannot read.
+ */
+export async function sealAuthSessionCookieValue(
+  rawTokenOrHeader: string,
+  secret: string
+): Promise<string | null> {
+  if (!secret || !rawTokenOrHeader) return null;
+  const trimmed = rawTokenOrHeader.trim();
+  const token = trimmed.startsWith('Bearer ') ? trimmed.slice(7).trim() : trimmed;
+  if (!token || token.length > 3200) return null;
+
+  const key = await deriveAuthCookieAesKey(secret, ['encrypt']);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      new TextEncoder().encode(token)
+    )
+  );
+  return `as1.${uint8ArrayToBase64Url(iv)}.${uint8ArrayToBase64Url(ciphertext)}`;
+}
+
+/**
+ * Decrypts and authenticates a sealed `vz_auth_session` cookie value.
+ * Returns the raw Bearer token if authentic, or `null` if missing/tampered/wrong key.
+ */
+export async function unsealAuthSessionCookieValue(
+  cookieValue: string | null | undefined,
+  secret: string
+): Promise<string | null> {
+  if (!cookieValue || !secret || typeof cookieValue !== 'string') return null;
+  const parts = cookieValue.trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'as1') return null;
+  try {
+    const iv = base64UrlToUint8Array(parts[1]);
+    const ciphertext = base64UrlToUint8Array(parts[2]);
+    if (iv.byteLength !== 12 || ciphertext.byteLength < 17) return null;
+    const key = await deriveAuthCookieAesKey(secret, ['decrypt']);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: new Uint8Array(iv) },
+      key,
+      new Uint8Array(ciphertext)
+    );
+    const token = new TextDecoder().decode(plaintext).trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts and decrypts `vz_auth_session` from a raw HTTP `Cookie` header into `Bearer <token>`.
+ */
+export async function extractSealedAuthBearerFromCookie(
+  cookieHeader: string | null | undefined,
+  secret: string
+): Promise<string | null> {
+  const cookies = parseCookieHeader(cookieHeader);
+  const raw = cookies[AUTH_SESSION_COOKIE_NAME];
+  if (!raw) return null;
+  const token = await unsealAuthSessionCookieValue(raw, secret);
+  return token ? `Bearer ${token}` : null;
+}
+
+/**
+ * Resolves the effective `Authorization: Bearer ...` credential for an API request:
+ * 1. Explicit `Authorization: Bearer ...` header takes precedence (e.g., right after OIDC callback or REST API calls).
+ * 2. Otherwise falls back seamlessly to the `HttpOnly` AES-256-GCM sealed `vz_auth_session` cookie.
+ */
+export async function resolveEffectiveAuthHeader(
+  explicitAuthHeader: string | null | undefined,
+  cookieHeader: string | null | undefined,
+  secret: string
+): Promise<{ authHeader: string | null; source: 'header' | 'cookie' | 'none' }> {
+  if (explicitAuthHeader && explicitAuthHeader.trim().startsWith('Bearer ')) {
+    const token = explicitAuthHeader.trim().slice(7).trim();
+    if (token) {
+      return { authHeader: `Bearer ${token}`, source: 'header' };
+    }
+  }
+  const fromCookie = await extractSealedAuthBearerFromCookie(cookieHeader, secret);
+  if (fromCookie) {
+    return { authHeader: fromCookie, source: 'cookie' };
+  }
+  return { authHeader: null, source: 'none' };
+}
+
+/**
+ * Computes a safe `Max-Age` for `vz_auth_session` clamped to the underlying JWT's `exp` claim
+ * so the browser cookie never outlives the OAuth access token.
+ */
+export function computeAuthCookieMaxAgeSeconds(
+  rawTokenOrHeader: string,
+  nowEpochSec = Math.floor(Date.now() / 1000)
+): number {
+  const trimmed = rawTokenOrHeader.trim();
+  const token = trimmed.startsWith('Bearer ') ? trimmed.slice(7).trim() : trimmed;
+  if (!token) return 0;
+  if (token.startsWith('vz-local-')) {
+    return 8 * 3600;
+  }
+  const parts = token.split('.');
+  if (parts.length === 3) {
+    const payload = decodeBase64UrlJson<{ exp?: number }>(parts[1]);
+    if (payload && typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      const remaining = Math.floor(payload.exp - nowEpochSec);
+      if (remaining <= 0) return 0;
+      return Math.min(AUTH_SESSION_COOKIE_MAX_TTL_SECONDS, Math.max(60, remaining));
+    }
+  }
+  return 3600;
+}
+
+/**
+ * Determines whether a host should use `SameSite=Lax` (top-level `*.vz.gay` or local HTTP)
+ * vs `SameSite=None; Partitioned` (HTTPS embedded iframe previews like `*.run.app`).
+ */
+export function shouldUsePartitionedAuthCookie(options: {
+  isSecure: boolean;
+  hostname?: string | null;
+}): boolean {
+  if (!options.isSecure) return false;
+  const host = (options.hostname || '').trim().toLowerCase().replace(/:\d+$/, '');
+  if (!host) return false;
+  if (host === 'vz.gay' || host.endsWith('.vz.gay')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Builds the `Set-Cookie` header for `vz_auth_session`.
+ * - On `https://convert.vz.gay`: `HttpOnly; Secure; SameSite=Lax` (strict CSRF defense & universal Safari/Firefox/Chrome support).
+ * - On HTTPS embedded preview origins (`*.run.app`): `HttpOnly; Secure; SameSite=None; Partitioned`.
+ * - On local HTTP dev (`localhost`): `HttpOnly; SameSite=Lax`.
+ */
+export function buildAuthSessionSetCookieHeader(
+  sealedCookieValue: string,
+  options: { isSecure: boolean; hostname?: string | null; maxAgeSeconds: number }
+): string {
+  const maxAge = Math.max(0, Math.floor(options.maxAgeSeconds));
+  const attrs = [`${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(sealedCookieValue)}`, 'Path=/', 'HttpOnly'];
+  if (options.isSecure) {
+    attrs.push('Secure');
+    if (shouldUsePartitionedAuthCookie(options)) {
+      attrs.push('SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('SameSite=Lax');
+    }
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  attrs.push(`Max-Age=${maxAge}`);
+  return attrs.join('; ');
+}
+
+/**
+ * Builds a `Set-Cookie` header that immediately expires and removes `vz_auth_session`.
+ */
+export function buildClearAuthSessionCookieHeader(options: {
+  isSecure: boolean;
+  hostname?: string | null;
+}): string {
+  const attrs = [`${AUTH_SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly'];
+  if (options.isSecure) {
+    attrs.push('Secure');
+    if (shouldUsePartitionedAuthCookie(options)) {
+      attrs.push('SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('SameSite=Lax');
+    }
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  attrs.push('Max-Age=0', 'Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  return attrs.join('; ');
+}
+
 /**
  * Evicts a verified session from the SHA-256 session cache upon user sign-out (`POST /api/auth/logout`).
  */

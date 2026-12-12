@@ -114,9 +114,11 @@ test('computeMissingD1Migrations executes zero ALTER TABLE queries when all colu
   assert.equal(computeMissingD1Migrations(null).length, CONVERSION_JOBS_D1_MIGRATIONS.length);
 });
 
-test('wrangler.toml, cloudflare/worker-convert.ts, and vite.config.ts wire SPA fallback, PRAGMA D1 check, and aistudio precache ignore', () => {
+test('wrangler.toml, cloudflare/worker-convert.ts, and vite.config.ts wire SPA fallback, VZACCOUNTS Service Binding, PRAGMA D1 check, and aistudio precache ignore', () => {
   const wranglerToml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf-8');
   assert.match(wranglerToml, /not_found_handling\s*=\s*"single-page-application"/);
+  assert.match(wranglerToml, /global_fetch_strictly_public/);
+  assert.match(wranglerToml, /\n\[\[services\]\]\nbinding\s*=\s*"VZACCOUNTS"\nservice\s*=\s*"vzaccounts"/);
 
   const workerTs = fs.readFileSync(path.resolve(process.cwd(), 'cloudflare/worker-convert.ts'), 'utf-8');
   assert.match(workerTs, /PRAGMA table_info\(conversion_jobs\)/);

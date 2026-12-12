@@ -43,6 +43,8 @@ import {
   type AcquireSlotResult,
 } from '../src/utils/containerPoolScheduler';
 import {
+  buildAuthSessionSetCookieHeader,
+  buildClearAuthSessionCookieHeader,
   buildClearGuestSessionCookieHeader,
   buildContentSecurityPolicyHeader,
   buildDualIdentityJobWhereClause,
@@ -50,6 +52,7 @@ import {
   buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
   canActorAccessConversionJob,
+  computeAuthCookieMaxAgeSeconds,
   createSignedGuestSessionCookieValue,
   DEFAULT_VZ_ACCOUNTS_ISSUER,
   doesDualIdentityOwnRecord,
@@ -57,8 +60,10 @@ import {
   executeReadOnlyUserSummaryQuery,
   extractVerifiedGuestSessionId,
   isAllowedVzOrigin,
+  resolveEffectiveAuthHeader,
   revokeVzAccountsAccessToken,
   sanitizeR2ObjectKey,
+  sealAuthSessionCookieValue,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
   verifyAdminAccess,
@@ -261,6 +266,7 @@ export interface CfConvertEnv {
   AZURE_ASSET_WORKER_URL?: string;
   MEDIA_WORKER_SECRET?: string;
   CALLBACK_HMAC_SECRET?: string;
+  SESSION_SECRET?: string;
   VZ_ECOSYSTEM_SHARED_SECRET?: string;
   ADMIN_EMAILS?: string;
   FFMPEG_ROUTING_MODE?: string;
@@ -384,6 +390,18 @@ function resolveInternalHmacSecret(env: CfConvertEnv): string {
   return (
     env.CALLBACK_HMAC_SECRET ||
     env.MEDIA_WORKER_SECRET ||
+    env.INTERNAL_RPC_SECRET ||
+    env.VZ_ECOSYSTEM_SHARED_SECRET ||
+    'vz-convert-internal-hmac-fallback-v1'
+  );
+}
+
+function resolveCookieSessionSecret(env: CfConvertEnv): string {
+  return (
+    env.SESSION_SECRET ||
+    env.CALLBACK_HMAC_SECRET ||
+    env.MEDIA_WORKER_SECRET ||
+    env.INTERNAL_RPC_SECRET ||
     env.VZ_ECOSYSTEM_SHARED_SECRET ||
     'vz-convert-internal-hmac-fallback-v1'
   );
@@ -842,13 +860,19 @@ function jsonResponse(
   payload: unknown,
   status: number,
   origin: string | null,
-  extraHeaders?: Record<string, string | null | undefined>
+  extraHeaders?: Record<string, string | string[] | null | undefined>
 ): Response {
   const headers = buildSecurityHeaders(origin, true);
   headers.set('Content-Type', 'application/json; charset=utf-8');
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
-      if (v) headers.set(k, v);
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          if (item) headers.append(k, item);
+        }
+      } else if (v) {
+        headers.set(k, v);
+      }
     }
   }
   return new Response(JSON.stringify(payload), { status, headers });
@@ -864,12 +888,23 @@ function isHttpsRequest(request: Request): boolean {
   }
 }
 
+async function resolveWorkerAuthHeader(
+  request: Request,
+  env: CfConvertEnv
+): Promise<{ authHeader: string | null; source: 'header' | 'cookie' | 'none' }> {
+  return resolveEffectiveAuthHeader(
+    request.headers.get('Authorization'),
+    request.headers.get('Cookie'),
+    resolveCookieSessionSecret(env)
+  );
+}
+
 async function resolveWorkerGuestSession(
   request: Request,
   env: CfConvertEnv,
   createIfMissing: boolean
 ): Promise<{ guestSessionId: string | null; setCookieHeader: string | null }> {
-  const secret = resolveInternalHmacSecret(env);
+  const secret = resolveCookieSessionSecret(env);
   const existing = await extractVerifiedGuestSessionId(request.headers.get('Cookie'), secret);
   if (existing) {
     return { guestSessionId: existing, setCookieHeader: null };
@@ -1941,12 +1976,16 @@ async function handleWorkerFetch(
       if (!allowed) {
         return jsonResponse({ error: 'Terlalu banyak permintaan verifikasi sesi. Silakan tunggu sebentar.' }, 429, origin);
       }
+      const resolvedAuth = await resolveWorkerAuthHeader(request, env);
       const user = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        resolvedAuth.authHeader,
         resolveWorkerAuthOptions(env)
       );
       let recoveredLegacyCount = 0;
       let pendingGuestClaim: PendingGuestClaimSummary = { count: 0, sampleFileNames: [], jobIds: [] };
+      const extraHeaders: Record<string, string | string[] | null | undefined> = {
+        'Cache-Control': 'private, no-store',
+      };
       if (user.isAuthenticated) {
         await ensureD1Schema(env.CONVERT_DB);
         recoveredLegacyCount = await backfillLegacyAuth0JobsD1(env.CONVERT_DB, user);
@@ -1954,6 +1993,27 @@ async function handleWorkerFetch(
         if (guestSess.guestSessionId) {
           pendingGuestClaim = await getPendingGuestClaimSummaryD1(env.CONVERT_DB, guestSess.guestSessionId);
         }
+        if (resolvedAuth.source === 'header' && resolvedAuth.authHeader) {
+          const maxAgeSeconds = computeAuthCookieMaxAgeSeconds(resolvedAuth.authHeader);
+          if (maxAgeSeconds > 0) {
+            const sealed = await sealAuthSessionCookieValue(
+              resolvedAuth.authHeader,
+              resolveCookieSessionSecret(env)
+            );
+            if (sealed) {
+              extraHeaders['Set-Cookie'] = buildAuthSessionSetCookieHeader(sealed, {
+                isSecure: isHttpsRequest(request),
+                hostname: url.hostname,
+                maxAgeSeconds,
+              });
+            }
+          }
+        }
+      } else if (resolvedAuth.source === 'cookie') {
+        extraHeaders['Set-Cookie'] = buildClearAuthSessionCookieHeader({
+          isSecure: isHttpsRequest(request),
+          hostname: url.hostname,
+        });
       }
       return jsonResponse(
         {
@@ -1966,31 +2026,36 @@ async function handleWorkerFetch(
         },
         200,
         origin,
-        { 'Cache-Control': 'private, no-store' }
+        extraHeaders
       );
     }
 
     if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
-      const authHeader = request.headers.get('Authorization');
+      const resolvedAuth = await resolveWorkerAuthHeader(request, env);
       const [evicted, revoked] = await Promise.all([
-        evictSessionCacheByBearer(authHeader),
-        revokeVzAccountsAccessToken(authHeader, resolveWorkerAuthOptions(env)),
+        evictSessionCacheByBearer(resolvedAuth.authHeader),
+        revokeVzAccountsAccessToken(resolvedAuth.authHeader, resolveWorkerAuthOptions(env)),
       ]);
+      const isSecure = isHttpsRequest(request);
       return jsonResponse(
         { ok: true, evicted, revoked },
         200,
         origin,
         {
           'Cache-Control': 'private, no-store',
-          'Set-Cookie': buildClearGuestSessionCookieHeader(isHttpsRequest(request)),
+          'Set-Cookie': [
+            buildClearAuthSessionCookieHeader({ isSecure, hostname: url.hostname }),
+            buildClearGuestSessionCookieHeader(isSecure),
+          ],
         }
       );
     }
 
     // ── Explicit Guest-to-Account History Claim / Discard (Requires Confirmed User Action) ──
     if (url.pathname === '/api/v1/convert/guest-claim/pending' && request.method === 'GET') {
+      const resolvedAuth = await resolveWorkerAuthHeader(request, env);
       const session = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        resolvedAuth.authHeader,
         resolveWorkerAuthOptions(env)
       );
       if (!session.isAuthenticated) {
@@ -2005,8 +2070,9 @@ async function handleWorkerFetch(
     }
 
     if (url.pathname === '/api/v1/convert/guest-claim' && request.method === 'POST') {
+      const resolvedAuth = await resolveWorkerAuthHeader(request, env);
       const session = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        resolvedAuth.authHeader,
         resolveWorkerAuthOptions(env)
       );
       if (!session.isAuthenticated || !session.sub) {
@@ -2138,9 +2204,9 @@ async function handleWorkerFetch(
       url.pathname === '/api/v1/admin/ffmpeg-routing/simulate-failover'
     ) {
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       if (!adminCheck.authorized) {
@@ -2270,9 +2336,9 @@ async function handleWorkerFetch(
     if (url.pathname === '/api/v1/queue/status' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -2318,9 +2384,9 @@ async function handleWorkerFetch(
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -2402,9 +2468,9 @@ async function handleWorkerFetch(
       }
       const job = mapDbRowToJob(row);
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -2448,9 +2514,9 @@ async function handleWorkerFetch(
       }
       const job = mapDbRowToJob(row);
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -2568,9 +2634,9 @@ async function handleWorkerFetch(
       }
       const job = mapDbRowToJob(row);
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -2643,7 +2709,7 @@ async function handleWorkerFetch(
         return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
       }
       const session = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        (await resolveWorkerAuthHeader(request, env)).authHeader,
         resolveWorkerAuthOptions(env)
       );
 
@@ -2819,9 +2885,9 @@ async function handleWorkerFetch(
       }
 
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -2931,9 +2997,9 @@ async function handleWorkerFetch(
       const body = parsed.data;
 
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -3014,9 +3080,9 @@ async function handleWorkerFetch(
       const body = parsed.data;
 
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -3286,7 +3352,7 @@ async function handleWorkerFetch(
       const mode = String(body.mode || 'raw'); // 'raw' | 'inspect_package' | 'pdf_studio'
 
       const session = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        (await resolveWorkerAuthHeader(request, env)).authHeader,
         resolveWorkerAuthOptions(env)
       );
 
@@ -3457,7 +3523,7 @@ async function handleWorkerFetch(
       }
 
       const session = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        (await resolveWorkerAuthHeader(request, env)).authHeader,
         resolveWorkerAuthOptions(env)
       );
       const guestSess = !session.isAuthenticated
@@ -3598,9 +3664,9 @@ async function handleWorkerFetch(
       }
 
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
@@ -3955,7 +4021,7 @@ async function handleWorkerFetch(
       }
 
       const session = await verifyVzAccountsBearerToken(
-        request.headers.get('Authorization'),
+        (await resolveWorkerAuthHeader(request, env)).authHeader,
         resolveWorkerAuthOptions(env)
       );
 
@@ -4068,9 +4134,9 @@ async function handleWorkerFetch(
       }
       const job = mapDbRowToJob(jobRow);
       const adminCheck = await verifyAdminAccess({
-        authHeader: request.headers.get('Authorization'),
+        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
         adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
       const guestSess = !adminCheck.authorized && !adminCheck.user.isAuthenticated
@@ -4225,9 +4291,9 @@ async function handleWorkerFetch(
       }
       if (!authorized) {
         const adminCheck = await verifyAdminAccess({
-          authHeader: request.headers.get('Authorization'),
+          authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
           adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-          expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
+          expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
           authOptions: resolveWorkerAuthOptions(env),
         });
         if (adminCheck.authorized) {

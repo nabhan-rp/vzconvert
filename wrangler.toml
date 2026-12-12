@@ -6,7 +6,7 @@
 name = "vzconvert"
 main = "cloudflare/worker-convert.ts"
 compatibility_date = "2026-03-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 
 # Workers Paid plan: allows up to 300s (5 minutes) CPU time for heavy edge/WASM pipelines
 [limits]
@@ -142,10 +142,10 @@ new_sqlite_classes = ["SpecializedNicheContainer"]
 crons = ["*/15 * * * *"]
 
 # ── Cross-Worker Service Binding to Akun VZ (accounts.vz.gay) ─────────────────
-# Uncomment once `vzaccounts` Worker is deployed to verify JWKS/userinfo with zero latency:
-# [[services]]
-# binding = "VZACCOUNTS"
-# service = "vzaccounts"
+# Required for zero-latency JWKS/userinfo/revoke/security-overview RPC and avoiding Cloudflare same-zone Error 1042:
+[[services]]
+binding = "VZACCOUNTS"
+service = "vzaccounts"
 
 # ── Public Non-Secret Environment Variables ───────────────────────────────────
 [vars]
@@ -186,9 +186,9 @@ HYBRID_AZURE_BUDGET_SHARE = "0.50"
 HYBRID_SOFT_CAP_RATIO = "0.85"
 
 # Secrets (configure via `wrangler secret put <KEY>` — NEVER commit values):
-# - INTERNAL_RPC_SECRET       (Shared secret matching vzaccounts & vzdashboard for GET /internal/v1/user-summary)
+# - SESSION_SECRET            (Recommended unique 32+ byte secret for HttpOnly vz_auth_session & vz_guest_sid cookies; falls back automatically to CALLBACK_HMAC_SECRET / MEDIA_WORKER_SECRET / INTERNAL_RPC_SECRET if omitted)
+# - INTERNAL_RPC_SECRET       (Shared secret matching vzaccounts & vzdashboard for GET /internal/v1/user-summary and /internal/v1/security/overview)
 # - ADMIN_EMAILS              (comma-separated operator emails allowed to change FFmpeg routing; public Akun VZ users are NOT admins!)
-# - VZ_ECOSYSTEM_SHARED_SECRET
 # - MEDIA_WORKER_URL          (Azure Container Apps Media/FFmpeg pool: https://vzconvert-media.<region>.azurecontainerapps.io)
 # - AZURE_NICHE_WORKER_URL    (Optional Azure Container Apps Niche pool: Calibre + Inkscape + LibreDWG)
 # - AZURE_OFFICE_WORKER_URL   (Optional Azure Container Apps Office overflow pool: LibreOffice + OCR + Pandoc)

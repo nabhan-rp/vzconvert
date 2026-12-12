@@ -35,6 +35,8 @@ import {
 } from './src/utils/containerPoolScheduler';
 import type { AuthSessionUser } from './src/types/converter';
 import {
+  buildAuthSessionSetCookieHeader,
+  buildClearAuthSessionCookieHeader,
   buildClearGuestSessionCookieHeader,
   buildContentSecurityPolicyHeader,
   buildGuestSessionSetCookieHeader,
@@ -42,14 +44,17 @@ import {
   buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
   canActorAccessConversionJob,
+  computeAuthCookieMaxAgeSeconds,
   createSignedGuestSessionCookieValue,
   DEFAULT_VZ_ACCOUNTS_ISSUER,
   doesDualIdentityOwnRecord,
   evictSessionCacheByBearer,
   extractVerifiedGuestSessionId,
   isAllowedVzOrigin,
+  resolveEffectiveAuthHeader,
   revokeVzAccountsAccessToken,
   sanitizeR2ObjectKey,
+  sealAuthSessionCookieValue,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
   verifyAdminAccess,
@@ -294,8 +299,10 @@ function resolveServerAuthOptions(): AuthVerifyOptions {
 
 function getServerGuestCookieSecret(): string {
   return (
+    process.env.SESSION_SECRET ||
     process.env.CALLBACK_HMAC_SECRET ||
     process.env.MEDIA_WORKER_SECRET ||
+    process.env.INTERNAL_RPC_SECRET ||
     process.env.VZ_ECOSYSTEM_SHARED_SECRET ||
     'vz-convert-internal-hmac-fallback-v1'
   );
@@ -305,6 +312,16 @@ function isSecureExpressReq(req: express.Request): boolean {
   const fwd = String(req.headers['x-forwarded-proto'] || '').trim().toLowerCase();
   if (fwd) return fwd === 'https';
   return req.secure || req.protocol === 'https';
+}
+
+async function resolveExpressAuthHeader(
+  req: express.Request
+): Promise<{ authHeader: string | null; source: 'header' | 'cookie' | 'none' }> {
+  return resolveEffectiveAuthHeader(
+    req.headers.authorization,
+    req.headers.cookie,
+    getServerGuestCookieSecret()
+  );
 }
 
 async function resolveExpressGuestSession(
@@ -900,7 +917,8 @@ async function startServer() {
       res.status(429).json({ error: 'Terlalu banyak permintaan verifikasi sesi. Silakan tunggu sebentar.' });
       return;
     }
-    const user = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    const resolvedAuth = await resolveExpressAuthHeader(req);
+    const user = await verifyVzAccountsBearerToken(resolvedAuth.authHeader, resolveServerAuthOptions());
     const issuer = process.env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER;
     let recoveredLegacyCount = 0;
     let pendingGuestClaim: PendingGuestClaimSummary = { count: 0, sampleFileNames: [], jobIds: [] };
@@ -908,6 +926,33 @@ async function startServer() {
       recoveredLegacyCount = backfillLegacyAuth0JobsDev(user);
       const guestSessionId = await resolveExpressGuestSession(req, res, false);
       pendingGuestClaim = getPendingGuestClaimSummaryDev(guestSessionId);
+      if (resolvedAuth.source === 'header' && resolvedAuth.authHeader) {
+        const maxAgeSeconds = computeAuthCookieMaxAgeSeconds(resolvedAuth.authHeader);
+        if (maxAgeSeconds > 0) {
+          const sealed = await sealAuthSessionCookieValue(
+            resolvedAuth.authHeader,
+            getServerGuestCookieSecret()
+          );
+          if (sealed) {
+            res.setHeader(
+              'Set-Cookie',
+              buildAuthSessionSetCookieHeader(sealed, {
+                isSecure: isSecureExpressReq(req),
+                hostname: req.hostname,
+                maxAgeSeconds,
+              })
+            );
+          }
+        }
+      }
+    } else if (resolvedAuth.source === 'cookie') {
+      res.setHeader(
+        'Set-Cookie',
+        buildClearAuthSessionCookieHeader({
+          isSecure: isSecureExpressReq(req),
+          hostname: req.hostname,
+        })
+      );
     }
     res.setHeader('Cache-Control', 'private, no-store');
     res.json({
@@ -922,18 +967,24 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', async (req, res) => {
+    const resolvedAuth = await resolveExpressAuthHeader(req);
     const [evicted, revoked] = await Promise.all([
-      evictSessionCacheByBearer(req.headers.authorization),
-      revokeVzAccountsAccessToken(req.headers.authorization, resolveServerAuthOptions()),
+      evictSessionCacheByBearer(resolvedAuth.authHeader),
+      revokeVzAccountsAccessToken(resolvedAuth.authHeader, resolveServerAuthOptions()),
     ]);
+    const isSecure = isSecureExpressReq(req);
     res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('Set-Cookie', buildClearGuestSessionCookieHeader(isSecureExpressReq(req)));
+    res.setHeader('Set-Cookie', [
+      buildClearAuthSessionCookieHeader({ isSecure, hostname: req.hostname }),
+      buildClearGuestSessionCookieHeader(isSecure),
+    ]);
     res.json({ ok: true, evicted, revoked });
   });
 
   // ── Explicit Guest-to-Account History Claim / Discard ─────────────────
   app.get('/api/v1/convert/guest-claim/pending', async (req, res) => {
-    const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    const resolvedAuth = await resolveExpressAuthHeader(req);
+    const session = await verifyVzAccountsBearerToken(resolvedAuth.authHeader, resolveServerAuthOptions());
     res.setHeader('Cache-Control', 'private, no-store');
     if (!session.isAuthenticated) {
       res.status(401).json({ error: 'Masuk dengan Akun VZ terlebih dahulu.' });
@@ -944,7 +995,8 @@ async function startServer() {
   });
 
   app.post('/api/v1/convert/guest-claim', async (req, res) => {
-    const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    const resolvedAuth = await resolveExpressAuthHeader(req);
+    const session = await verifyVzAccountsBearerToken(resolvedAuth.authHeader, resolveServerAuthOptions());
     res.setHeader('Cache-Control', 'private, no-store');
     if (!session.isAuthenticated || !session.sub) {
       res.status(401).json({ error: 'Masuk dengan Akun VZ terlebih dahulu.' });
@@ -1007,11 +1059,12 @@ async function startServer() {
 
   // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ────────
   const requireAdminGuard = async (req: express.Request, res: express.Response) => {
+    const resolvedAuth = await resolveExpressAuthHeader(req);
     const check = await verifyAdminAccess({
-      authHeader: req.headers.authorization,
+      authHeader: resolvedAuth.authHeader,
       adminSecretHeader:
         typeof req.headers['x-vz-admin-secret'] === 'string' ? req.headers['x-vz-admin-secret'] : null,
-      expectedEcosystemSecret: process.env.VZ_ECOSYSTEM_SHARED_SECRET,
+      expectedEcosystemSecret: process.env.INTERNAL_RPC_SECRET || process.env.VZ_ECOSYSTEM_SHARED_SECRET,
       authOptions: resolveServerAuthOptions(),
     });
     if (!check.authorized) {
@@ -1133,14 +1186,16 @@ async function startServer() {
     });
   });
 
-  const resolveRequestActor = async (req: express.Request) =>
-    verifyAdminAccess({
-      authHeader: req.headers.authorization,
+  const resolveRequestActor = async (req: express.Request) => {
+    const resolvedAuth = await resolveExpressAuthHeader(req);
+    return verifyAdminAccess({
+      authHeader: resolvedAuth.authHeader,
       adminSecretHeader:
         typeof req.headers['x-vz-admin-secret'] === 'string' ? req.headers['x-vz-admin-secret'] : null,
-      expectedEcosystemSecret: process.env.VZ_ECOSYSTEM_SHARED_SECRET,
+      expectedEcosystemSecret: process.env.INTERNAL_RPC_SECRET || process.env.VZ_ECOSYSTEM_SHARED_SECRET,
       authOptions: resolveServerAuthOptions(),
     });
+  };
 
   // ── Live Multi-Slot Pool Capacity & Anonymized Queue Telemetry ─────────
   app.get('/api/v1/queue/status', async (req, res) => {
@@ -1292,7 +1347,8 @@ async function startServer() {
       return;
     }
 
-    const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    const resolvedAuth = await resolveExpressAuthHeader(req);
+    const session = await verifyVzAccountsBearerToken(resolvedAuth.authHeader, resolveServerAuthOptions());
     const guestSessionId = !session.isAuthenticated
       ? await resolveExpressGuestSession(req, res, true)
       : null;
@@ -2114,6 +2170,7 @@ async function startServer() {
   const getDevHmacSecret = () =>
     process.env.CALLBACK_HMAC_SECRET ||
     process.env.MEDIA_WORKER_SECRET ||
+    process.env.INTERNAL_RPC_SECRET ||
     process.env.VZ_ECOSYSTEM_SHARED_SECRET ||
     'vz-convert-internal-hmac-fallback-v1';
 
@@ -2417,7 +2474,8 @@ async function startServer() {
         return;
       }
 
-      const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+      const resolvedAuth = await resolveExpressAuthHeader(req);
+      const session = await verifyVzAccountsBearerToken(resolvedAuth.authHeader, resolveServerAuthOptions());
 
       const rawHeaderName = String(req.headers['x-vz-file-name'] || 'vz-converted.bin');
       let decodedName = rawHeaderName;
