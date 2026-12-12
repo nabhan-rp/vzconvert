@@ -265,6 +265,125 @@ export async function computeSha256Hex(input: string): Promise<string> {
     .join('');
 }
 
+export const GUEST_SESSION_COOKIE_NAME = 'vz_guest_sid';
+export const GUEST_SESSION_TTL_SECONDS = 86_400; // 24 hours, cleared immediately on logout or claim/discard
+const GUEST_SESSION_ID_RE = /^[a-zA-Z0-9_-]{16,48}$/;
+
+/**
+ * Parses an HTTP `Cookie` header into a decoded key-value map.
+ */
+export function parseCookieHeader(cookieHeader: string | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function generateRandomGuestId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Creates a cryptographically signed guest session token (`gs1.<id>.<hmac32>`)
+ * so unauthenticated conversion history is strictly isolated per browser session.
+ */
+export async function createSignedGuestSessionCookieValue(
+  secret: string,
+  explicitGuestId?: string
+): Promise<{ guestSessionId: string; cookieValue: string }> {
+  const guestSessionId =
+    explicitGuestId && GUEST_SESSION_ID_RE.test(explicitGuestId)
+      ? explicitGuestId
+      : generateRandomGuestId();
+  const sig = (await computeHmacSha256Hex(secret, `vz_guest_sid:v1:${guestSessionId}`)).slice(0, 32);
+  return {
+    guestSessionId,
+    cookieValue: `gs1.${guestSessionId}.${sig}`,
+  };
+}
+
+/**
+ * Verifies a signed `vz_guest_sid` cookie value and returns the opaque `guestSessionId`
+ * if and only if the HMAC-SHA256 tag matches in constant time.
+ */
+export async function verifySignedGuestSessionCookieValue(
+  cookieValue: string | null | undefined,
+  secret: string
+): Promise<string | null> {
+  if (!cookieValue || !secret || typeof cookieValue !== 'string') return null;
+  const parts = cookieValue.trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'gs1') return null;
+  const [, guestId, providedSig] = parts;
+  if (!GUEST_SESSION_ID_RE.test(guestId) || !/^[a-f0-9]{32}$/i.test(providedSig)) {
+    return null;
+  }
+  const expectedSig = (await computeHmacSha256Hex(secret, `vz_guest_sid:v1:${guestId}`)).slice(0, 32);
+  const valid = await timingSafeStringEqual(expectedSig, providedSig.toLowerCase());
+  return valid ? guestId : null;
+}
+
+/**
+ * Extracts and cryptographically verifies `vz_guest_sid` from a raw HTTP `Cookie` header.
+ */
+export async function extractVerifiedGuestSessionId(
+  cookieHeader: string | null | undefined,
+  secret: string
+): Promise<string | null> {
+  const cookies = parseCookieHeader(cookieHeader);
+  const raw = cookies[GUEST_SESSION_COOKIE_NAME];
+  if (!raw) return null;
+  return verifySignedGuestSessionCookieValue(raw, secret);
+}
+
+/**
+ * Builds the `Set-Cookie` header for the signed guest session token.
+ * Uses `HttpOnly; Secure; SameSite=None; Partitioned` on HTTPS (supports both convert.vz.gay
+ * and embedded iframe previews) and `HttpOnly; SameSite=Lax` on local HTTP dev.
+ */
+export function buildGuestSessionSetCookieHeader(
+  cookieValue: string,
+  options: { isSecure: boolean; maxAgeSeconds?: number }
+): string {
+  const maxAge = Math.max(0, Math.floor(options.maxAgeSeconds ?? GUEST_SESSION_TTL_SECONDS));
+  const attrs = [`${GUEST_SESSION_COOKIE_NAME}=${encodeURIComponent(cookieValue)}`, 'Path=/', 'HttpOnly'];
+  if (options.isSecure) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  attrs.push(`Max-Age=${maxAge}`);
+  return attrs.join('; ');
+}
+
+/**
+ * Builds a `Set-Cookie` header that immediately expires and removes `vz_guest_sid`.
+ */
+export function buildClearGuestSessionCookieHeader(isSecure: boolean): string {
+  const attrs = [`${GUEST_SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly'];
+  if (isSecure) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  attrs.push('Max-Age=0', 'Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  return attrs.join('; ');
+}
+
 /**
  * Evicts a verified session from the SHA-256 session cache upon user sign-out (`POST /api/auth/logout`).
  */
@@ -274,6 +393,60 @@ export async function evictSessionCacheByBearer(authHeader: string | null | unde
   if (!token) return false;
   const tokenHash = await computeSha256Hex(token);
   return verifiedSessionCache.delete(tokenHash);
+}
+
+/**
+ * Revokes an Akun VZ OAuth access token upstream via `POST /oauth/revoke`
+ * (aligned with `nabhan-rp/vzaccounts` `oauth_at:<sha256>` KV eviction).
+ */
+export async function revokeVzAccountsAccessToken(
+  authHeader: string | null | undefined,
+  options: Pick<AuthVerifyOptions, 'accountsIssuer' | 'auth0Domain' | 'vzAccountsBinding' | 'fetchFn'>
+): Promise<boolean> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token || token.startsWith('vz-local-')) return false;
+
+  const issuer = normalizeIssuerUrl(options.accountsIssuer || options.auth0Domain);
+  const impl = options.fetchFn || fetch;
+  const body = new URLSearchParams({ token }).toString();
+
+  if (options.vzAccountsBinding) {
+    try {
+      const resp = await options.vzAccountsBinding.fetch('https://vzaccounts.internal/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body,
+      });
+      if (resp.ok) return true;
+    } catch {
+      // Fall back to HTTPS revoke
+    }
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const resp = await impl(`${issuer}/oauth/revoke`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body,
+        signal: controller.signal,
+      });
+      return resp.ok;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -447,6 +620,140 @@ async function fetchUserInfoClaims(
   return null;
 }
 
+interface VzAccountsSecurityOverviewLegacyInfo {
+  hasLegacyAuth0Link: boolean;
+  legacyAuth0Sub: string | null;
+  legacyEmails: string[];
+  verifiedRecoveryEmail: string | null;
+  retiredVzMails: string[];
+}
+
+/**
+ * Fetches verified linked identities (including `provider === 'auth0'` from "Masuk dengan Akun VZ Lama")
+ * from `nabhan-rp/vzaccounts` via `POST /internal/v1/security/overview` authenticated with
+ * `X-VZ-Internal-Secret`. Strictly non-fatal with a short timeout so auth never stalls.
+ */
+async function fetchVzAccountsLegacyOverview(
+  userId: string,
+  issuer: string,
+  options: Pick<AuthVerifyOptions, 'vzAccountsBinding' | 'internalRpcSecret' | 'fetchFn'>
+): Promise<VzAccountsSecurityOverviewLegacyInfo | null> {
+  const secret = (options.internalRpcSecret || '').trim();
+  if (!userId || !secret) return null;
+
+  const parseOverviewPayload = (raw: Record<string, unknown>): VzAccountsSecurityOverviewLegacyInfo => {
+    const legacyEmails = new Set<string>();
+    let hasLegacyAuth0Link = false;
+    let legacyAuth0Sub: string | null = null;
+
+    const socials = Array.isArray(raw.socialIdentities)
+      ? raw.socialIdentities
+      : Array.isArray(raw.socialProviders)
+        ? raw.socialProviders
+        : [];
+    for (const item of socials) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const provider = typeof rec.provider === 'string' ? rec.provider.trim().toLowerCase() : '';
+      if (provider === 'auth0') {
+        hasLegacyAuth0Link = true;
+        const pEmail =
+          (typeof rec.provider_email === 'string' && rec.provider_email) ||
+          (typeof rec.email === 'string' && rec.email) ||
+          null;
+        if (pEmail && pEmail.includes('@')) {
+          legacyEmails.add(pEmail.trim().toLowerCase());
+        }
+        const pSub =
+          (typeof rec.provider_sub === 'string' && rec.provider_sub) ||
+          (typeof rec.providerSub === 'string' && rec.providerSub) ||
+          (typeof rec.provider_user_id === 'string' && rec.provider_user_id) ||
+          (typeof rec.providerUserId === 'string' && rec.providerUserId) ||
+          null;
+        if (pSub && pSub.trim()) {
+          legacyAuth0Sub = pSub.trim();
+        }
+      }
+    }
+
+    const userObj = raw.user && typeof raw.user === 'object' ? (raw.user as Record<string, unknown>) : null;
+    let verifiedRecoveryEmail: string | null = null;
+    if (
+      userObj &&
+      Boolean(userObj.recovery_email_verified) &&
+      typeof userObj.recovery_email === 'string' &&
+      userObj.recovery_email.includes('@')
+    ) {
+      verifiedRecoveryEmail = userObj.recovery_email.trim().toLowerCase();
+    }
+
+    const retiredVzMails: string[] = [];
+    if (userObj && Boolean(userObj.vz_mail_activated) && Array.isArray(raw.retiredUsernames)) {
+      for (const r of raw.retiredUsernames) {
+        if (!r || typeof r !== 'object') continue;
+        const uname = typeof (r as Record<string, unknown>).username === 'string'
+          ? String((r as Record<string, unknown>).username).trim().toLowerCase()
+          : '';
+        if (uname && /^[a-z0-9._-]+$/.test(uname)) {
+          retiredVzMails.push(`${uname}@imy.li`);
+        }
+      }
+    }
+
+    return {
+      hasLegacyAuth0Link,
+      legacyAuth0Sub,
+      legacyEmails: Array.from(legacyEmails),
+      verifiedRecoveryEmail,
+      retiredVzMails,
+    };
+  };
+
+  const payload = JSON.stringify({ userId });
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'X-VZ-Internal-Secret': secret,
+  };
+
+  if (options.vzAccountsBinding) {
+    try {
+      const resp = await options.vzAccountsBinding.fetch(
+        'https://vzaccounts.internal/internal/v1/security/overview',
+        { method: 'POST', headers, body: payload }
+      );
+      if (resp.ok) {
+        return parseOverviewPayload((await resp.json()) as Record<string, unknown>);
+      }
+    } catch {
+      // Fall through to HTTPS fallback
+    }
+  }
+
+  const impl = options.fetchFn || fetch;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const resp = await impl(`${issuer}/internal/v1/security/overview`, {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        return parseOverviewPayload((await resp.json()) as Record<string, unknown>);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+
+  return null;
+}
+
 export interface AuthVerifyOptions {
   accountsIssuer?: string;
   /** Legacy alias supported for env compatibility (`VZ_ACCOUNTS_ISSUER` preferred). */
@@ -455,6 +762,8 @@ export interface AuthVerifyOptions {
   /** Legacy alias supported for env compatibility. */
   auth0Audience?: string;
   vzAccountsBinding?: VzServiceBindingFetcher;
+  /** Shared secret matching `vzaccounts` `INTERNAL_RPC_SECRET` for `social_identities` (`provider='auth0'`) lookup. */
+  internalRpcSecret?: string;
   adminEmails?: string;
   allowLocalDevFallback?: boolean;
   fetchFn?: typeof fetch;
@@ -509,11 +818,18 @@ export function evaluateIsAdmin(
   return false;
 }
 
-function extractDualIdentityFields(claims: Record<string, unknown>): {
+function extractDualIdentityFields(
+  claims: Record<string, unknown>,
+  overview?: VzAccountsSecurityOverviewLegacyInfo | null
+): {
   sub: string | null;
   legacyAuth0Sub: string | null;
   email: string | null;
+  emailVerified: boolean;
   vzMail: string | null;
+  verifiedEmails: string[];
+  legacyEmails: string[];
+  hasLegacyAuth0Link: boolean;
   username: string | null;
   name: string | null;
 } {
@@ -528,18 +844,78 @@ function extractDualIdentityFields(claims: Record<string, unknown>): {
   };
 
   const sub = pickStr('sub', 'user_id', 'id');
-  const legacyAuth0Sub = pickStr('legacy_sub', 'legacy_auth0_sub', 'legacyAuth0Sub');
+  const legacyAuth0Sub =
+    pickStr('legacy_sub', 'legacy_auth0_sub', 'auth0_sub', 'legacyAuth0Sub', 'old_sub') ||
+    overview?.legacyAuth0Sub ||
+    null;
   const vzMail = pickStr('vz_mail', 'vzMail');
   const primaryEmail = pickStr('email', 'primary_email', 'primaryEmail');
   const username = pickStr('preferred_username', 'username');
   const email = primaryEmail || vzMail || (sub ? `${sub}@accounts.vz.gay` : null);
   const name = pickStr('name') || username || email || 'Pengguna Akun VZ';
 
+  // Strict email verification flag: `vzaccounts` sets `email_verified: Boolean(user.primary_email_verified)`
+  const emailVerified = claims.email_verified !== false;
+  const vzMailActivated = claims.vz_mail_activated !== false;
+
+  const legacyEmailSet = new Set<string>();
+  for (const key of ['legacy_email', 'auth0_email', 'legacyEmail', 'auth0Email']) {
+    const val = claims[key];
+    if (typeof val === 'string' && val.trim().includes('@')) {
+      legacyEmailSet.add(val.trim().toLowerCase());
+    }
+  }
+  for (const arrKey of ['legacy_emails', 'linked_emails']) {
+    const arr = claims[arrKey];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim().includes('@')) {
+          legacyEmailSet.add(item.trim().toLowerCase());
+        }
+      }
+    }
+  }
+  if (overview?.legacyEmails) {
+    for (const le of overview.legacyEmails) {
+      if (le.includes('@')) legacyEmailSet.add(le.trim().toLowerCase());
+    }
+  }
+
+  const verifiedEmailSet = new Set<string>();
+  if (primaryEmail && emailVerified && primaryEmail.includes('@')) {
+    verifiedEmailSet.add(primaryEmail.trim().toLowerCase());
+  }
+  if (vzMail && vzMailActivated && vzMail.includes('@')) {
+    verifiedEmailSet.add(vzMail.trim().toLowerCase());
+  }
+  for (const le of legacyEmailSet) {
+    verifiedEmailSet.add(le);
+  }
+  if (overview?.verifiedRecoveryEmail) {
+    verifiedEmailSet.add(overview.verifiedRecoveryEmail);
+  }
+  if (overview?.retiredVzMails) {
+    for (const rm of overview.retiredVzMails) {
+      verifiedEmailSet.add(rm);
+    }
+  }
+
+  const hasLegacyAuth0Link = Boolean(
+    legacyAuth0Sub ||
+      legacyEmailSet.size > 0 ||
+      overview?.hasLegacyAuth0Link ||
+      claims.migrated_from_auth0 === true
+  );
+
   return {
     sub,
     legacyAuth0Sub,
     email,
+    emailVerified,
     vzMail,
+    verifiedEmails: Array.from(verifiedEmailSet),
+    legacyEmails: Array.from(legacyEmailSet),
+    hasLegacyAuth0Link,
     username,
     name,
   };
@@ -549,7 +925,8 @@ function extractDualIdentityFields(claims: Record<string, unknown>): {
  * Verifies an Akun VZ (`https://accounts.vz.gay`) Bearer JWT cryptographically via JWKS
  * (`ES256` ECDSA P-256 primary + `RS256` fallback), using Cloudflare Service Binding `VZACCOUNTS`
  * when bound, caching verified sessions under a SHA-256 digest key (never plaintext), and enriching
- * identity claims (`sub`, `legacyAuth0Sub`, `email`, `vzMail`) via `/oauth/userinfo` when needed.
+ * identity claims (`sub`, `legacyAuth0Sub`, `email`, `vzMail`, linked Auth0 `social_identities`)
+ * via `/oauth/userinfo` and `/internal/v1/security/overview` when needed.
  */
 export async function verifyVzAccountsBearerToken(
   authHeader: string | null | undefined,
@@ -564,6 +941,10 @@ export async function verifyVzAccountsBearerToken(
     vzMail: null,
     username: null,
     email: null,
+    emailVerified: false,
+    verifiedEmails: [],
+    legacyEmails: [],
+    hasLegacyAuth0Link: false,
     name: null,
     provider: 'guest',
     authMethod: 'guest',
@@ -589,6 +970,10 @@ export async function verifyVzAccountsBearerToken(
       vzMail: 'member@imy.li',
       username: 'member',
       email,
+      emailVerified: true,
+      verifiedEmails: ['member@vz.gay', 'member@imy.li', 'legacy-member@vz.gay'],
+      legacyEmails: ['legacy-member@vz.gay'],
+      hasLegacyAuth0Link: true,
       name: 'Anggota Akun VZ (Preview Lokal)',
       provider: 'vzaccounts',
       authMethod: 'local-dev-fallback',
@@ -607,6 +992,10 @@ export async function verifyVzAccountsBearerToken(
       vzMail: 'admin@imy.li',
       username: 'admin',
       email: adminEmail,
+      emailVerified: true,
+      verifiedEmails: [adminEmail.toLowerCase(), 'admin@imy.li'],
+      legacyEmails: [],
+      hasLegacyAuth0Link: true,
       name: 'Operator Admin VZ Convert (Local Dev)',
       provider: 'vzaccounts',
       authMethod: 'local-dev-fallback',
@@ -712,8 +1101,12 @@ export async function verifyVzAccountsBearerToken(
             if (valid) {
               let mergedClaims: Record<string, unknown> = { ...payload };
               // Compact Akun VZ access_tokens only contain { iss, sub, aud, scope, iat, exp };
-              // enrich with /oauth/userinfo when email/vz_mail are absent.
-              if (!mergedClaims.email && !mergedClaims.vz_mail) {
+              // enrich with /oauth/userinfo whenever email, vz_mail, or legacy_sub claims are absent.
+              if (
+                !mergedClaims.email ||
+                !mergedClaims.vz_mail ||
+                (!mergedClaims.legacy_sub && !mergedClaims.legacy_auth0_sub && !mergedClaims.auth0_sub)
+              ) {
                 const enriched = await fetchUserInfoClaims(
                   token,
                   issuer,
@@ -725,12 +1118,20 @@ export async function verifyVzAccountsBearerToken(
                 }
               }
 
-              const idFields = extractDualIdentityFields(mergedClaims);
+              const subForOverview =
+                typeof mergedClaims.sub === 'string' && mergedClaims.sub.trim()
+                  ? mergedClaims.sub.trim()
+                  : null;
+              const overview = subForOverview
+                ? await fetchVzAccountsLegacyOverview(subForOverview, issuer, options)
+                : null;
+
+              const idFields = extractDualIdentityFields(mergedClaims, overview);
               const isAdmin = evaluateIsAdmin(
                 typeof mergedClaims.email === 'string' ? mergedClaims.email : null,
                 options.adminEmails,
                 mergedClaims,
-                [idFields.vzMail]
+                [idFields.vzMail, ...idFields.verifiedEmails]
               );
 
               const verifiedUser: AuthSessionUser = {
@@ -742,6 +1143,10 @@ export async function verifyVzAccountsBearerToken(
                 vzMail: idFields.vzMail,
                 username: idFields.username,
                 email: idFields.email,
+                emailVerified: idFields.emailVerified,
+                verifiedEmails: idFields.verifiedEmails,
+                legacyEmails: idFields.legacyEmails,
+                hasLegacyAuth0Link: idFields.hasLegacyAuth0Link,
                 name: idFields.name,
                 provider: 'vzaccounts',
                 authMethod: viaBinding ? 'vzaccounts-binding' : 'jwt-jwks',
@@ -768,13 +1173,20 @@ export async function verifyVzAccountsBearerToken(
   // Fallback for opaque Akun VZ access tokens via /oauth/userinfo (Service Binding or HTTPS)
   const uiResult = await fetchUserInfoClaims(token, issuer, options.vzAccountsBinding, options.fetchFn);
   if (uiResult && uiResult.claims) {
-    const idFields = extractDualIdentityFields(uiResult.claims);
+    const uiSub =
+      typeof uiResult.claims.sub === 'string' && uiResult.claims.sub.trim()
+        ? uiResult.claims.sub.trim()
+        : null;
+    const overview = uiSub
+      ? await fetchVzAccountsLegacyOverview(uiSub, issuer, options)
+      : null;
+    const idFields = extractDualIdentityFields(uiResult.claims, overview);
     if (idFields.sub || idFields.email) {
       const isAdmin = evaluateIsAdmin(
         typeof uiResult.claims.email === 'string' ? uiResult.claims.email : null,
         options.adminEmails,
         uiResult.claims,
-        [idFields.vzMail]
+        [idFields.vzMail, ...idFields.verifiedEmails]
       );
       const verifiedUser: AuthSessionUser = {
         isAuthenticated: true,
@@ -785,6 +1197,10 @@ export async function verifyVzAccountsBearerToken(
         vzMail: idFields.vzMail,
         username: idFields.username,
         email: idFields.email,
+        emailVerified: idFields.emailVerified,
+        verifiedEmails: idFields.verifiedEmails,
+        legacyEmails: idFields.legacyEmails,
+        hasLegacyAuth0Link: idFields.hasLegacyAuth0Link,
         name: idFields.name,
         provider: 'vzaccounts',
         authMethod: uiResult.viaBinding ? 'vzaccounts-binding' : 'userinfo',
@@ -873,6 +1289,10 @@ export interface UserDualIdentityInput {
   legacyAuth0Sub?: string | null;
   primaryEmail?: string | null;
   vzMail?: string | null;
+  /** Additional verified email addresses (e.g. linked Auth0 `provider_email`, verified recovery email, retired `@imy.li`). */
+  verifiedEmails?: ReadonlyArray<string | null | undefined>;
+  /** When explicitly `false`, unverified `primaryEmail` is excluded from email-based legacy matching. */
+  emailVerified?: boolean;
 }
 
 export interface DualIdentityCandidates {
@@ -883,8 +1303,8 @@ export interface DualIdentityCandidates {
 
 /**
  * Normalizes and deduplicates all dual-identity lookup keys (`sub`, `legacyAuth0Sub`,
- * `primaryEmail`, `vzMail`) so legacy conversion history & presets remain seamlessly
- * accessible after migrating from Auth0 to Akun VZ.
+ * verified `primaryEmail`, `vzMail`, and linked Auth0 `provider_email` aliases) so legacy
+ * conversion history & presets remain seamlessly accessible after migrating from Auth0 to Akun VZ.
  */
 export function buildDualIdentityCandidates(identity: UserDualIdentityInput): DualIdentityCandidates {
   const subsSet = new Set<string>();
@@ -895,7 +1315,13 @@ export function buildDualIdentityCandidates(identity: UserDualIdentityInput): Du
     if (trimmed) subsSet.add(trimmed);
   }
 
-  for (const e of [identity.primaryEmail, identity.vzMail]) {
+  const emailCandidates: Array<string | null | undefined> = [
+    identity.emailVerified === false ? null : identity.primaryEmail,
+    identity.vzMail,
+    ...(identity.verifiedEmails || []),
+  ];
+
+  for (const e of emailCandidates) {
     const trimmed = typeof e === 'string' ? e.trim().toLowerCase() : '';
     if (trimmed && trimmed.includes('@')) emailsSet.add(trimmed);
   }
@@ -911,7 +1337,7 @@ export function buildDualIdentityCandidates(identity: UserDualIdentityInput): Du
 
 /**
  * Checks whether a job record belongs to the given dual-identity user (new `sub`,
- * `legacyAuth0Sub`, `primaryEmail`, or `vzMail`).
+ * `legacyAuth0Sub`, verified `primaryEmail`, `vzMail`, or linked Auth0 `provider_email`).
  */
 export function doesDualIdentityOwnRecord(
   record: {
@@ -926,6 +1352,48 @@ export function doesDualIdentityOwnRecord(
   if (record.actorLegacySub && subs.includes(record.actorLegacySub.trim())) return true;
   if (record.actorEmail && emails.includes(record.actorEmail.trim().toLowerCase())) return true;
   return false;
+}
+
+/**
+ * Strict conversion job access check shared by Worker & Express server:
+ * - Admin: full visibility.
+ * - Authenticated Akun VZ user: strictly owns jobs matching verified dual-identity (`sub`, `legacyAuth0Sub`, verified emails).
+ * - Guest: strictly owns ONLY portal jobs tagged with this browser's HMAC-verified `guestSessionId` (never unscoped global guest rows!).
+ */
+export function canActorAccessConversionJob(
+  record: {
+    sourceApp?: string | null;
+    actorSub?: string | null;
+    actorLegacySub?: string | null;
+    actorEmail?: string | null;
+    guestSessionId?: string | null;
+  },
+  session: Pick<
+    AuthSessionUser,
+    'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'emailVerified' | 'vzMail' | 'verifiedEmails'
+  >,
+  options: { isAdmin: boolean; guestSessionId?: string | null }
+): boolean {
+  if (options.isAdmin) return true;
+  if (session.isAuthenticated) {
+    return doesDualIdentityOwnRecord(record, {
+      sub: session.sub,
+      legacyAuth0Sub: session.legacyAuth0Sub,
+      primaryEmail: session.email,
+      vzMail: session.vzMail,
+      verifiedEmails: session.verifiedEmails,
+      emailVerified: session.emailVerified,
+    });
+  }
+  const verifiedGuestId = (options.guestSessionId || '').trim();
+  if (!verifiedGuestId) return false;
+  return (
+    record.actorEmail === null &&
+    !record.actorSub &&
+    record.sourceApp === 'portal' &&
+    Boolean(record.guestSessionId) &&
+    record.guestSessionId === verifiedGuestId
+  );
 }
 
 /**

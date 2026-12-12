@@ -848,3 +848,143 @@ export function readVerifiedLocalStorage<T extends string>(
     return fallback;
   }
 }
+
+export type AuthSyncEventKind = 'logout' | 'account_switch';
+
+export interface AuthSyncBroadcastMessage {
+  type: AuthSyncEventKind;
+  nextSub: string | null;
+  at: number;
+}
+
+const AUTH_SYNC_CHANNEL_NAME = 'vzconvert_auth_sync_v1';
+const AUTH_SYNC_STORAGE_KEY = 'vz_auth_sync_signal';
+const LAST_ACTIVE_SUB_SESSION_KEY = 'vz_last_active_sub';
+
+/**
+ * Tracks the last authenticated `sub` in `sessionStorage` so switching accounts
+ * in the same browser immediately detects a subject change and triggers a full wipe.
+ */
+export function readLastActiveAccountSub(): string | null {
+  if (typeof window === 'undefined' || !window.sessionStorage) return null;
+  try {
+    return window.sessionStorage.getItem(LAST_ACTIVE_SUB_SESSION_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLastActiveAccountSub(sub: string | null): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    if (sub && sub.trim()) {
+      window.sessionStorage.setItem(LAST_ACTIVE_SUB_SESSION_KEY, sub.trim());
+    } else {
+      window.sessionStorage.removeItem(LAST_ACTIVE_SUB_SESSION_KEY);
+    }
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+/**
+ * Scrubs all volatile session data (PKCE transactions, active subject marker,
+ * and temporary preview caches) while preserving non-sensitive theme/language prefs.
+ */
+export function clearVolatileAuthSessionStorage(): void {
+  pruneStaleOidcTransactions();
+  writeLastActiveAccountSub(null);
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && (k.startsWith('vz_') || k.startsWith('vz.'))) {
+        keysToDelete.push(k);
+      }
+    }
+    for (const k of keysToDelete) {
+      window.sessionStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+/**
+ * Broadcasts a logout or account-switch event across all open tabs on the same origin
+ * so other open VZ Convert tabs immediately wipe history, queue, previews, and tokens.
+ */
+export function broadcastAuthSyncEvent(type: AuthSyncEventKind, nextSub: string | null = null): void {
+  if (typeof window === 'undefined') return;
+  const msg: AuthSyncBroadcastMessage = { type, nextSub, at: Date.now() };
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+      ch.postMessage(msg);
+      ch.close();
+    }
+  } catch {
+    // Ignore unsupported BroadcastChannel contexts
+  }
+  try {
+    window.localStorage?.setItem(AUTH_SYNC_STORAGE_KEY, JSON.stringify(msg));
+    window.localStorage?.removeItem(AUTH_SYNC_STORAGE_KEY);
+  } catch {
+    // Ignore restricted localStorage contexts
+  }
+}
+
+/**
+ * Subscribes to cross-tab logout & account-switch events. Returns an unsubscribe cleanup fn.
+ */
+export function subscribeAuthSyncEvents(
+  onEvent: (msg: AuthSyncBroadcastMessage) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  let channel: BroadcastChannel | null = null;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+      channel.onmessage = (ev) => {
+        const data = ev.data as Partial<AuthSyncBroadcastMessage> | null;
+        if (data && (data.type === 'logout' || data.type === 'account_switch')) {
+          onEvent({
+            type: data.type,
+            nextSub: typeof data.nextSub === 'string' ? data.nextSub : null,
+            at: typeof data.at === 'number' ? data.at : Date.now(),
+          });
+        }
+      };
+    }
+  } catch {
+    channel = null;
+  }
+
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key !== AUTH_SYNC_STORAGE_KEY || !ev.newValue) return;
+    try {
+      const parsed = JSON.parse(ev.newValue) as Partial<AuthSyncBroadcastMessage>;
+      if (parsed && (parsed.type === 'logout' || parsed.type === 'account_switch')) {
+        onEvent({
+          type: parsed.type,
+          nextSub: typeof parsed.nextSub === 'string' ? parsed.nextSub : null,
+          at: typeof parsed.at === 'number' ? parsed.at : Date.now(),
+        });
+      }
+    } catch {
+      // Ignore malformed storage payload
+    }
+  };
+
+  window.addEventListener('storage', handleStorage);
+  return () => {
+    window.removeEventListener('storage', handleStorage);
+    try {
+      channel?.close();
+    } catch {
+      // Ignore
+    }
+  };
+}
+

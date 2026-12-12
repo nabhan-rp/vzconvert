@@ -50,6 +50,10 @@ export const CONVERSION_JOBS_D1_MIGRATIONS: readonly D1ColumnMigration[] = [
     column: 'source_sha256',
     alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN source_sha256 TEXT',
   },
+  {
+    column: 'guest_session_id',
+    alterSql: 'ALTER TABLE conversion_jobs ADD COLUMN guest_session_id TEXT',
+  },
 ];
 
 const STATIC_ASSET_EXT_REGEX =

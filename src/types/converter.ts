@@ -350,6 +350,7 @@ export interface ServerConversionJob {
   actorSub?: string | null;
   actorLegacySub?: string | null;
   actorEmail: string | null;
+  guestSessionId?: string | null;
   inputFileName: string;
   sourceFormat: string;
   targetFormat: string;
@@ -401,6 +402,12 @@ export interface VzPackageInspection {
   contentSha256Verified?: boolean | null;
 }
 
+export interface PendingGuestClaimSummary {
+  count: number;
+  sampleFileNames: string[];
+  jobIds: string[];
+}
+
 export interface AuthSessionUser {
   isAuthenticated: boolean;
   isAdmin?: boolean;
@@ -410,6 +417,12 @@ export interface AuthSessionUser {
   vzMail?: string | null;
   username?: string | null;
   email: string | null;
+  emailVerified?: boolean;
+  verifiedEmails?: string[];
+  legacyEmails?: string[];
+  hasLegacyAuth0Link?: boolean;
+  recoveredLegacyCount?: number;
+  pendingGuestClaimCount?: number;
   name: string | null;
   provider: 'vzaccounts' | 'guest';
   authMethod: 'jwt-jwks' | 'userinfo' | 'vzaccounts-binding' | 'local-dev-fallback' | 'guest';

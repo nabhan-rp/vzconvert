@@ -8,6 +8,7 @@ import { BrandFooter } from './components/BrandFooter';
 import { ChangelogView } from './components/ChangelogView';
 import { ConverterWorkspace } from './components/ConverterWorkspace';
 import { EcosystemIntegrationView } from './components/EcosystemIntegrationView';
+import { GuestClaimBanner } from './components/GuestClaimBanner';
 import { JobsHistoryView } from './components/JobsHistoryView';
 import { LegalAndReleaseView } from './components/LegalAndReleaseView';
 import { MediaStudioLiteView } from './components/MediaStudioLiteView';
@@ -32,6 +33,7 @@ import type {
   ConversionQueueItem,
   JobQueueTelemetry,
   Language,
+  PendingGuestClaimSummary,
   QueueStatusResponse,
   ServerConversionJob,
   ShareLinkRecord,
@@ -47,12 +49,17 @@ import {
   type SampleFileKind,
 } from './utils/browserMediaEngine';
 import {
+  broadcastAuthSyncEvent,
+  clearVolatileAuthSessionStorage,
   initVzAccountsClient,
   loginWithVzAccountsRedirect,
   logoutFromVzAccounts,
+  readLastActiveAccountSub,
   readVerifiedLocalStorage,
   resolveVzAccountsConfig,
   shouldAutoOpenAuthModal,
+  subscribeAuthSyncEvents,
+  writeLastActiveAccountSub,
   writeVerifiedLocalStorage,
 } from './utils/vzAccountsClient';
 import {
@@ -161,6 +168,12 @@ export default function App() {
   const [quotaNotices, setQuotaNotices] = useState<string[]>([]);
   const [zipBundling, setZipBundling] = useState(false);
   const [mergeRunning, setMergeRunning] = useState(false);
+  const [pendingGuestClaim, setPendingGuestClaim] = useState<PendingGuestClaimSummary | null>(null);
+  const [guestClaimBusy, setGuestClaimBusy] = useState<'claim' | 'discard' | null>(null);
+  const [guestClaimError, setGuestClaimError] = useState<string | null>(null);
+  const [recoveredLegacyCount, setRecoveredLegacyCount] = useState(0);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [studioResetKey, setStudioResetKey] = useState(0);
 
   // Share link state (3-hour temporary download links & /s/:token route)
   const [activeShareRouteToken, setActiveShareRouteToken] = useState<string | null>(() =>
@@ -174,6 +187,47 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeUploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const queueRef = useRef<ConversionQueueItem[]>(queue);
+  const suppressAutoFetchRef = useRef(false);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
+
+  const wipeAllSessionClientState = useCallback(() => {
+    for (const ctrl of activeUploadControllersRef.current.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore abort error
+      }
+    }
+    activeUploadControllersRef.current.clear();
+
+    for (const item of queueRef.current) {
+      if (item.result?.previewDataUrl?.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(item.result.previewDataUrl);
+        } catch {
+          // ignore revoke error
+        }
+      }
+    }
+
+    setJobs([]);
+    setQueue([]);
+    setQueueStatus(null);
+    setQuotaNotices([]);
+    setPendingGuestClaim(null);
+    setGuestClaimBusy(null);
+    setGuestClaimError(null);
+    setRecoveredLegacyCount(0);
+    setShareModalOpen(false);
+    setShareModalRecord(null);
+    setShareModalError(null);
+    setStudioResetKey((k) => k + 1);
+    clearVolatileAuthSessionStorage();
+  }, []);
 
   // Sync dark mode class & checksum-verified vz_theme localStorage
   useEffect(() => {
@@ -228,9 +282,11 @@ export default function App() {
   }, []);
 
   const fetchJobs = useCallback(async () => {
+    if (suppressAutoFetchRef.current) return;
     setJobsLoading(true);
     try {
       const res = await fetch('/api/v1/convert/jobs', {
+        credentials: 'same-origin',
         headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
       });
       if (res.ok) {
@@ -246,12 +302,14 @@ export default function App() {
 
   const fetchQueueStatus = useCallback(
     async (explicitJobIds?: string[]) => {
+      if (suppressAutoFetchRef.current) return;
       try {
         const ids = Array.from(
           new Set((explicitJobIds ?? []).filter((id) => typeof id === 'string' && id.trim().length > 0))
         ).slice(0, 25);
         const query = ids.length > 0 ? `?jobIds=${encodeURIComponent(ids.join(','))}` : '';
         const res = await fetch(`/api/v1/queue/status${query}`, {
+          credentials: 'same-origin',
           headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
         });
         if (!res.ok) return;
@@ -336,6 +394,33 @@ export default function App() {
     fetchJobs,
   ]);
 
+  // Cross-tab instant wipe listener: logging out or switching accounts in one tab wipes all open tabs immediately
+  useEffect(() => {
+    return subscribeAuthSyncEvents((evt) => {
+      if (evt.type === 'logout' || (evt.type === 'account_switch' && evt.nextSub !== authUser.sub)) {
+        wipeAllSessionClientState();
+        setAuthBearerToken(null);
+        setAuthModalOpen(false);
+        setAuthUser({
+          isAuthenticated: false,
+          isAdmin: false,
+          role: 'guest',
+          sub: null,
+          legacyAuth0Sub: null,
+          email: null,
+          name: null,
+          provider: 'guest',
+          authMethod: 'guest',
+        });
+        setSessionNotice(
+          lang === 'id'
+            ? 'Sesi dibersihkan otomatis karena akun keluar atau berganti di tab lain.'
+            : 'Session cleared automatically after signing out or switching accounts in another tab.'
+        );
+      }
+    });
+  }, [authUser.sub, lang, wipeAllSessionClientState]);
+
   // Initialize native Akun VZ OIDC PKCE (S256) client for accounts.vz.gay on client mount
   useEffect(() => {
     let active = true;
@@ -349,26 +434,40 @@ export default function App() {
         return;
       }
       if (res.isAuthenticated && res.user) {
+        const prevSub = readLastActiveAccountSub();
+        const nextSub = res.user.sub || null;
+        if (prevSub && nextSub && prevSub !== nextSub) {
+          wipeAllSessionClientState();
+          broadcastAuthSyncEvent('account_switch', nextSub);
+        }
+        writeLastActiveAccountSub(nextSub);
+
         setAuthError(null);
         setAuthModalOpen(false);
         setAuthBearerToken(res.accessToken);
-        // Verify authoritative server-side admin allowlist & dual-identity claims
+        // Verify authoritative server-side admin allowlist, legacy Auth0 recovery & pending guest history
         let serverRole: AuthSessionUser['role'] = 'member';
         let serverIsAdmin = false;
         let serverAuthMethod: AuthSessionUser['authMethod'] = 'jwt-jwks';
         let serverLegacySub = res.user.legacyAuth0Sub || null;
         let serverVzMail = res.user.vzMail || null;
         let serverUsername = res.user.username || null;
+        let serverHasLegacyLink = false;
+        let serverRecoveredCount = 0;
+        let serverPendingClaim: PendingGuestClaimSummary | null = null;
         if (res.accessToken) {
           try {
             const verifyRes = await fetch('/api/auth/session', {
+              credentials: 'same-origin',
               headers: {
                 Authorization: `Bearer ${res.accessToken}`,
                 'X-Requested-With': 'XMLHttpRequest',
               },
             });
             if (verifyRes.ok) {
-              const verified = (await verifyRes.json()) as AuthSessionUser;
+              const verified = (await verifyRes.json()) as AuthSessionUser & {
+                pendingGuestClaim?: PendingGuestClaimSummary;
+              };
               if (verified.isAuthenticated) {
                 serverIsAdmin = Boolean(verified.isAdmin);
                 serverRole = verified.role || (serverIsAdmin ? 'admin' : 'member');
@@ -376,6 +475,11 @@ export default function App() {
                 serverLegacySub = verified.legacyAuth0Sub || serverLegacySub;
                 serverVzMail = verified.vzMail || serverVzMail;
                 serverUsername = verified.username || serverUsername;
+                serverHasLegacyLink = Boolean(verified.hasLegacyAuth0Link);
+                serverRecoveredCount = Number(verified.recoveredLegacyCount || 0);
+                if (verified.pendingGuestClaim && verified.pendingGuestClaim.count > 0) {
+                  serverPendingClaim = verified.pendingGuestClaim;
+                }
               }
             }
           } catch {
@@ -383,12 +487,17 @@ export default function App() {
           }
         }
         if (!active) return;
+        setRecoveredLegacyCount(serverRecoveredCount);
+        setPendingGuestClaim(serverPendingClaim);
         setAuthUser({
           isAuthenticated: true,
           isAdmin: serverIsAdmin,
           role: serverRole,
-          sub: res.user.sub || null,
+          sub: nextSub,
           legacyAuth0Sub: serverLegacySub,
+          hasLegacyAuth0Link: serverHasLegacyLink,
+          recoveredLegacyCount: serverRecoveredCount,
+          pendingGuestClaimCount: serverPendingClaim?.count || 0,
           email: res.user.email || serverVzMail || 'user@vz.gay',
           vzMail: serverVzMail,
           username: serverUsername,
@@ -401,25 +510,100 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [wipeAllSessionClientState]);
 
-  const handleActivatePreviewSession = useCallback(async (asAdmin = false) => {
-    const token = asAdmin ? 'vz-local-admin-preview' : 'vz-local-dev-preview';
-    const res = await fetch('/api/auth/session', {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'X-Requested-With': 'XMLHttpRequest',
-      },
-    });
-    if (res.ok) {
-      const data = (await res.json()) as AuthSessionUser;
-      if (data.isAuthenticated) {
-        setAuthError(null);
-        setAuthBearerToken(token);
-        setAuthUser(data);
+  const handleActivatePreviewSession = useCallback(
+    async (asAdmin = false) => {
+      const token = asAdmin ? 'vz-local-admin-preview' : 'vz-local-dev-preview';
+      const res = await fetch('/api/auth/session', {
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as AuthSessionUser & {
+          pendingGuestClaim?: PendingGuestClaimSummary;
+        };
+        if (data.isAuthenticated) {
+          const prevSub = readLastActiveAccountSub();
+          const nextSub = data.sub || null;
+          if (prevSub && nextSub && prevSub !== nextSub) {
+            wipeAllSessionClientState();
+            broadcastAuthSyncEvent('account_switch', nextSub);
+          }
+          writeLastActiveAccountSub(nextSub);
+          setAuthError(null);
+          setAuthModalOpen(false);
+          setSessionNotice(null);
+          setRecoveredLegacyCount(Number(data.recoveredLegacyCount || 0));
+          setPendingGuestClaim(
+            data.pendingGuestClaim && data.pendingGuestClaim.count > 0 ? data.pendingGuestClaim : null
+          );
+          setAuthBearerToken(token);
+          setAuthUser(data);
+        }
       }
-    }
-  }, []);
+    },
+    [wipeAllSessionClientState]
+  );
+
+  const handleResolveGuestClaim = useCallback(
+    async (action: 'claim' | 'discard') => {
+      if (!authBearerToken) return;
+      setGuestClaimBusy(action);
+      setGuestClaimError(null);
+      try {
+        const res = await fetch('/api/v1/convert/guest-claim', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            Authorization: `Bearer ${authBearerToken}`,
+          },
+          body: JSON.stringify({ action }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          affectedCount?: number;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          throw new Error(
+            data.error ||
+              (lang === 'id'
+                ? 'Gagal memproses riwayat sesi tamu.'
+                : 'Failed to process guest session history.')
+          );
+        }
+        const movedCount = Number(data.affectedCount || 0);
+        setPendingGuestClaim(null);
+        setSessionNotice(
+          action === 'claim'
+            ? lang === 'id'
+              ? `${movedCount} riwayat sesi tamu berhasil dipindahkan ke akun ini.`
+              : `${movedCount} guest history records were moved to this account.`
+            : lang === 'id'
+              ? `${movedCount} riwayat sesi tamu telah dihapus permanen.`
+              : `${movedCount} guest history records were permanently discarded.`
+        );
+        await fetchJobs();
+      } catch (err) {
+        setGuestClaimError(
+          err instanceof Error
+            ? err.message
+            : lang === 'id'
+              ? 'Terjadi kesalahan saat memproses riwayat tamu.'
+              : 'An error occurred while processing guest history.'
+        );
+      } finally {
+        setGuestClaimBusy(null);
+      }
+    },
+    [authBearerToken, fetchJobs, lang]
+  );
 
   const handleLoginWithVzAccounts = useCallback(async () => {
     setAuthError(null);
@@ -431,38 +615,59 @@ export default function App() {
     await loginWithVzAccountsRedirect({ screenHint: 'signup' });
   }, []);
 
-  const handleSignOut = useCallback(() => {
+  const handleSignOut = useCallback(async () => {
     const wasRealVzAccounts =
       authUser.authMethod === 'jwt-jwks' || authUser.authMethod === 'vzaccounts-binding';
     const currentToken = authBearerToken;
-    setAuthBearerToken(null);
+
+    // 1. Synchronously wipe all history, active queue, previews, share modals, and volatile caches
+    suppressAutoFetchRef.current = true;
+    wipeAllSessionClientState();
+    writeLastActiveAccountSub(null);
+    broadcastAuthSyncEvent('logout', null);
+    setAuthModalOpen(false);
     setAuthError(null);
+    setSessionNotice(
+      lang === 'id'
+        ? 'Anda telah keluar. Seluruh riwayat, antrean aktif, dan pratinjau di layar langsung dibersihkan.'
+        : 'Signed out. All on-screen history, active queues, and previews were cleared immediately.'
+    );
+    setAuthBearerToken(null);
     setAuthUser({
       isAuthenticated: false,
       isAdmin: false,
       role: 'guest',
+      sub: null,
+      legacyAuth0Sub: null,
       email: null,
       name: null,
       provider: 'guest',
       authMethod: 'guest',
     });
-    if (currentToken) {
-      fetch('/api/auth/logout', {
+
+    // 2. Revoke token upstream & expire HttpOnly vz_guest_sid cookie BEFORE allowing subsequent fetches
+    try {
+      await fetch('/api/auth/logout', {
         method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
         headers: {
-          Authorization: `Bearer ${currentToken}`,
           'X-Requested-With': 'XMLHttpRequest',
+          ...(currentToken ? { Authorization: `Bearer ${currentToken}` } : {}),
         },
-      }).catch(() => {
-        // Non-blocking session cache eviction
       });
+    } catch {
+      // Non-blocking network fallback
+    } finally {
+      suppressAutoFetchRef.current = false;
     }
+
     if (wasRealVzAccounts) {
       logoutFromVzAccounts().catch(() => {
         // Ignore if offline or preview origin
       });
     }
-  }, [authUser.authMethod, authBearerToken]);
+  }, [authUser.authMethod, authBearerToken, lang, wipeAllSessionClientState]);
 
   const recordClientConversionJob = useCallback(
     async (meta: {
@@ -476,8 +681,10 @@ export default function App() {
       try {
         await fetch('/api/v1/convert/record', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
             ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
           },
           body: JSON.stringify({
@@ -2298,6 +2505,18 @@ export default function App() {
             </div>
           )}
 
+          {authUser.isAuthenticated && pendingGuestClaim && pendingGuestClaim.count > 0 ? (
+            <GuestClaimBanner
+              lang={lang}
+              pending={pendingGuestClaim}
+              accountLabel={authUser.email || authUser.vzMail || authUser.name || 'Akun VZ'}
+              busyAction={guestClaimBusy}
+              error={guestClaimError}
+              onClaim={() => handleResolveGuestClaim('claim')}
+              onDiscard={() => handleResolveGuestClaim('discard')}
+            />
+          ) : null}
+
           {activeShareRouteToken ? (
             <ShareDownloadView
               token={activeShareRouteToken}
@@ -2354,6 +2573,7 @@ export default function App() {
 
               {activeView === 'pdf-studio' ? (
                 <PdfStudioView
+                  key={`pdf-${studioResetKey}`}
                   lang={lang}
                   onRecordJob={recordClientConversionJob}
                   effectiveIsOffline={pwa.effectiveIsOffline}
@@ -2367,6 +2587,7 @@ export default function App() {
 
               {activeView === 'media-studio' ? (
                 <MediaStudioLiteView
+                  key={`media-${studioResetKey}`}
                   lang={lang}
                   queue={queue}
                   onSendToConverter={handleSendFromMediaStudio}
@@ -2376,6 +2597,7 @@ export default function App() {
 
               {activeView === 'vz-package' ? (
                 <VzPackageView
+                  key={`pkg-${studioResetKey}`}
                   lang={lang}
                   onRecordJob={recordClientConversionJob}
                   effectiveIsOffline={pwa.effectiveIsOffline}
@@ -2393,6 +2615,10 @@ export default function App() {
                   jobs={jobs}
                   queueStatus={queueStatus}
                   loading={jobsLoading}
+                  isAuthenticated={authUser.isAuthenticated}
+                  hasLegacyAccountLink={Boolean(authUser.hasLegacyAuth0Link)}
+                  recoveredLegacyCount={recoveredLegacyCount}
+                  sessionNotice={sessionNotice}
                   onRefresh={async () => {
                     await Promise.all([fetchJobs(), fetchQueueStatus()]);
                   }}
@@ -2400,6 +2626,7 @@ export default function App() {
                   onShareJob={handleShareServerJob}
                   onDownloadJob={async (job) => {
                     const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download`, {
+                      credentials: 'same-origin',
                       headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
                     });
                     if (!res.ok) return;

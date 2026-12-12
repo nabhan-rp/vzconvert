@@ -23,6 +23,7 @@ import type {
   FfmpegEngineTarget,
   JobPriorityTier,
   OcrLanguageCode,
+  PendingGuestClaimSummary,
   ServerConversionJob,
   ShareLinkRecord,
   SystemCapabilitiesResponse,
@@ -34,14 +35,20 @@ import {
 } from './src/utils/containerPoolScheduler';
 import type { AuthSessionUser } from './src/types/converter';
 import {
+  buildClearGuestSessionCookieHeader,
   buildContentSecurityPolicyHeader,
+  buildGuestSessionSetCookieHeader,
   buildInternalUserSummaryPayload,
   buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
+  canActorAccessConversionJob,
+  createSignedGuestSessionCookieValue,
   DEFAULT_VZ_ACCOUNTS_ISSUER,
   doesDualIdentityOwnRecord,
   evictSessionCacheByBearer,
+  extractVerifiedGuestSessionId,
   isAllowedVzOrigin,
+  revokeVzAccountsAccessToken,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
@@ -279,9 +286,94 @@ function resolveServerAuthOptions(): AuthVerifyOptions {
   return {
     accountsIssuer: process.env.VZ_ACCOUNTS_ISSUER || process.env.AUTH0_DOMAIN || DEFAULT_VZ_ACCOUNTS_ISSUER,
     expectedAudience: process.env.VZ_OIDC_CLIENT_ID || process.env.AUTH0_AUDIENCE || undefined,
+    internalRpcSecret: process.env.INTERNAL_RPC_SECRET,
     adminEmails: getAdminEmailsConfig(),
     allowLocalDevFallback: !IS_PROD,
   };
+}
+
+function getServerGuestCookieSecret(): string {
+  return (
+    process.env.CALLBACK_HMAC_SECRET ||
+    process.env.MEDIA_WORKER_SECRET ||
+    process.env.VZ_ECOSYSTEM_SHARED_SECRET ||
+    'vz-convert-internal-hmac-fallback-v1'
+  );
+}
+
+function isSecureExpressReq(req: express.Request): boolean {
+  const fwd = String(req.headers['x-forwarded-proto'] || '').trim().toLowerCase();
+  if (fwd) return fwd === 'https';
+  return req.secure || req.protocol === 'https';
+}
+
+async function resolveExpressGuestSession(
+  req: express.Request,
+  res: express.Response,
+  createIfMissing: boolean
+): Promise<string | null> {
+  const secret = getServerGuestCookieSecret();
+  const existing = await extractVerifiedGuestSessionId(req.headers.cookie, secret);
+  if (existing) return existing;
+  if (!createIfMissing) return null;
+  const created = await createSignedGuestSessionCookieValue(secret);
+  res.setHeader(
+    'Set-Cookie',
+    buildGuestSessionSetCookieHeader(created.cookieValue, { isSecure: isSecureExpressReq(req) })
+  );
+  return created.guestSessionId;
+}
+
+function getPendingGuestClaimSummaryDev(guestSessionId: string | null): PendingGuestClaimSummary {
+  if (!guestSessionId) {
+    return { count: 0, sampleFileNames: [], jobIds: [] };
+  }
+  const matching = jobsStore.filter(
+    (j) =>
+      j.guestSessionId === guestSessionId &&
+      !j.actorSub &&
+      j.actorEmail === null &&
+      j.sourceApp === 'portal'
+  );
+  return {
+    count: matching.length,
+    sampleFileNames: matching.slice(0, 3).map((j) => j.inputFileName),
+    jobIds: matching.map((j) => j.id),
+  };
+}
+
+function backfillLegacyAuth0JobsDev(session: AuthSessionUser): number {
+  if (!session.isAuthenticated || !session.sub) return 0;
+  let newlyRecovered = 0;
+  let legacyLinked = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const job of jobsStore) {
+    const owned = doesDualIdentityOwnRecord(job, {
+      sub: session.sub,
+      legacyAuth0Sub: session.legacyAuth0Sub,
+      primaryEmail: session.email,
+      vzMail: session.vzMail,
+      verifiedEmails: session.verifiedEmails,
+      emailVerified: session.emailVerified,
+    });
+    if (!owned) continue;
+    if (job.actorSub !== session.sub) {
+      if (!job.actorLegacySub) {
+        job.actorLegacySub = job.actorSub || session.legacyAuth0Sub || null;
+      }
+      job.actorSub = session.sub;
+      job.actorEmail = job.actorEmail || session.email || null;
+      job.guestSessionId = null;
+      job.updatedAt = nowIso;
+      newlyRecovered += 1;
+    }
+    if (job.actorLegacySub) {
+      legacyLinked += 1;
+    }
+  }
+
+  return newlyRecovered > 0 ? newlyRecovered : session.hasLegacyAuth0Link ? legacyLinked : 0;
 }
 
 function redactGuestJobDual(job: ServerConversionJob): ServerConversionJob {
@@ -289,32 +381,54 @@ function redactGuestJobDual(job: ServerConversionJob): ServerConversionJob {
     ...redactGuestJob(job),
     actorSub: null,
     actorLegacySub: null,
+    guestSessionId: null,
   };
 }
 
 function canActorAccessJob(
   job: ServerConversionJob,
-  session: Pick<AuthSessionUser, 'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'vzMail'>,
-  isAdmin: boolean
+  session: Pick<
+    AuthSessionUser,
+    'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'emailVerified' | 'vzMail' | 'verifiedEmails'
+  >,
+  isAdmin: boolean,
+  guestSessionId?: string | null
 ): boolean {
-  if (isAdmin) return true;
-  if (session.isAuthenticated) {
-    return doesDualIdentityOwnRecord(job, {
-      sub: session.sub,
-      legacyAuth0Sub: session.legacyAuth0Sub,
-      primaryEmail: session.email,
-      vzMail: session.vzMail,
-    });
-  }
-  return job.actorEmail === null && !job.actorSub && job.sourceApp === 'portal';
+  return canActorAccessConversionJob(job, session, { isAdmin, guestSessionId });
 }
 
 // In-memory job store mirroring D1 `conversion_jobs` table during local/preview runtime
 const jobsStore: ServerConversionJob[] = [
   {
+    id: 'vzc_seed_legacy01',
+    sourceApp: 'portal',
+    actorSub: 'auth0|local-preview-member',
+    actorLegacySub: 'auth0|local-preview-member',
+    actorEmail: 'legacy-member@vz.gay',
+    guestSessionId: null,
+    inputFileName: 'arsip-akun-lama-2025.pdf',
+    sourceFormat: 'docx',
+    targetFormat: 'pdf',
+    inputBytes: 318_920,
+    outputBytes: 294_110,
+    executionTier: 'cf_container',
+    status: 'completed',
+    priorityTier: 'sso_priority',
+    ocrEnabled: false,
+    ocrLanguage: null,
+    r2InputKey: null,
+    r2OutputKey: null,
+    durationMs: 980,
+    notes: 'Riwayat Akun VZ Lama · Pulih otomatis ke Akun VZ',
+    expiresAt: null,
+    createdAt: new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString(),
+    updatedAt: new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString(),
+  },
+  {
     id: 'vzc_seed_desk01',
     sourceApp: 'vz-desk',
     actorEmail: 'studio@vz.gay',
+    guestSessionId: null,
     inputFileName: 'laporan-tahunan-2026.vzdoc',
     sourceFormat: 'vzdoc',
     targetFormat: 'pdf',
@@ -336,6 +450,7 @@ const jobsStore: ServerConversionJob[] = [
     id: 'vzc_seed_bldr02',
     sourceApp: 'vz-builder',
     actorEmail: 'merchant@business.vz.gay',
+    guestSessionId: null,
     inputFileName: 'katalog-produk-q4.xlsx',
     sourceFormat: 'xlsx',
     targetFormat: 'json',
@@ -354,6 +469,7 @@ const jobsStore: ServerConversionJob[] = [
     id: 'vzc_seed_work03',
     sourceApp: 'vz-work',
     actorEmail: 'hr-ops@work.vz.gay',
+    guestSessionId: null,
     inputFileName: 'rekap-kehadiran-divisi.csv',
     sourceFormat: 'csv',
     targetFormat: 'xlsx',
@@ -786,9 +902,19 @@ async function startServer() {
     }
     const user = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
     const issuer = process.env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER;
+    let recoveredLegacyCount = 0;
+    let pendingGuestClaim: PendingGuestClaimSummary = { count: 0, sampleFileNames: [], jobIds: [] };
+    if (user.isAuthenticated) {
+      recoveredLegacyCount = backfillLegacyAuth0JobsDev(user);
+      const guestSessionId = await resolveExpressGuestSession(req, res, false);
+      pendingGuestClaim = getPendingGuestClaimSummaryDev(guestSessionId);
+    }
     res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       ...user,
+      recoveredLegacyCount,
+      pendingGuestClaimCount: pendingGuestClaim.count,
+      pendingGuestClaim,
       accountsIssuer: issuer,
       oidcClientId: process.env.VZ_OIDC_CLIENT_ID || 'vzconvert',
       ssoLoginUrl: `${issuer}/oauth/authorize`,
@@ -796,9 +922,87 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', async (req, res) => {
-    const evicted = await evictSessionCacheByBearer(req.headers.authorization);
+    const [evicted, revoked] = await Promise.all([
+      evictSessionCacheByBearer(req.headers.authorization),
+      revokeVzAccountsAccessToken(req.headers.authorization, resolveServerAuthOptions()),
+    ]);
     res.setHeader('Cache-Control', 'private, no-store');
-    res.json({ ok: true, evicted });
+    res.setHeader('Set-Cookie', buildClearGuestSessionCookieHeader(isSecureExpressReq(req)));
+    res.json({ ok: true, evicted, revoked });
+  });
+
+  // ── Explicit Guest-to-Account History Claim / Discard ─────────────────
+  app.get('/api/v1/convert/guest-claim/pending', async (req, res) => {
+    const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!session.isAuthenticated) {
+      res.status(401).json({ error: 'Masuk dengan Akun VZ terlebih dahulu.' });
+      return;
+    }
+    const guestSessionId = await resolveExpressGuestSession(req, res, false);
+    res.json({ pending: getPendingGuestClaimSummaryDev(guestSessionId) });
+  });
+
+  app.post('/api/v1/convert/guest-claim', async (req, res) => {
+    const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!session.isAuthenticated || !session.sub) {
+      res.status(401).json({ error: 'Masuk dengan Akun VZ terlebih dahulu.' });
+      return;
+    }
+    const body = (req.body || {}) as { action?: string };
+    const action = body.action === 'discard' ? 'discard' : body.action === 'claim' ? 'claim' : null;
+    if (!action) {
+      res.status(400).json({ error: 'Aksi tidak valid. Pilih "claim" atau "discard".' });
+      return;
+    }
+    const guestSessionId = await resolveExpressGuestSession(req, res, false);
+    res.setHeader('Set-Cookie', buildClearGuestSessionCookieHeader(isSecureExpressReq(req)));
+    if (!guestSessionId) {
+      res.json({ ok: true, action, affectedCount: 0, pending: { count: 0, sampleFileNames: [], jobIds: [] } });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    let affectedCount = 0;
+    if (action === 'claim') {
+      for (const job of jobsStore) {
+        if (
+          job.guestSessionId === guestSessionId &&
+          !job.actorSub &&
+          job.actorEmail === null &&
+          job.sourceApp === 'portal'
+        ) {
+          job.actorSub = session.sub;
+          job.actorLegacySub = job.actorLegacySub || session.legacyAuth0Sub || null;
+          job.actorEmail = session.email;
+          job.guestSessionId = null;
+          job.priorityTier = 'sso_priority';
+          job.updatedAt = nowIso;
+          affectedCount += 1;
+        }
+      }
+    } else {
+      for (let i = jobsStore.length - 1; i >= 0; i -= 1) {
+        const job = jobsStore[i];
+        if (
+          job.guestSessionId === guestSessionId &&
+          !job.actorSub &&
+          job.actorEmail === null &&
+          job.sourceApp === 'portal'
+        ) {
+          jobsStore.splice(i, 1);
+          affectedCount += 1;
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      action,
+      affectedCount,
+      pending: { count: 0, sampleFileNames: [], jobIds: [] },
+    });
   });
 
   // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ────────
@@ -942,6 +1146,10 @@ async function startServer() {
   app.get('/api/v1/queue/status', async (req, res) => {
     const actor = await resolveRequestActor(req);
     const session = actor.user;
+    const guestSessionId =
+      !actor.authorized && !session.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
     const rawIds =
       typeof req.query.jobIds === 'string'
         ? req.query.jobIds
@@ -956,7 +1164,7 @@ async function startServer() {
 
     for (const jid of rawIds) {
       const found = jobsStore.find((j) => j.id === jid);
-      if (found && canActorAccessJob(found, session, actor.authorized)) {
+      if (found && canActorAccessJob(found, session, actor.authorized, guestSessionId)) {
         authorizedJobIds.add(found.id);
         priorityByJobId.set(found.id, found.priorityTier || (found.actorEmail || found.actorSub ? 'sso_priority' : 'standard'));
       }
@@ -966,21 +1174,29 @@ async function startServer() {
       authorizedJobIds,
       priorityByJobId,
     });
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json(snapshot);
   });
 
-  // ── List & Inspect Conversion Jobs (Dual-Identity Per-User Scoping) ────
+  // ── List & Inspect Conversion Jobs (Dual-Identity & Strict Per-Guest Scoping) ────
   app.get('/api/v1/convert/jobs', async (req, res) => {
     purgeExpiredTempReferences();
     const actor = await resolveRequestActor(req);
     const session = actor.user;
+    if (session.isAuthenticated) {
+      backfillLegacyAuth0JobsDev(session);
+    }
+    const guestSessionId =
+      !actor.authorized && !session.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
 
     const sourceFilter = typeof req.query.sourceApp === 'string' ? req.query.sourceApp.trim() : '';
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
     const queryText = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
     let filtered = jobsStore.filter((j) =>
-      canActorAccessJob(j, session, actor.authorized)
+      canActorAccessJob(j, session, actor.authorized, guestSessionId)
     );
     if (!actor.authorized && !session.isAuthenticated) {
       filtered = filtered.map(redactGuestJobDual);
@@ -1003,6 +1219,7 @@ async function startServer() {
     }
 
     filtered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       jobs: filtered.slice(0, 100),
       total: filtered.length,
@@ -1017,7 +1234,11 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(job, session, actor.authorized)) {
+    const guestSessionId =
+      !actor.authorized && !session.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
+    if (!canActorAccessJob(job, session, actor.authorized, guestSessionId)) {
       res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
       return;
     }
@@ -1038,10 +1259,15 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(job, session, actor.authorized)) {
+    const guestSessionId =
+      !actor.authorized && !session.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
+    if (!canActorAccessJob(job, session, actor.authorized, guestSessionId)) {
       res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
       return;
     }
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({ job: !actor.authorized && !session.isAuthenticated ? redactGuestJobDual(job) : job });
   });
 
@@ -1067,6 +1293,9 @@ async function startServer() {
     }
 
     const session = await verifyVzAccountsBearerToken(req.headers.authorization, resolveServerAuthOptions());
+    const guestSessionId = !session.isAuthenticated
+      ? await resolveExpressGuestSession(req, res, true)
+      : null;
 
     const sourceAppRaw = String(body.sourceApp || 'portal') as EcosystemSourceApp;
     const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.includes(sourceAppRaw) ? sourceAppRaw : 'portal';
@@ -1078,6 +1307,7 @@ async function startServer() {
       actorSub: session.sub || null,
       actorLegacySub: session.legacyAuth0Sub || null,
       actorEmail: session.email,
+      guestSessionId,
       inputFileName,
       sourceFormat,
       targetFormat,
@@ -1096,7 +1326,7 @@ async function startServer() {
     jobsStore.unshift(record);
     if (jobsStore.length > 200) jobsStore.length = 200;
 
-    res.status(201).json({ job: record });
+    res.status(201).json({ job: !session.isAuthenticated ? redactGuestJobDual(record) : record });
   });
 
   // ── Enqueue / Execute Ecosystem Server Conversion Job (VZ Desk / Builder / Work / Portal) ──
@@ -1216,6 +1446,10 @@ async function startServer() {
     let resolvedSourceSha256: string | null = uploadedFileSha256 || normalizeSha256Hex(body.sourceSha256);
     let reusedR2Source = false;
 
+    const guestSessionId = !session.isAuthenticated
+      ? await resolveExpressGuestSession(req, res, true)
+      : null;
+
     const requestedReuseJobId =
       !uploadedFileSha256 && !r2InputKey ? normalizeReusableJobId(body.reuseSourceJobId) : null;
     if (requestedReuseJobId) {
@@ -1229,7 +1463,7 @@ async function startServer() {
         });
         return;
       }
-      const actorCanAccessSource = canActorAccessJob(sourceJob, session, actor.authorized);
+      const actorCanAccessSource = canActorAccessJob(sourceJob, session, actor.authorized, guestSessionId);
       if (!actorCanAccessSource) {
         res.status(403).json({
           error: 'Akses ditolak (403). Tidak berwenang memakai ulang berkas milik pengguna lain.',
@@ -1349,6 +1583,7 @@ async function startServer() {
       actorSub: session.sub || null,
       actorLegacySub: session.legacyAuth0Sub || null,
       actorEmail: session.email,
+      guestSessionId,
       inputFileName,
       sourceFormat,
       targetFormat,
@@ -1604,12 +1839,17 @@ async function startServer() {
         const poolKey = resolvePoolKeyForJob(tier, guarded.sourceExt);
         const priorityTier: JobPriorityTier = session.isAuthenticated ? 'sso_priority' : 'standard';
 
+        const guestSessionId = !session.isAuthenticated
+          ? await resolveExpressGuestSession(req, res, true)
+          : null;
+
         const job: ServerConversionJob = {
           id,
           sourceApp,
           actorSub: session.sub || null,
           actorLegacySub: session.legacyAuth0Sub || null,
           actorEmail: session.email,
+          guestSessionId,
           inputFileName: guarded.fileName,
           sourceFormat: guarded.sourceExt,
           targetFormat: resolvedTargetExt,
@@ -1658,7 +1898,7 @@ async function startServer() {
           sourceFormat: guarded.sourceExt,
           targetFormat: resolvedTargetExt,
           inputBytes: ingestedBytes,
-          job,
+          job: !actor.authorized && !session.isAuthenticated ? redactGuestJobDual(job) : job,
           ...(queueTelemetry ? { queueTelemetry } : {}),
         });
       } catch (err) {
@@ -1775,7 +2015,11 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(jobsStore[idx], session, actor.authorized)) {
+    const guestSessionId =
+      !actor.authorized && !session.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
+    if (!canActorAccessJob(jobsStore[idx], session, actor.authorized, guestSessionId)) {
       res.status(403).json({ error: 'Akses ditolak (403). Anda tidak berwenang menghapus job milik pengguna lain.' });
       return;
     }
@@ -1840,7 +2084,11 @@ async function startServer() {
     }
     const actor = await resolveRequestActor(req);
     const session = actor.user;
-    if (!canActorAccessJob(job, session, actor.authorized)) {
+    const guestSessionId =
+      !actor.authorized && !session.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
+    if (!canActorAccessJob(job, session, actor.authorized, guestSessionId)) {
       res.status(403).json({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' });
       return;
     }
@@ -2008,12 +2256,17 @@ async function startServer() {
       });
     }
 
+    const guestSessionId = !session.isAuthenticated
+      ? await resolveExpressGuestSession(req, res, true)
+      : null;
+
     const job: ServerConversionJob = {
       id: jobId,
       sourceApp: 'portal',
       actorSub: session.sub || null,
       actorLegacySub: session.legacyAuth0Sub || null,
       actorEmail: session.email,
+      guestSessionId,
       inputFileName,
       sourceFormat,
       targetFormat,
@@ -2054,7 +2307,7 @@ async function startServer() {
     }
 
     res.status(202).json({
-      job: !actor.authorized && !session.isAuthenticated ? redactGuestJob(job) : job,
+      job: !actor.authorized && !session.isAuthenticated ? redactGuestJobDual(job) : job,
       ...(initialTelemetry ? { queueTelemetry: initialTelemetry } : {}),
     });
   });
@@ -2239,7 +2492,11 @@ async function startServer() {
       return;
     }
     const actor = await resolveRequestActor(req);
-    if (!canActorAccessJob(job, actor.user, actor.authorized)) {
+    const guestSessionId =
+      !actor.authorized && !actor.user.isAuthenticated
+        ? await resolveExpressGuestSession(req, res, false)
+        : null;
+    if (!canActorAccessJob(job, actor.user, actor.authorized, guestSessionId)) {
       res.status(403).json({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' });
       return;
     }

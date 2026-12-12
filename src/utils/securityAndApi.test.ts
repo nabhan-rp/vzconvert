@@ -1243,6 +1243,7 @@ test('Migration hygiene: @auth0/auth0-spa-js removed, header links to myaccount.
     'src/components/ShareLinkModal.tsx',
     'src/components/LegalAndReleaseView.tsx',
     'src/components/JobsHistoryView.tsx',
+    'src/components/GuestClaimBanner.tsx',
     'src/components/LiveQueueStatusCard.tsx',
     'src/components/ChangelogView.tsx',
     'src/data/i18n.ts',
@@ -1346,6 +1347,298 @@ test('Dynamic tiered retention (1h lightweight vs 3h heavy/large) and instant pe
   assert.ok(workerSrc.includes("include: ['customMetadata']"), 'Worker Cron must sweep R2 using per-object customMetadata.expiresAt');
   assert.ok(workerSrc.includes('revokedShareCount'), 'Worker DELETE job endpoint must cascade revoke linked shared_files');
 });
+
+test('Signed vz_guest_sid cookie isolates guest conversion history strictly per browser and rejects tampering', async () => {
+  const {
+    GUEST_SESSION_COOKIE_NAME,
+    buildClearGuestSessionCookieHeader,
+    buildGuestSessionSetCookieHeader,
+    canActorAccessConversionJob,
+    createSignedGuestSessionCookieValue,
+    extractVerifiedGuestSessionId,
+    verifySignedGuestSessionCookieValue,
+  } = await import('./vzAuthVerify');
+
+  const secret = 'vz-guest-signing-secret-2026';
+  const sidA = 'gsid_browser_alpha_123456';
+  const sidB = 'gsid_browser_beta_789012';
+  const { guestSessionId: createdSidA, cookieValue: cookieA } = await createSignedGuestSessionCookieValue(secret, sidA);
+
+  assert.equal(createdSidA, sidA);
+  assert.equal(await verifySignedGuestSessionCookieValue(cookieA, secret), sidA);
+  // Tampered payload or signature must be rejected
+  assert.equal(await verifySignedGuestSessionCookieValue(`${cookieA}0`, secret), null);
+  assert.equal(await verifySignedGuestSessionCookieValue(cookieA, 'wrong-secret'), null);
+  assert.equal(await verifySignedGuestSessionCookieValue('malformed-no-dot', secret), null);
+
+  // Extract from Cookie header containing multiple cookies
+  const parsedSid = await extractVerifiedGuestSessionId(
+    `theme=dark; ${GUEST_SESSION_COOKIE_NAME}=${cookieA}; lang=id`,
+    secret
+  );
+  assert.equal(parsedSid, sidA);
+  assert.equal(await extractVerifiedGuestSessionId('theme=dark', secret), null);
+
+  // Set-Cookie and Clear-Cookie security attributes for HTTPS vs local HTTP
+  const httpsSetCookie = buildGuestSessionSetCookieHeader(cookieA, { isSecure: true });
+  assert.ok(httpsSetCookie.includes('HttpOnly'));
+  assert.ok(httpsSetCookie.includes('Secure'));
+  assert.ok(httpsSetCookie.includes('SameSite=None'));
+  assert.ok(httpsSetCookie.includes('Partitioned'));
+  assert.ok(httpsSetCookie.includes('Path=/'));
+
+  const httpSetCookie = buildGuestSessionSetCookieHeader(cookieA, { isSecure: false });
+  assert.ok(httpSetCookie.includes('HttpOnly'));
+  assert.ok(httpSetCookie.includes('SameSite=Lax'));
+  assert.equal(httpSetCookie.includes('Secure'), false);
+
+  const clearCookie = buildClearGuestSessionCookieHeader(true);
+  assert.ok(clearCookie.includes(`${GUEST_SESSION_COOKIE_NAME}=;`));
+  assert.ok(clearCookie.includes('Max-Age=0'));
+
+  // Strict per-browser & per-account access matrix
+  const guestSession = {
+    isAuthenticated: false,
+    isAdmin: false,
+    provider: 'guest' as const,
+    sub: null,
+    legacyAuth0Sub: null,
+    email: null,
+    emailVerified: false,
+    vzMail: null,
+    verifiedEmails: [],
+    legacyEmails: [],
+    hasLegacyAuth0Link: false,
+    username: null,
+    name: null,
+    picture: null,
+    authMethod: 'guest' as const,
+  };
+  const memberSession = {
+    ...guestSession,
+    isAuthenticated: true,
+    provider: 'vzaccounts' as const,
+    sub: 'vz_usr_member_01',
+    email: 'member@vz.gay',
+    emailVerified: true,
+    verifiedEmails: ['member@vz.gay'],
+    authMethod: 'vzaccounts-jwks' as const,
+  };
+
+  const guestAJob = { sourceApp: 'portal', guestSessionId: sidA, actorSub: null, actorEmail: null };
+  const guestBJob = { sourceApp: 'portal', guestSessionId: sidB, actorSub: null, actorEmail: null };
+  const nonPortalJob = { sourceApp: 'desk', guestSessionId: sidA, actorSub: null, actorEmail: null };
+  const unscopedLegacyNullJob = { sourceApp: 'portal', guestSessionId: null, actorSub: null, actorEmail: null };
+  const memberJob = { sourceApp: 'portal', guestSessionId: null, actorSub: 'vz_usr_member_01', actorEmail: 'member@vz.gay' };
+
+  // Guest A sees ONLY Guest A's portal job — never Guest B, never non-portal, never unscoped NULL rows, never Member's job
+  assert.equal(canActorAccessConversionJob(guestAJob, guestSession, { isAdmin: false, guestSessionId: sidA }), true);
+  assert.equal(canActorAccessConversionJob(guestBJob, guestSession, { isAdmin: false, guestSessionId: sidA }), false);
+  assert.equal(canActorAccessConversionJob(nonPortalJob, guestSession, { isAdmin: false, guestSessionId: sidA }), false);
+  assert.equal(canActorAccessConversionJob(unscopedLegacyNullJob, guestSession, { isAdmin: false, guestSessionId: sidA }), false);
+  assert.equal(canActorAccessConversionJob(memberJob, guestSession, { isAdmin: false, guestSessionId: sidA }), false);
+
+  // Unauthenticated caller with NO verified cookie sees nothing at all
+  assert.equal(canActorAccessConversionJob(guestAJob, guestSession, { isAdmin: false, guestSessionId: null }), false);
+  assert.equal(canActorAccessConversionJob(unscopedLegacyNullJob, guestSession, { isAdmin: false, guestSessionId: null }), false);
+
+  // Authenticated member sees their own jobs, NOT unclaimed guest jobs until explicitly claimed
+  assert.equal(canActorAccessConversionJob(memberJob, memberSession, { isAdmin: false, guestSessionId: sidA }), true);
+  assert.equal(canActorAccessConversionJob(guestAJob, memberSession, { isAdmin: false, guestSessionId: sidA }), false);
+
+  // Operator admin can inspect all jobs for support/moderation
+  assert.equal(canActorAccessConversionJob(guestAJob, guestSession, { isAdmin: true, guestSessionId: null }), true);
+  assert.equal(canActorAccessConversionJob(memberJob, guestSession, { isAdmin: true, guestSessionId: null }), true);
+});
+
+test('Legacy Auth0 recovery enriches via accounts.vz.gay /internal/v1/security/overview, blocks unverified emails, and revokes upstream OAuth tokens on logout', async () => {
+  const {
+    doesDualIdentityOwnRecord,
+    resetJwksCacheForTest,
+    revokeVzAccountsAccessToken,
+  } = await import('./vzAuthVerify');
+
+  resetJwksCacheForTest();
+
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+  const jwksPayload = {
+    keys: [{ ...pubJwk, kid: 'vz-legacy-test-key', alg: 'ES256', use: 'sig' }],
+  };
+
+  const b64url = (bytes: Uint8Array | string) => {
+    const buf = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : Buffer.from(bytes);
+    return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const signCompactToken = async (sub: string) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerB64 = b64url(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: 'vz-legacy-test-key' }));
+    const payloadB64 = b64url(
+      JSON.stringify({
+        iss: 'https://accounts.vz.gay',
+        sub,
+        aud: 'vzconvert',
+        scope: 'openid profile email',
+        iat: nowSec - 5,
+        exp: nowSec + 3600,
+      })
+    );
+    const sigBuf = await crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      keyPair.privateKey,
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+    );
+    return `${headerB64}.${payloadB64}.${b64url(new Uint8Array(sigBuf))}`;
+  };
+
+  const tokenVerified = await signCompactToken('vz_migrated_user_42');
+  const tokenUnverified = await signCompactToken('vz_unverified_user_99');
+
+  let receivedInternalSecret: string | null = null;
+  let receivedRevokeBody: string | null = null;
+
+  const mockVzAccountsBinding = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const url = String(input);
+      if (url.endsWith('/.well-known/jwks.json')) {
+        return new Response(JSON.stringify(jwksPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/oauth/userinfo')) {
+        const auth = new Headers(init?.headers).get('Authorization') || '';
+        if (auth.includes(tokenUnverified)) {
+          return new Response(
+            JSON.stringify({
+              sub: 'vz_unverified_user_99',
+              preferred_username: 'unverified_attacker',
+              email: 'victim@gmail.com',
+              email_verified: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'vz_migrated_user_42',
+            preferred_username: 'nabhan_new',
+            name: 'Nabhan VZ',
+            email: 'nabhan.new@gmail.com',
+            email_verified: true,
+            vz_mail: 'nabhan_new@imy.li',
+            vz_mail_activated: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/internal/v1/security/overview')) {
+        receivedInternalSecret = new Headers(init?.headers).get('X-VZ-Internal-Secret');
+        const body = JSON.parse(String(init?.body || '{}')) as { userId?: string };
+        if (body.userId === 'vz_migrated_user_42') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              user: {
+                id: 'vz_migrated_user_42',
+                email: 'nabhan.new@gmail.com',
+                recovery_email: 'nabhan.recovery@gmail.com',
+                recovery_email_verified: 1,
+                vz_mail_activated: 1,
+              },
+              socialIdentities: [
+                {
+                  provider: 'auth0',
+                  provider_user_id: 'auth0|65f0a1b2c3d4e5f6',
+                  provider_email: 'nabhan.old.auth0@gmail.com',
+                },
+              ],
+              retiredUsernames: [{ username: 'nabhan_old' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }
+      if (url.endsWith('/oauth/revoke')) {
+        receivedRevokeBody = String(init?.body || '');
+        return new Response(JSON.stringify({ revoked: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    },
+  };
+
+  // 1. Migrated "Akun VZ Lama" user recovers legacy Auth0 sub, legacy Auth0 email, recovery email, and retired @imy.li alias
+  const migratedSession = await verifyVzAccountsBearerToken(`Bearer ${tokenVerified}`, {
+    accountsIssuer: 'https://accounts.vz.gay',
+    vzAccountsBinding: mockVzAccountsBinding,
+    internalRpcSecret: 'vz-shared-internal-rpc-secret',
+    allowLocalDevFallback: false,
+  });
+  assert.equal(receivedInternalSecret, 'vz-shared-internal-rpc-secret');
+  assert.equal(migratedSession.isAuthenticated, true);
+  assert.equal(migratedSession.hasLegacyAuth0Link, true);
+  assert.equal(migratedSession.legacyAuth0Sub, 'auth0|65f0a1b2c3d4e5f6');
+  assert.ok(migratedSession.verifiedEmails?.includes('nabhan.old.auth0@gmail.com'));
+  assert.ok(migratedSession.verifiedEmails?.includes('nabhan.recovery@gmail.com'));
+  assert.ok(migratedSession.verifiedEmails?.includes('nabhan_old@imy.li'));
+
+  const migratedIdentity = {
+    sub: migratedSession.sub,
+    legacyAuth0Sub: migratedSession.legacyAuth0Sub,
+    primaryEmail: migratedSession.email,
+    emailVerified: migratedSession.emailVerified,
+    vzMail: migratedSession.vzMail,
+    verifiedEmails: migratedSession.verifiedEmails,
+  };
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorSub: 'auth0|65f0a1b2c3d4e5f6', actorEmail: 'nabhan.old.auth0@gmail.com' }, migratedIdentity),
+    true
+  );
+  assert.equal(
+    doesDualIdentityOwnRecord({ actorEmail: 'nabhan_old@imy.li' }, migratedIdentity),
+    true
+  );
+
+  // 2. Unverified email MUST NEVER claim or read another user's legacy jobs via email matching
+  const unverifiedSession = await verifyVzAccountsBearerToken(`Bearer ${tokenUnverified}`, {
+    accountsIssuer: 'https://accounts.vz.gay',
+    vzAccountsBinding: mockVzAccountsBinding,
+    internalRpcSecret: 'vz-shared-internal-rpc-secret',
+    allowLocalDevFallback: false,
+  });
+  assert.equal(unverifiedSession.isAuthenticated, true);
+  assert.equal(unverifiedSession.emailVerified, false);
+  assert.equal(
+    doesDualIdentityOwnRecord(
+      { actorEmail: 'victim@gmail.com' },
+      {
+        sub: unverifiedSession.sub,
+        primaryEmail: unverifiedSession.email,
+        emailVerified: unverifiedSession.emailVerified,
+        verifiedEmails: unverifiedSession.verifiedEmails,
+      }
+    ),
+    false,
+    'Unverified email must be blocked from matching historical records by email'
+  );
+
+  // 3. Logout revokes upstream OAuth access token via POST /oauth/revoke
+  const revoked = await revokeVzAccountsAccessToken(`Bearer ${tokenVerified}`, {
+    accountsIssuer: 'https://accounts.vz.gay',
+    vzAccountsBinding: mockVzAccountsBinding,
+  });
+  assert.equal(revoked, true);
+  assert.ok(String(receivedRevokeBody || '').includes(`token=${encodeURIComponent(tokenVerified)}`));
+});
+
 
 
 

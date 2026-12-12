@@ -98,15 +98,16 @@ test('computeMissingD1Migrations executes zero ALTER TABLE queries when all colu
     'actor_sub',
     'actor_legacy_sub',
     'source_sha256',
+    'guest_session_id',
   ];
   assert.deepEqual(computeMissingD1Migrations(fullColumns), []);
 
-  // Legacy DB missing the multi-slot queue, dual-identity & source hash columns
+  // Legacy DB missing the multi-slot queue, dual-identity, source hash & guest isolation columns
   const legacyColumns = ['id', 'ocr_enabled', 'ocr_language', 'expires_at'];
   const missing = computeMissingD1Migrations(legacyColumns);
   assert.deepEqual(
     missing.map((m) => m.column),
-    ['priority_tier', 'pool_key', 'assigned_slot', 'actor_sub', 'actor_legacy_sub', 'source_sha256']
+    ['priority_tier', 'pool_key', 'assigned_slot', 'actor_sub', 'actor_legacy_sub', 'source_sha256', 'guest_session_id']
   );
 
   // Fallback when PRAGMA returns null/empty

@@ -28,6 +28,7 @@ import type {
   JobPriorityTier,
   JobQueueTelemetry,
   OcrLanguageCode,
+  PendingGuestClaimSummary,
   QueueStatusResponse,
   ServerConversionJob,
   ShareLinkRecord,
@@ -42,15 +43,21 @@ import {
   type AcquireSlotResult,
 } from '../src/utils/containerPoolScheduler';
 import {
+  buildClearGuestSessionCookieHeader,
   buildContentSecurityPolicyHeader,
   buildDualIdentityJobWhereClause,
+  buildGuestSessionSetCookieHeader,
   buildSafeTempR2InputKey,
   buildSafeTempR2OutputKey,
+  canActorAccessConversionJob,
+  createSignedGuestSessionCookieValue,
   DEFAULT_VZ_ACCOUNTS_ISSUER,
   doesDualIdentityOwnRecord,
   evictSessionCacheByBearer,
   executeReadOnlyUserSummaryQuery,
+  extractVerifiedGuestSessionId,
   isAllowedVzOrigin,
+  revokeVzAccountsAccessToken,
   sanitizeR2ObjectKey,
   timingSafeStringEqual,
   validateConfiguredMediaWorkerUrl,
@@ -270,6 +277,7 @@ function resolveWorkerAuthOptions(env: CfConvertEnv): AuthVerifyOptions {
     accountsIssuer: env.VZ_ACCOUNTS_ISSUER || env.AUTH0_DOMAIN || DEFAULT_VZ_ACCOUNTS_ISSUER,
     expectedAudience: env.VZ_OIDC_CLIENT_ID || env.AUTH0_AUDIENCE || undefined,
     vzAccountsBinding: env.VZACCOUNTS,
+    internalRpcSecret: env.INTERNAL_RPC_SECRET,
     adminEmails: env.ADMIN_EMAILS,
     allowLocalDevFallback: false,
   };
@@ -677,7 +685,7 @@ async function persistWorkerCircuitToKv(
 let ddlInitialized = false;
 
 const D1_SCHEMA_STATEMENTS: readonly string[] = [
-  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_sub TEXT, actor_legacy_sub TEXT, actor_email TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, source_sha256 TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS conversion_jobs (id TEXT PRIMARY KEY, source_app TEXT NOT NULL DEFAULT 'portal', actor_sub TEXT, actor_legacy_sub TEXT, actor_email TEXT, guest_session_id TEXT, input_file_name TEXT NOT NULL, source_format TEXT NOT NULL, target_format TEXT NOT NULL, input_bytes INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER, execution_tier TEXT NOT NULL DEFAULT 'browser_edge', status TEXT NOT NULL DEFAULT 'queued', priority_tier TEXT NOT NULL DEFAULT 'standard', pool_key TEXT, assigned_slot INTEGER, ocr_enabled INTEGER NOT NULL DEFAULT 0, ocr_language TEXT, r2_input_key TEXT, r2_output_key TEXT, source_sha256 TEXT, duration_ms INTEGER, notes TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   'CREATE TABLE IF NOT EXISTS abuse_reports (id TEXT PRIMARY KEY, category TEXT NOT NULL, reporter_email TEXT NOT NULL, reference_url TEXT, details TEXT NOT NULL, created_at TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS shared_files (token TEXT PRIMARY KEY, job_id TEXT, actor_email TEXT, file_name TEXT NOT NULL, source_format TEXT, target_format TEXT, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT, r2_key TEXT NOT NULL, revoke_hash TEXT NOT NULL, downloads_count INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER NOT NULL DEFAULT 10800, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)',
 ];
@@ -711,6 +719,15 @@ async function ensureD1Schema(db: D1DatabaseLike): Promise<void> {
     } catch {
       // Column already exists (or added concurrently by another isolate)
     }
+  }
+  try {
+    await db
+      .prepare(
+        'CREATE INDEX IF NOT EXISTS idx_conversion_jobs_guest_session ON conversion_jobs (guest_session_id, created_at DESC)'
+      )
+      .run();
+  } catch {
+    // Index creation non-fatal
   }
   ddlInitialized = true;
 }
@@ -821,10 +838,155 @@ function buildSecurityHeaders(origin: string | null, includeCors = true): Header
   return headers;
 }
 
-function jsonResponse(payload: unknown, status: number, origin: string | null): Response {
+function jsonResponse(
+  payload: unknown,
+  status: number,
+  origin: string | null,
+  extraHeaders?: Record<string, string | null | undefined>
+): Response {
   const headers = buildSecurityHeaders(origin, true);
   headers.set('Content-Type', 'application/json; charset=utf-8');
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v) headers.set(k, v);
+    }
+  }
   return new Response(JSON.stringify(payload), { status, headers });
+}
+
+function isHttpsRequest(request: Request): boolean {
+  try {
+    const forwarded = (request.headers.get('X-Forwarded-Proto') || '').trim().toLowerCase();
+    if (forwarded) return forwarded === 'https';
+    return new URL(request.url).protocol === 'https:';
+  } catch {
+    return true;
+  }
+}
+
+async function resolveWorkerGuestSession(
+  request: Request,
+  env: CfConvertEnv,
+  createIfMissing: boolean
+): Promise<{ guestSessionId: string | null; setCookieHeader: string | null }> {
+  const secret = resolveInternalHmacSecret(env);
+  const existing = await extractVerifiedGuestSessionId(request.headers.get('Cookie'), secret);
+  if (existing) {
+    return { guestSessionId: existing, setCookieHeader: null };
+  }
+  if (!createIfMissing) {
+    return { guestSessionId: null, setCookieHeader: null };
+  }
+  const created = await createSignedGuestSessionCookieValue(secret);
+  const setCookieHeader = buildGuestSessionSetCookieHeader(created.cookieValue, {
+    isSecure: isHttpsRequest(request),
+  });
+  return { guestSessionId: created.guestSessionId, setCookieHeader };
+}
+
+async function getPendingGuestClaimSummaryD1(
+  db: D1DatabaseLike,
+  guestSessionId: string | null
+): Promise<PendingGuestClaimSummary> {
+  if (!guestSessionId) {
+    return { count: 0, sampleFileNames: [], jobIds: [] };
+  }
+  try {
+    const res = await db
+      .prepare(
+        `SELECT id, input_file_name FROM conversion_jobs
+         WHERE guest_session_id = ?
+           AND actor_sub IS NULL
+           AND actor_email IS NULL
+           AND source_app = 'portal'
+         ORDER BY created_at DESC
+         LIMIT 50`
+      )
+      .bind(guestSessionId)
+      .all<{ id?: string; input_file_name?: string }>();
+    const rows = res.results || [];
+    return {
+      count: rows.length,
+      sampleFileNames: rows
+        .slice(0, 3)
+        .map((r) => String(r.input_file_name || '').trim())
+        .filter(Boolean),
+      jobIds: rows.map((r) => String(r.id || '')).filter(Boolean),
+    };
+  } catch {
+    return { count: 0, sampleFileNames: [], jobIds: [] };
+  }
+}
+
+async function backfillLegacyAuth0JobsD1(
+  db: D1DatabaseLike,
+  session: AuthSessionUser
+): Promise<number> {
+  if (!session.isAuthenticated || !session.sub) return 0;
+  const dualWhere = buildDualIdentityJobWhereClause({
+    sub: session.sub,
+    legacyAuth0Sub: session.legacyAuth0Sub,
+    primaryEmail: session.email,
+    vzMail: session.vzMail,
+    verifiedEmails: session.verifiedEmails,
+    emailVerified: session.emailVerified,
+  });
+  if (!dualWhere) return 0;
+
+  try {
+    const pendingRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM conversion_jobs
+         WHERE ${dualWhere.whereSql}
+           AND (actor_sub IS NULL OR actor_sub != ?)`
+      )
+      .bind(...dualWhere.params, session.sub)
+      .first<{ cnt?: number | string }>();
+    const newlyRecovered = Number(pendingRow?.cnt || 0);
+
+    if (newlyRecovered > 0) {
+      const nowIso = new Date().toISOString();
+      await db
+        .prepare(
+          `UPDATE conversion_jobs
+           SET actor_legacy_sub = COALESCE(
+                 actor_legacy_sub,
+                 CASE WHEN actor_sub IS NOT NULL AND actor_sub != ? THEN actor_sub ELSE ? END
+               ),
+               actor_sub = ?,
+               actor_email = COALESCE(actor_email, ?),
+               guest_session_id = NULL,
+               updated_at = ?
+           WHERE ${dualWhere.whereSql}
+             AND (actor_sub IS NULL OR actor_sub != ?)`
+        )
+        .bind(
+          session.sub,
+          session.legacyAuth0Sub || null,
+          session.sub,
+          session.email || null,
+          nowIso,
+          ...dualWhere.params,
+          session.sub
+        )
+        .run();
+      return newlyRecovered;
+    }
+
+    if (session.hasLegacyAuth0Link) {
+      const linkedRow = await db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM conversion_jobs
+           WHERE actor_sub = ? AND actor_legacy_sub IS NOT NULL`
+        )
+        .bind(session.sub)
+        .first<{ cnt?: number | string }>();
+      return Number(linkedRow?.cnt || 0);
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
 }
 
 function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
@@ -860,6 +1022,7 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
     actorSub: row.actor_sub ? String(row.actor_sub) : null,
     actorLegacySub: row.actor_legacy_sub ? String(row.actor_legacy_sub) : null,
     actorEmail: row.actor_email ? String(row.actor_email) : null,
+    guestSessionId: row.guest_session_id ? String(row.guest_session_id) : null,
     inputFileName,
     sourceFormat: src,
     targetFormat: tgt,
@@ -901,6 +1064,7 @@ function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
     actorSub: null,
     actorLegacySub: null,
     actorEmail: null,
+    guestSessionId: null,
     r2InputKey: null,
     r2OutputKey: null,
     sourceSha256: null,
@@ -909,19 +1073,14 @@ function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
 
 function canActorAccessJob(
   job: ServerConversionJob,
-  session: Pick<AuthSessionUser, 'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'vzMail'>,
-  isAdmin: boolean
+  session: Pick<
+    AuthSessionUser,
+    'isAuthenticated' | 'sub' | 'legacyAuth0Sub' | 'email' | 'emailVerified' | 'vzMail' | 'verifiedEmails'
+  >,
+  isAdmin: boolean,
+  guestSessionId?: string | null
 ): boolean {
-  if (isAdmin) return true;
-  if (session.isAuthenticated) {
-    return doesDualIdentityOwnRecord(job, {
-      sub: session.sub,
-      legacyAuth0Sub: session.legacyAuth0Sub,
-      primaryEmail: session.email,
-      vzMail: session.vzMail,
-    });
-  }
-  return job.actorEmail === null && !job.actorSub && job.sourceApp === 'portal';
+  return canActorAccessConversionJob(job, session, { isAdmin, guestSessionId });
 }
 
 async function findActiveSharedR2InputKeys(
@@ -995,6 +1154,7 @@ async function enqueueConversionJobRecord(
     actorSub?: string | null;
     actorLegacySub?: string | null;
     actorEmail?: string | null;
+    guestSessionId?: string | null;
     inputFileName: string;
     sourceFormat: string;
     targetFormat: string;
@@ -1027,6 +1187,8 @@ async function enqueueConversionJobRecord(
   const poolKey = resolvePoolKeyForJob(tier, src);
   // Server-authoritative priority assignment: verified Akun VZ identity gets Priority Lane
   const priorityTier: JobPriorityTier = params.actorEmail || params.actorSub ? 'sso_priority' : 'standard';
+  const effectiveGuestSessionId =
+    params.actorSub || params.actorEmail ? null : params.guestSessionId || null;
   const id =
     params.jobIdOverride && /^vzc_[a-zA-Z0-9_-]{6,32}$/.test(params.jobIdOverride)
       ? params.jobIdOverride
@@ -1053,8 +1215,8 @@ async function enqueueConversionJobRecord(
 
   await env.CONVERT_DB.prepare(
     `INSERT INTO conversion_jobs
-     (id, source_app, actor_sub, actor_legacy_sub, actor_email, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, source_sha256, notes, expires_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (id, source_app, actor_sub, actor_legacy_sub, actor_email, guest_session_id, input_file_name, source_format, target_format, input_bytes, execution_tier, status, priority_tier, pool_key, assigned_slot, ocr_enabled, ocr_language, r2_input_key, r2_output_key, source_sha256, notes, expires_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
@@ -1062,6 +1224,7 @@ async function enqueueConversionJobRecord(
       params.actorSub || null,
       params.actorLegacySub || null,
       params.actorEmail || null,
+      effectiveGuestSessionId,
       safeFileName,
       src,
       tgt,
@@ -1114,7 +1277,10 @@ async function enqueueConversionJobRecord(
   return {
     id,
     sourceApp: params.sourceApp,
+    actorSub: params.actorSub || null,
+    actorLegacySub: params.actorLegacySub || null,
     actorEmail: params.actorEmail || null,
+    guestSessionId: effectiveGuestSessionId,
     inputFileName: safeFileName,
     sourceFormat: src,
     targetFormat: tgt,
@@ -1779,20 +1945,190 @@ async function handleWorkerFetch(
         request.headers.get('Authorization'),
         resolveWorkerAuthOptions(env)
       );
+      let recoveredLegacyCount = 0;
+      let pendingGuestClaim: PendingGuestClaimSummary = { count: 0, sampleFileNames: [], jobIds: [] };
+      if (user.isAuthenticated) {
+        await ensureD1Schema(env.CONVERT_DB);
+        recoveredLegacyCount = await backfillLegacyAuth0JobsD1(env.CONVERT_DB, user);
+        const guestSess = await resolveWorkerGuestSession(request, env, false);
+        if (guestSess.guestSessionId) {
+          pendingGuestClaim = await getPendingGuestClaimSummaryD1(env.CONVERT_DB, guestSess.guestSessionId);
+        }
+      }
       return jsonResponse(
         {
           ...user,
+          recoveredLegacyCount,
+          pendingGuestClaimCount: pendingGuestClaim.count,
+          pendingGuestClaim,
           accountsIssuer: env.VZ_ACCOUNTS_ISSUER || DEFAULT_VZ_ACCOUNTS_ISSUER,
           oidcClientId: env.VZ_OIDC_CLIENT_ID || 'vzconvert',
         },
         200,
-        origin
+        origin,
+        { 'Cache-Control': 'private, no-store' }
       );
     }
 
     if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
-      const evicted = await evictSessionCacheByBearer(request.headers.get('Authorization'));
-      return jsonResponse({ ok: true, evicted }, 200, origin);
+      const authHeader = request.headers.get('Authorization');
+      const [evicted, revoked] = await Promise.all([
+        evictSessionCacheByBearer(authHeader),
+        revokeVzAccountsAccessToken(authHeader, resolveWorkerAuthOptions(env)),
+      ]);
+      return jsonResponse(
+        { ok: true, evicted, revoked },
+        200,
+        origin,
+        {
+          'Cache-Control': 'private, no-store',
+          'Set-Cookie': buildClearGuestSessionCookieHeader(isHttpsRequest(request)),
+        }
+      );
+    }
+
+    // ── Explicit Guest-to-Account History Claim / Discard (Requires Confirmed User Action) ──
+    if (url.pathname === '/api/v1/convert/guest-claim/pending' && request.method === 'GET') {
+      const session = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
+      if (!session.isAuthenticated) {
+        return jsonResponse({ error: 'Masuk dengan Akun VZ terlebih dahulu.' }, 401, origin, {
+          'Cache-Control': 'private, no-store',
+        });
+      }
+      await ensureD1Schema(env.CONVERT_DB);
+      const guestSess = await resolveWorkerGuestSession(request, env, false);
+      const pending = await getPendingGuestClaimSummaryD1(env.CONVERT_DB, guestSess.guestSessionId);
+      return jsonResponse({ pending }, 200, origin, { 'Cache-Control': 'private, no-store' });
+    }
+
+    if (url.pathname === '/api/v1/convert/guest-claim' && request.method === 'POST') {
+      const session = await verifyVzAccountsBearerToken(
+        request.headers.get('Authorization'),
+        resolveWorkerAuthOptions(env)
+      );
+      if (!session.isAuthenticated || !session.sub) {
+        return jsonResponse({ error: 'Masuk dengan Akun VZ terlebih dahulu.' }, 401, origin, {
+          'Cache-Control': 'private, no-store',
+        });
+      }
+      const parsed = await readJsonBody<{ action?: string }>(request, 16_384);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, parsed.status, origin);
+      }
+      const action = parsed.data.action === 'discard' ? 'discard' : parsed.data.action === 'claim' ? 'claim' : null;
+      if (!action) {
+        return jsonResponse({ error: 'Aksi tidak valid. Pilih "claim" atau "discard".' }, 400, origin);
+      }
+      await ensureD1Schema(env.CONVERT_DB);
+      const guestSess = await resolveWorkerGuestSession(request, env, false);
+      const clearCookie = buildClearGuestSessionCookieHeader(isHttpsRequest(request));
+      if (!guestSess.guestSessionId) {
+        return jsonResponse(
+          { ok: true, action, affectedCount: 0, pending: { count: 0, sampleFileNames: [], jobIds: [] } },
+          200,
+          origin,
+          { 'Cache-Control': 'private, no-store', 'Set-Cookie': clearCookie }
+        );
+      }
+
+      const matchingRes = await env.CONVERT_DB.prepare(
+        `SELECT id, r2_input_key, r2_output_key FROM conversion_jobs
+         WHERE guest_session_id = ?
+           AND actor_sub IS NULL
+           AND actor_email IS NULL
+           AND source_app = 'portal'`
+      )
+        .bind(guestSess.guestSessionId)
+        .all<{ id?: string; r2_input_key?: string | null; r2_output_key?: string | null }>();
+      const matchingRows = matchingRes.results || [];
+      const affectedCount = matchingRows.length;
+      const nowIso = new Date().toISOString();
+
+      if (affectedCount > 0 && action === 'claim') {
+        await env.CONVERT_DB.prepare(
+          `UPDATE conversion_jobs
+           SET actor_sub = ?,
+               actor_legacy_sub = COALESCE(actor_legacy_sub, ?),
+               actor_email = ?,
+               guest_session_id = NULL,
+               priority_tier = 'sso_priority',
+               updated_at = ?
+           WHERE guest_session_id = ?
+             AND actor_sub IS NULL
+             AND actor_email IS NULL
+             AND source_app = 'portal'`
+        )
+          .bind(
+            session.sub,
+            session.legacyAuth0Sub || null,
+            session.email || null,
+            nowIso,
+            guestSess.guestSessionId
+          )
+          .run();
+      } else if (affectedCount > 0 && action === 'discard') {
+        const jobIds = matchingRows.map((r) => String(r.id || '')).filter(Boolean);
+        const stillActiveInputs = await findActiveSharedR2InputKeys(
+          env.CONVERT_DB,
+          matchingRows.map((r) => r.r2_input_key),
+          jobIds,
+          nowIso
+        );
+        const keysToDeleteSet = new Set<string>(
+          selectDeletableR2Keys(
+            matchingRows.flatMap((r) => [r.r2_input_key, r.r2_output_key]),
+            stillActiveInputs
+          )
+        );
+        for (const jid of jobIds) {
+          try {
+            const linked = await env.CONVERT_DB.prepare('SELECT r2_key FROM shared_files WHERE job_id = ?')
+              .bind(jid)
+              .all<{ r2_key?: string }>();
+            for (const s of linked.results || []) {
+              const safeShareKey = sanitizeR2ObjectKey(s.r2_key);
+              if (safeShareKey && safeShareKey.startsWith('temp/')) {
+                keysToDeleteSet.add(safeShareKey);
+              }
+            }
+            await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE job_id = ?').bind(jid).run();
+          } catch {
+            // Non-fatal
+          }
+        }
+        const keysToDelete = Array.from(keysToDeleteSet);
+        if (env.CONVERT_TEMP_R2?.delete && keysToDelete.length > 0) {
+          try {
+            await env.CONVERT_TEMP_R2.delete(keysToDelete);
+          } catch {
+            // Best-effort temp cleanup
+          }
+        }
+        await env.CONVERT_DB.prepare(
+          `DELETE FROM conversion_jobs
+           WHERE guest_session_id = ?
+             AND actor_sub IS NULL
+             AND actor_email IS NULL
+             AND source_app = 'portal'`
+        )
+          .bind(guestSess.guestSessionId)
+          .run();
+      }
+
+      return jsonResponse(
+        {
+          ok: true,
+          action,
+          affectedCount,
+          pending: { count: 0, sampleFileNames: [], jobIds: [] },
+        },
+        200,
+        origin,
+        { 'Cache-Control': 'private, no-store', 'Set-Cookie': clearCookie }
+      );
     }
 
     // ── Admin-Only Hybrid FFmpeg Routing & Circuit Breaker Controls ──────
@@ -1940,6 +2276,9 @@ async function handleWorkerFetch(
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
+      const guestSess = !adminCheck.authorized && !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, false)
+        : { guestSessionId: null, setCookieHeader: null };
       const rawJobIds = (url.searchParams.get('jobIds') || '')
         .split(',')
         .map((s) => s.trim())
@@ -1953,7 +2292,7 @@ async function handleWorkerFetch(
         const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jid).first();
         if (!row) continue;
         const job = mapDbRowToJob(row);
-        if (canActorAccessJob(job, session, adminCheck.authorized)) {
+        if (canActorAccessJob(job, session, adminCheck.authorized, guestSess.guestSessionId)) {
           authorizedJobIds.push(job.id);
           priorityByJobId[job.id] = job.priorityTier || 'standard';
         }
@@ -1964,7 +2303,7 @@ async function handleWorkerFetch(
         priorityByJobId,
       });
       if (doStatus) {
-        return jsonResponse(doStatus, 200, origin);
+        return jsonResponse(doStatus, 200, origin, { 'Cache-Control': 'private, no-store' });
       }
 
       // Fallback when JOB_TRACKER_DO is not bound: synthesize an empty coordinator snapshot
@@ -1972,10 +2311,10 @@ async function handleWorkerFetch(
         authorizedJobIds: new Set(authorizedJobIds),
         priorityByJobId: new Map(Object.entries(priorityByJobId)),
       });
-      return jsonResponse(fallback, 200, origin);
+      return jsonResponse(fallback, 200, origin, { 'Cache-Control': 'private, no-store' });
     }
 
-    // ── List Scoped Conversion Jobs (Dual-Identity Lookup & Strict Per-User Isolation) ──
+    // ── List Scoped Conversion Jobs (Dual-Identity Lookup & Strict Per-User / Per-Guest Isolation) ──
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
       const adminCheck = await verifyAdminAccess({
@@ -1993,11 +2332,14 @@ async function handleWorkerFetch(
         ).all();
         rows = res.results || [];
       } else if (session.isAuthenticated) {
+        await backfillLegacyAuth0JobsD1(env.CONVERT_DB, session);
         const dualWhere = buildDualIdentityJobWhereClause({
           sub: session.sub,
           legacyAuth0Sub: session.legacyAuth0Sub,
           primaryEmail: session.email,
           vzMail: session.vzMail,
+          verifiedEmails: session.verifiedEmails,
+          emailVerified: session.emailVerified,
         });
         if (dualWhere) {
           const res = await env.CONVERT_DB.prepare(
@@ -2008,10 +2350,17 @@ async function handleWorkerFetch(
           rows = res.results || [];
         }
       } else {
-        const res = await env.CONVERT_DB.prepare(
-          "SELECT * FROM conversion_jobs WHERE actor_email IS NULL AND actor_sub IS NULL AND source_app = 'portal' ORDER BY created_at DESC LIMIT 50"
-        ).all();
-        rows = res.results || [];
+        const guestSess = await resolveWorkerGuestSession(request, env, false);
+        if (guestSess.guestSessionId) {
+          const res = await env.CONVERT_DB.prepare(
+            "SELECT * FROM conversion_jobs WHERE guest_session_id = ? AND actor_email IS NULL AND actor_sub IS NULL AND source_app = 'portal' ORDER BY created_at DESC LIMIT 50"
+          )
+            .bind(guestSess.guestSessionId)
+            .all();
+          rows = res.results || [];
+        } else {
+          rows = [];
+        }
       }
 
       const sourceFilter = (url.searchParams.get('sourceApp') || '').trim();
@@ -2037,7 +2386,9 @@ async function handleWorkerFetch(
             j.id.toLowerCase().includes(queryText)
         );
       }
-      return jsonResponse({ jobs, total: jobs.length }, 200, origin);
+      return jsonResponse({ jobs, total: jobs.length }, 200, origin, {
+        'Cache-Control': 'private, no-store',
+      });
     }
 
     // ── Download Completed Cloud Job Output (Strict Ownership Enforcement) ──
@@ -2057,7 +2408,10 @@ async function handleWorkerFetch(
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
-      if (!canActorAccessJob(job, session, adminCheck.authorized)) {
+      const guestSess = !adminCheck.authorized && !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, false)
+        : { guestSessionId: null, setCookieHeader: null };
+      if (!canActorAccessJob(job, session, adminCheck.authorized, guestSess.guestSessionId)) {
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
       if (job.status !== 'completed') {
@@ -2100,14 +2454,17 @@ async function handleWorkerFetch(
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
+      const guestSess = !adminCheck.authorized && !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, false)
+        : { guestSessionId: null, setCookieHeader: null };
 
-      if (!canActorAccessJob(job, session, adminCheck.authorized)) {
+      if (!canActorAccessJob(job, session, adminCheck.authorized, guestSess.guestSessionId)) {
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
 
       if (request.method === 'GET') {
         const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
-        return jsonResponse({ job: safeJob }, 200, origin);
+        return jsonResponse({ job: safeJob }, 200, origin, { 'Cache-Control': 'private, no-store' });
       }
 
       const mode = url.searchParams.get('mode') === 'files_only' ? 'files_only' : 'full';
@@ -2217,7 +2574,10 @@ async function handleWorkerFetch(
         authOptions: resolveWorkerAuthOptions(env),
       });
       const session = adminCheck.user;
-      if (!canActorAccessJob(job, session, adminCheck.authorized)) {
+      const guestSess = !adminCheck.authorized && !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, false)
+        : { guestSessionId: null, setCookieHeader: null };
+      if (!canActorAccessJob(job, session, adminCheck.authorized, guestSess.guestSessionId)) {
         return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
       }
 
@@ -2495,12 +2855,16 @@ async function handleWorkerFetch(
       const sanitizedOptions = sanitizeConversionOptions(body.options);
 
       const mpSourceSha256 = normalizeSha256Hex(body.sourceSha256);
+      const guestSess = !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, true)
+        : { guestSessionId: null, setCookieHeader: null };
       const job = await enqueueConversionJobRecord(env, {
         jobIdOverride: jobId,
         sourceApp,
         actorSub: session.sub || null,
         actorLegacySub: session.legacyAuth0Sub || null,
         actorEmail: session.email,
+        guestSessionId: guestSess.guestSessionId,
         inputFileName,
         sourceFormat: src,
         targetFormat: tgt,
@@ -2522,7 +2886,12 @@ async function handleWorkerFetch(
       });
 
       const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
-      return jsonResponse({ job: safeJob }, 202, origin);
+      return jsonResponse(
+        { job: safeJob },
+        202,
+        origin,
+        guestSess.setCookieHeader ? { 'Set-Cookie': guestSess.setCookieHeader } : undefined
+      );
     }
 
     // ── Input Format Truth Table (`supportsInput: true`) & VZ Desk 17-App DLP Catalog ──
@@ -2699,6 +3068,9 @@ async function handleWorkerFetch(
         Number(env.TEMP_RETENTION_SECONDS || DEFAULT_TEMP_RETENTION_SECONDS)
       );
 
+      const guestSess = !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, true)
+        : { guestSessionId: null, setCookieHeader: null };
       const results: Array<Record<string, unknown>> = [];
       let acceptedCount = 0;
       let rejectedCount = 0;
@@ -2834,6 +3206,7 @@ async function handleWorkerFetch(
             actorSub: session.sub || null,
             actorLegacySub: session.legacyAuth0Sub || null,
             actorEmail: session.email,
+            guestSessionId: guestSess.guestSessionId,
             inputFileName: guarded.fileName,
             sourceFormat: guarded.sourceExt,
             targetFormat: resolvedTargetExt,
@@ -2881,7 +3254,10 @@ async function handleWorkerFetch(
           results,
         },
         status,
-        origin
+        origin,
+        guestSess.setCookieHeader && acceptedCount > 0
+          ? { 'Set-Cookie': guestSess.setCookieHeader }
+          : undefined
       );
     }
 
@@ -3084,6 +3460,9 @@ async function handleWorkerFetch(
         request.headers.get('Authorization'),
         resolveWorkerAuthOptions(env)
       );
+      const guestSess = !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, true)
+        : { guestSessionId: null, setCookieHeader: null };
 
       const sourceAppRaw = String(body.sourceApp || 'portal') as EcosystemSourceApp;
       const sourceApp: EcosystemSourceApp = ALLOWED_SOURCE_APPS.has(sourceAppRaw) ? sourceAppRaw : 'portal';
@@ -3095,8 +3474,8 @@ async function handleWorkerFetch(
 
       await env.CONVERT_DB.prepare(
         `INSERT INTO conversion_jobs
-         (id, source_app, actor_sub, actor_legacy_sub, actor_email, input_file_name, source_format, target_format, input_bytes, output_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, duration_ms, notes, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'browser_edge', 'completed', 0, NULL, NULL, NULL, ?, ?, NULL, ?, ?)`
+         (id, source_app, actor_sub, actor_legacy_sub, actor_email, guest_session_id, input_file_name, source_format, target_format, input_bytes, output_bytes, execution_tier, status, ocr_enabled, ocr_language, r2_input_key, r2_output_key, duration_ms, notes, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'browser_edge', 'completed', 0, NULL, NULL, NULL, ?, ?, NULL, ?, ?)`
       )
         .bind(
           id,
@@ -3104,6 +3483,7 @@ async function handleWorkerFetch(
           session.sub || null,
           session.legacyAuth0Sub || null,
           session.email,
+          guestSess.guestSessionId,
           inputFileName,
           sourceFormat,
           targetFormat,
@@ -3122,6 +3502,7 @@ async function handleWorkerFetch(
         actorSub: session.sub || null,
         actorLegacySub: session.legacyAuth0Sub || null,
         actorEmail: session.email,
+        guestSessionId: null,
         inputFileName,
         sourceFormat,
         targetFormat,
@@ -3139,7 +3520,12 @@ async function handleWorkerFetch(
         createdAt: now,
         updatedAt: now,
       };
-      return jsonResponse({ job: record }, 201, origin);
+      return jsonResponse(
+        { job: !session.isAuthenticated ? redactGuestJob(record) : record },
+        201,
+        origin,
+        guestSess.setCookieHeader ? { 'Set-Cookie': guestSess.setCookieHeader } : undefined
+      );
     }
 
     // ── Enqueue Server Conversion Job (Supports both multipart/form-data file upload & application/json) ──
@@ -3287,6 +3673,10 @@ async function handleWorkerFetch(
       let reusedR2Source = false;
       let reusedExpiresAtOverride: string | null = null;
 
+      const guestSess = !session.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, true)
+        : { guestSessionId: null, setCookieHeader: null };
+
       // Zero-reupload R2 source reuse (< 1h / < 3h) with actor ownership + constant-time SHA-256 verification
       const requestedReuseJobId =
         !uploadedFileBytes && !r2InputKey ? normalizeReusableJobId(body.reuseSourceJobId) : null;
@@ -3308,7 +3698,12 @@ async function handleWorkerFetch(
           );
         }
         const sourceJob = mapDbRowToJob(sourceRow);
-        const actorCanAccessSource = canActorAccessJob(sourceJob, session, adminCheck.authorized);
+        const actorCanAccessSource = canActorAccessJob(
+          sourceJob,
+          session,
+          adminCheck.authorized,
+          guestSess.guestSessionId
+        );
         if (!actorCanAccessSource) {
           return jsonResponse(
             { error: 'Akses ditolak (403). Tidak berwenang memakai ulang berkas milik pengguna lain.' },
@@ -3412,6 +3807,7 @@ async function handleWorkerFetch(
         actorSub: session.sub || null,
         actorLegacySub: session.legacyAuth0Sub || null,
         actorEmail: session.email,
+        guestSessionId: guestSess.guestSessionId,
         inputFileName,
         sourceFormat: src,
         targetFormat: tgt,
@@ -3429,7 +3825,12 @@ async function handleWorkerFetch(
           : `Antrean REST API v1 (${sourceApp}) · Auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')}`,
       });
       const safeJob = !adminCheck.authorized && !session.isAuthenticated ? redactGuestJob(job) : job;
-      return jsonResponse({ job: safeJob, reusedR2Source }, 202, origin);
+      return jsonResponse(
+        { job: safeJob, reusedR2Source },
+        202,
+        origin,
+        guestSess.setCookieHeader ? { 'Set-Cookie': guestSess.setCookieHeader } : undefined
+      );
     }
 
     // ── Legal Abuse / DMCA Reporting Endpoint ────────────────────────────
@@ -3672,7 +4073,10 @@ async function handleWorkerFetch(
         expectedEcosystemSecret: env.VZ_ECOSYSTEM_SHARED_SECRET,
         authOptions: resolveWorkerAuthOptions(env),
       });
-      if (!canActorAccessJob(job, adminCheck.user, adminCheck.authorized)) {
+      const guestSess = !adminCheck.authorized && !adminCheck.user.isAuthenticated
+        ? await resolveWorkerGuestSession(request, env, false)
+        : { guestSessionId: null, setCookieHeader: null };
+      if (!canActorAccessJob(job, adminCheck.user, adminCheck.authorized, guestSess.guestSessionId)) {
         return jsonResponse({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' }, 403, origin);
       }
       if (!job.r2OutputKey || (job.expiresAt && isShareExpired(job.expiresAt))) {
