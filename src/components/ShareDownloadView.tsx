@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Clock,
@@ -13,8 +14,7 @@ import {
 } from 'lucide-react';
 import type { Language, ShareLinkRecord } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
-import { formatRemainingCountdown } from '../utils/shareLinkConfig';
-import { formatRetentionDurationLabel } from '../utils/retentionPolicy';
+import { computeShareRetentionState } from '../utils/shareLinkConfig';
 
 interface ShareDownloadViewProps {
   token: string;
@@ -101,8 +101,18 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
     };
   }, [share?.shareUrl]);
 
-  const countdown = share ? formatRemainingCountdown(share.expiresAt, lang, nowMs) : null;
-  const isExpiredOrMissing = Boolean(notFoundError || (share && countdown?.expired));
+  const retention = share
+    ? computeShareRetentionState({
+        expiresAt: share.expiresAt,
+        retentionSeconds: share.retentionSeconds,
+        fileLandedAt: share.fileLandedAt,
+        createdAt: share.createdAt,
+        timerOrigin: share.timerOrigin,
+        lang,
+        nowMs,
+      })
+    : null;
+  const isExpiredOrMissing = Boolean(notFoundError || (share && retention?.expired));
 
   const isLocalDevHost =
     typeof window !== 'undefined' &&
@@ -135,10 +145,13 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
   }
 
   // Dedicated HTTP 404 Expired / Deleted State
-  if (isExpiredOrMissing || !share) {
+  if (isExpiredOrMissing || !share || !retention) {
     return (
       <div className="max-w-xl mx-auto py-10 space-y-6">
-        <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] p-8 space-y-5 text-center">
+        <div
+          data-testid="share-download-expired-state"
+          className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] p-8 space-y-5 text-center"
+        >
           <div className="w-12 h-12 rounded-xl bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
             <FileWarning className="w-6 h-6" />
           </div>
@@ -155,8 +168,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-md mx-auto">
               {notFoundError ||
                 (lang === 'id'
-                  ? 'Demi menjaga privasi, berkas sementara di VZ Convert otomatis dihapus permanen dari penyimpanan server setelah 1 jam (berkas ringan) atau 3 jam (media/arsip besar), atau lebih cepat saat dihapus pengirim.'
-                  : 'For your privacy, temporary files on VZ Convert are permanently deleted from temporary storage after 1 hour (lightweight files) or 3 hours (large media/archives), or immediately when deleted by the sender.')}
+                  ? 'Demi menjaga privasi, berkas sementara di VZ Convert otomatis dihapus permanen dari penyimpanan server setelah 1 jam (berkas ringan) atau 3 jam (media/arsip besar) dihitung sejak berkas masuk ke server, atau lebih cepat saat dihapus pengirim.'
+                  : 'For your privacy, temporary files on VZ Convert are permanently deleted after 1 hour (lightweight files) or 3 hours (large media/archives) from when the file landed on the server, or immediately when deleted by the sender.')}
             </p>
           </div>
 
@@ -175,6 +188,19 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
     );
   }
 
+  const toneTextClass =
+    retention.urgencyTone === 'warning'
+      ? 'text-amber-700 dark:text-amber-400'
+      : 'text-emerald-700 dark:text-emerald-400';
+
+  const toneBarClass =
+    retention.urgencyTone === 'warning' ? 'bg-amber-500' : 'bg-emerald-500';
+
+  const statusCardSurfaceClass =
+    retention.urgencyTone === 'warning'
+      ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-500/10'
+      : 'border-slate-200 dark:border-[#232732] bg-slate-50/80 dark:bg-[#0F1218]';
+
   return (
     <div className="max-w-2xl mx-auto py-6 space-y-6">
       <button
@@ -190,10 +216,10 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
         <div className="p-6 sm:p-7 space-y-5">
           {/* Header & Unboxed Metadata */}
           <div className="space-y-2">
-            <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
+            <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400 tabular-nums">
               {lang === 'id'
-                ? `Tautan Unduhan Sementara · Retensi Otomatis ${formatRetentionDurationLabel(share.retentionSeconds, 'id')}`
-                : `Temporary Download Link · Automatic ${formatRetentionDurationLabel(share.retentionSeconds, 'en')} Retention`}
+                ? `Tautan Unduhan Sementara · Tersedia hingga ${retention.expiresClockLabel}`
+                : `Temporary Download Link · Available until ${retention.expiresClockLabel}`}
             </p>
             <h1 className="font-display font-bold text-xl sm:text-2xl text-slate-900 dark:text-slate-100 break-all">
               {share.fileName}
@@ -209,15 +235,73 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
                 </>
               ) : null}
               <span aria-hidden="true">·</span>
-              <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                <Clock className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
-                {lang === 'id' ? 'Sisa' : 'Expires in'} {countdown?.text}
+              <span>
+                {lang === 'id'
+                  ? `Kebijakan ${retention.policyDurationLabel}`
+                  : `${retention.policyDurationLabel} policy`}
               </span>
               <span aria-hidden="true">·</span>
               <span>
                 {share.downloadsCount} {lang === 'id' ? 'unduhan' : 'downloads'}
               </span>
             </div>
+          </div>
+
+          {/* Recipient Retention Status Card */}
+          <div
+            data-testid="share-download-retention-card"
+            className={`rounded-lg border p-4 space-y-2.5 ${statusCardSurfaceClass}`}
+          >
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-0.5">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {lang === 'id' ? 'Sisa Waktu Unduh' : 'Time Remaining'}
+                </p>
+                <p
+                  data-testid="share-download-countdown"
+                  className={`font-mono tabular-nums text-base font-bold flex items-center gap-1.5 ${toneTextClass}`}
+                >
+                  <Clock className="w-4 h-4 shrink-0" />
+                  <span>{retention.countdownText}</span>
+                </p>
+              </div>
+              <div className="space-y-0.5 text-right">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {lang === 'id' ? 'Terhapus Otomatis Pada' : 'Auto-Deletes At'}
+                </p>
+                <p
+                  data-testid="share-download-expiry-clock"
+                  className="font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {retention.expiresClockLabel}
+                </p>
+              </div>
+            </div>
+
+            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#232732] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${toneBarClass}`}
+                style={{ width: `${retention.remainingPct}%` }}
+              />
+            </div>
+
+            <p
+              data-testid="share-download-timer-origin"
+              className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed"
+            >
+              {retention.originSummary}
+            </p>
+
+            {retention.expiringSoon ? (
+              <p className="flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {lang === 'id'
+                    ? `Berkas akan segera terhapus (< 15 menit). Unduh sekarang sebelum pukul ${retention.expiresClockLabel}.`
+                    : `File expires in under 15 minutes. Download now before ${retention.expiresClockLabel}.`}
+                </span>
+              </p>
+            ) : null}
           </div>
 
           {/* Primary & CDN Actions */}
@@ -283,8 +367,8 @@ export const ShareDownloadView: React.FC<ShareDownloadViewProps> = ({
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span>
                   {lang === 'id'
-                    ? `Otomatis lenyap & menampilkan 404 setelah ${formatRetentionDurationLabel(share.retentionSeconds, 'id')} sejak dibuat (atau lebih cepat jika dihapus pengirim).`
-                    : `Automatically expires & returns HTTP 404 after ${formatRetentionDurationLabel(share.retentionSeconds, 'en')} (or immediately if deleted by sender).`}
+                    ? `Otomatis lenyap dari server & menampilkan HTTP 404 pada pukul ${retention.expiresClockLabel} (kebijakan retensi ${retention.policyDurationLabel}, atau lebih cepat jika dihapus pengirim).`
+                    : `Automatically wiped & returns HTTP 404 at ${retention.expiresClockLabel} (${retention.policyDurationLabel} retention policy, or immediately if deleted by sender).`}
                 </span>
               </div>
             </div>

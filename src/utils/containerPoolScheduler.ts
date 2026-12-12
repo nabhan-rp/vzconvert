@@ -26,6 +26,7 @@ import { getFormatSpec } from '../data/formats';
 import type {
   ContainerPoolKey,
   ContainerPoolSnapshot,
+  ContainerSlotProvider,
   ContainerSlotSnapshot,
   ExecutionTier,
   JobPriorityTier,
@@ -36,22 +37,30 @@ import type {
 export interface PoolConfig {
   poolKey: ContainerPoolKey;
   prefix: string;
+  azurePrefix: string;
   label: { id: string; en: string };
   instanceType: string;
-  maxSlots: number;
+  azureInstanceType: string;
+  maxSlots: number; // Cloudflare Containers max_instances (wrangler.toml)
+  azureMaxReplicas: number; // Azure Container Apps maxReplicas (infra/azure/container-apps.bicep)
   sleepAfterSec: number;
   warmWindowMs: number;
   defaultDurationSec: number;
   leaseTtlMs: number;
 }
 
+export type HybridAzurePoolMap = Partial<Record<ContainerPoolKey, boolean>>;
+
 export const CONTAINER_POOL_CONFIGS: Record<ContainerPoolKey, PoolConfig> = {
   office: {
     poolKey: 'office',
     prefix: 'office-basic-pool',
+    azurePrefix: 'azure-office-pool',
     label: { id: 'Dokumen, Office & OCR', en: 'Documents, Office & OCR' },
     instanceType: 'basic · 1 GiB RAM',
+    azureInstanceType: 'ACA · 0.5 vCPU / 1 GiB',
     maxSlots: 4,
+    azureMaxReplicas: 4,
     sleepAfterSec: 60,
     warmWindowMs: 55_000,
     defaultDurationSec: 8,
@@ -60,9 +69,12 @@ export const CONTAINER_POOL_CONFIGS: Record<ContainerPoolKey, PoolConfig> = {
   asset: {
     poolKey: 'asset',
     prefix: 'asset-lite-pool',
+    azurePrefix: 'azure-asset-pool',
     label: { id: 'Gambar RAW, Fon & Arsip', en: 'RAW Images, Fonts & Archives' },
     instanceType: 'lite · 256 MiB RAM',
+    azureInstanceType: 'ACA · 0.25 vCPU / 0.5 GiB',
     maxSlots: 4,
+    azureMaxReplicas: 4,
     sleepAfterSec: 60,
     warmWindowMs: 55_000,
     defaultDurationSec: 5,
@@ -71,9 +83,12 @@ export const CONTAINER_POOL_CONFIGS: Record<ContainerPoolKey, PoolConfig> = {
   media: {
     poolKey: 'media',
     prefix: 'media-ffmpeg-pool',
+    azurePrefix: 'azure-media-pool',
     label: { id: 'Video & Audio (FFmpeg)', en: 'Video & Audio (FFmpeg)' },
     instanceType: 'standard-2 · 6 GiB RAM',
+    azureInstanceType: 'ACA · 2.0 vCPU / 4 GiB',
     maxSlots: 2,
+    azureMaxReplicas: 2,
     sleepAfterSec: 45,
     warmWindowMs: 40_000,
     defaultDurationSec: 18,
@@ -82,9 +97,12 @@ export const CONTAINER_POOL_CONFIGS: Record<ContainerPoolKey, PoolConfig> = {
   niche: {
     poolKey: 'niche',
     prefix: 'niche-standard1-pool',
+    azurePrefix: 'azure-niche-pool',
     label: { id: 'CAD, Vektor & E-book Niche', en: 'CAD, Vector & Niche E-books' },
     instanceType: 'standard-1 · 4 GiB RAM',
+    azureInstanceType: 'ACA · 1.0 vCPU / 2 GiB',
     maxSlots: 2,
+    azureMaxReplicas: 2,
     sleepAfterSec: 45,
     warmWindowMs: 40_000,
     defaultDurationSec: 14,
@@ -95,9 +113,38 @@ export const CONTAINER_POOL_CONFIGS: Record<ContainerPoolKey, PoolConfig> = {
 export const POOL_KEYS_ORDERED: readonly ContainerPoolKey[] = ['office', 'asset', 'media', 'niche'];
 export const GUEST_AGING_BOOST_MS = 90_000; // Guest waiting >90s receives anti-starvation boost
 
+export interface EffectivePoolCapacity {
+  poolKey: ContainerPoolKey;
+  cloudflareMaxSlots: number;
+  azureMaxSlots: number;
+  totalMaxSlots: number;
+  hybridEnabled: boolean;
+}
+
+/**
+ * Computes active parallel capacity for a container pool combining Cloudflare Containers
+ * (`wrangler.toml`: 4/4/2/2) + active Azure Container Apps `maxReplicas` (`container-apps.bicep`: +4/+4/+2/+2).
+ */
+export function resolveEffectivePoolCapacity(
+  poolKey: ContainerPoolKey,
+  azureConfigured?: HybridAzurePoolMap
+): EffectivePoolCapacity {
+  const cfg = CONTAINER_POOL_CONFIGS[poolKey];
+  const hybridEnabled = Boolean(azureConfigured?.[poolKey]);
+  const azureMaxSlots = hybridEnabled ? cfg.azureMaxReplicas : 0;
+  return {
+    poolKey,
+    cloudflareMaxSlots: cfg.maxSlots,
+    azureMaxSlots,
+    totalMaxSlots: cfg.maxSlots + azureMaxSlots,
+    hybridEnabled,
+  };
+}
+
 export interface SlotLeaseRecord {
-  slotIndex: number; // 1-based
+  slotIndex: number; // 1-based (1..CF then CF+1..CF+Azure)
   poolName: string;
+  provider: ContainerSlotProvider;
   activeJobId: string | null;
   leasedAtMs: number | null;
   leaseExpiresAtMs: number | null;
@@ -114,6 +161,7 @@ export interface WaitingQueueEntry {
 }
 
 export interface PoolRuntimeState {
+  azureEnabled: boolean;
   slots: SlotLeaseRecord[];
   waiting: WaitingQueueEntry[];
   recentDurationsMs: number[]; // rolling window up to 20 completed durations
@@ -125,6 +173,7 @@ export interface AcquireSlotResult {
   poolKey: ContainerPoolKey;
   slotIndex: number | null;
   poolName: string | null;
+  provider: ContainerSlotProvider | null;
   usedWarmSlot: boolean;
   queuePosition: number | null;
   totalWaitingInPool: number;
@@ -133,7 +182,7 @@ export interface AcquireSlotResult {
 }
 
 /**
- * Resolves which of the 4 Cloudflare Container pools owns a given conversion job.
+ * Resolves which of the 4 hybrid Container pools owns a given conversion job.
  */
 export function resolvePoolKeyForJob(
   executionTier: ExecutionTier,
@@ -158,31 +207,61 @@ export function resolvePoolKeyForJob(
   return isAssetCategory ? 'asset' : 'office';
 }
 
-export function buildSlotPoolName(poolKey: ContainerPoolKey, slotIndex: number): string {
+export function buildSlotPoolName(
+  poolKey: ContainerPoolKey,
+  slotIndex: number,
+  provider: ContainerSlotProvider = 'cloudflare'
+): string {
   const cfg = CONTAINER_POOL_CONFIGS[poolKey];
+  if (provider === 'azure') {
+    const azureIdx =
+      slotIndex > cfg.maxSlots
+        ? Math.max(1, Math.min(cfg.azureMaxReplicas, Math.floor(slotIndex - cfg.maxSlots)))
+        : Math.max(1, Math.min(cfg.azureMaxReplicas, Math.floor(slotIndex)));
+    return `${cfg.azurePrefix}-${azureIdx}`;
+  }
   const clamped = Math.max(1, Math.min(cfg.maxSlots, Math.floor(slotIndex)));
   return `${cfg.prefix}-${clamped}`;
+}
+
+/**
+ * Guarantees a valid Cloudflare Container DO name strictly inside `wrangler.toml` `max_instances`
+ * even if a job originally held an Azure hybrid slot and later failed over to Cloudflare.
+ */
+export function resolveSafeCloudflarePoolName(
+  poolKey: ContainerPoolKey,
+  poolName?: string | null,
+  slotIndex?: number | null
+): string {
+  const cfg = CONTAINER_POOL_CONFIGS[poolKey];
+  if (poolName && poolName.startsWith(`${cfg.prefix}-`)) {
+    return poolName;
+  }
+  const numeric = typeof slotIndex === 'number' && Number.isFinite(slotIndex) ? Math.floor(slotIndex) : 1;
+  const wrapped = ((Math.max(1, numeric) - 1) % cfg.maxSlots) + 1;
+  return `${cfg.prefix}-${wrapped}`;
 }
 
 export class ContainerPoolCoordinator {
   private pools: Record<ContainerPoolKey, PoolRuntimeState>;
 
-  constructor() {
+  constructor(azureConfigured?: HybridAzurePoolMap) {
     this.pools = {
-      office: this.createInitialPool('office'),
-      asset: this.createInitialPool('asset'),
-      media: this.createInitialPool('media'),
-      niche: this.createInitialPool('niche'),
+      office: this.createInitialPool('office', Boolean(azureConfigured?.office)),
+      asset: this.createInitialPool('asset', Boolean(azureConfigured?.asset)),
+      media: this.createInitialPool('media', Boolean(azureConfigured?.media)),
+      niche: this.createInitialPool('niche', Boolean(azureConfigured?.niche)),
     };
   }
 
-  private createInitialPool(poolKey: ContainerPoolKey): PoolRuntimeState {
+  private createInitialPool(poolKey: ContainerPoolKey, azureEnabled: boolean): PoolRuntimeState {
     const cfg = CONTAINER_POOL_CONFIGS[poolKey];
     const slots: SlotLeaseRecord[] = [];
     for (let i = 1; i <= cfg.maxSlots; i++) {
       slots.push({
         slotIndex: i,
         poolName: `${cfg.prefix}-${i}`,
+        provider: 'cloudflare',
         activeJobId: null,
         leasedAtMs: null,
         leaseExpiresAtMs: null,
@@ -190,12 +269,69 @@ export class ContainerPoolCoordinator {
         usedWarmOnCurrentJob: false,
       });
     }
+    if (azureEnabled) {
+      for (let j = 1; j <= cfg.azureMaxReplicas; j++) {
+        slots.push({
+          slotIndex: cfg.maxSlots + j,
+          poolName: `${cfg.azurePrefix}-${j}`,
+          provider: 'azure',
+          activeJobId: null,
+          leasedAtMs: null,
+          leaseExpiresAtMs: null,
+          lastReleasedAtMs: null,
+          usedWarmOnCurrentJob: false,
+        });
+      }
+    }
     return {
+      azureEnabled,
       slots,
       waiting: [],
       recentDurationsMs: [],
       completedCount: 0,
     };
+  }
+
+  /**
+   * Dynamically reconciles active Azure Container Apps replicas (`maxReplicas` from Bicep)
+   * per pool without disturbing any currently leased slots.
+   */
+  configureHybridPools(azureConfigured?: HybridAzurePoolMap): void {
+    if (!azureConfigured) return;
+    for (const poolKey of POOL_KEYS_ORDERED) {
+      const wantAzure = Boolean(azureConfigured[poolKey]);
+      const state = this.pools[poolKey];
+      const cfg = CONTAINER_POOL_CONFIGS[poolKey];
+      state.azureEnabled = wantAzure;
+
+      if (wantAzure) {
+        for (let j = 1; j <= cfg.azureMaxReplicas; j++) {
+          const targetIdx = cfg.maxSlots + j;
+          if (!state.slots.some((s) => s.slotIndex === targetIdx)) {
+            state.slots.push({
+              slotIndex: targetIdx,
+              poolName: `${cfg.azurePrefix}-${j}`,
+              provider: 'azure',
+              activeJobId: null,
+              leasedAtMs: null,
+              leaseExpiresAtMs: null,
+              lastReleasedAtMs: null,
+              usedWarmOnCurrentJob: false,
+            });
+          }
+        }
+        state.slots.sort((a, b) => a.slotIndex - b.slotIndex);
+      } else {
+        // Keep all Cloudflare slots + any Azure slot that still holds an active lease until released
+        state.slots = state.slots.filter(
+          (s) => s.provider === 'cloudflare' || s.activeJobId !== null
+        );
+      }
+    }
+  }
+
+  getEffectiveMaxSlots(poolKey: ContainerPoolKey): number {
+    return this.pools[poolKey].slots.length;
   }
 
   /**
@@ -214,6 +350,11 @@ export class ContainerPoolCoordinator {
           slot.usedWarmOnCurrentJob = false;
           reclaimed++;
         }
+      }
+      if (!state.azureEnabled) {
+        state.slots = state.slots.filter(
+          (s) => s.provider === 'cloudflare' || s.activeJobId !== null
+        );
       }
     }
     return reclaimed;
@@ -283,13 +424,16 @@ export class ContainerPoolCoordinator {
   /**
    * Attempts to lease a container slot for `jobId` using:
    * 1. Priority ordering (SSO priority & aged guest jobs claim free slots before lower-priority queued jobs).
-   * 2. Warm-slot first selection (reuses containers still warm within `warmWindowMs` before cold-starting).
-   * 3. Safe overflow backpressure when all `maxSlots` (`4/4` or `2/2`) are busy.
+   * 2. Provider preference (`cloudflare` | `azure` | `any`) honoring 50:50 Round-Robin with automatic
+   *    cross-provider overflow when the preferred provider is saturated.
+   * 3. Warm-slot first selection (reuses containers still warm within `warmWindowMs` before cold-starting).
+   * 4. Safe overflow backpressure when all active hybrid slots (up to `8/8/4/4`) are busy.
    */
   acquireSlot(params: {
     jobId: string;
     poolKey: ContainerPoolKey;
     priorityTier: JobPriorityTier;
+    preferredProvider?: ContainerSlotProvider | 'any';
     inputBytes?: number;
     nowMs?: number;
   }): AcquireSlotResult {
@@ -309,6 +453,7 @@ export class ContainerPoolCoordinator {
         poolKey: params.poolKey,
         slotIndex: existingSlot.slotIndex,
         poolName: existingSlot.poolName,
+        provider: existingSlot.provider,
         usedWarmSlot: existingSlot.usedWarmOnCurrentJob,
         queuePosition: null,
         totalWaitingInPool: state.waiting.length,
@@ -334,12 +479,16 @@ export class ContainerPoolCoordinator {
 
     // Check if there is a free slot AND this job sits within the top `freeSlots.length` priority positions
     if (freeSlots.length > 0 && waitingIndex >= 0 && waitingIndex < freeSlots.length) {
+      const pref = params.preferredProvider && params.preferredProvider !== 'any' ? params.preferredProvider : null;
+      const preferredFree = pref ? freeSlots.filter((s) => s.provider === pref) : [];
+      const candidatePool = preferredFree.length > 0 ? preferredFree : freeSlots;
+
       // Pick warm idle slot first (most recently released within warmWindowMs), otherwise lowest-index cold slot
-      const warmCandidates = freeSlots
+      const warmCandidates = candidatePool
         .filter((s) => s.lastReleasedAtMs !== null && nowMs - s.lastReleasedAtMs < cfg.warmWindowMs)
         .sort((a, b) => (b.lastReleasedAtMs ?? 0) - (a.lastReleasedAtMs ?? 0));
 
-      const chosen = warmCandidates[0] ?? freeSlots.sort((a, b) => a.slotIndex - b.slotIndex)[0];
+      const chosen = warmCandidates[0] ?? [...candidatePool].sort((a, b) => a.slotIndex - b.slotIndex)[0];
       const usedWarmSlot = warmCandidates.length > 0;
 
       chosen.activeJobId = params.jobId;
@@ -354,6 +503,7 @@ export class ContainerPoolCoordinator {
         poolKey: params.poolKey,
         slotIndex: chosen.slotIndex,
         poolName: chosen.poolName,
+        provider: chosen.provider,
         usedWarmSlot,
         queuePosition: null,
         totalWaitingInPool: state.waiting.length,
@@ -362,7 +512,7 @@ export class ContainerPoolCoordinator {
       };
     }
 
-    // Pool is full (4/4 or 2/2) or higher-priority jobs are ahead: keep queued safely!
+    // Pool is full (up to 8/8 or 4/4 when hybrid active, or 4/4 / 2/2 CF-only): keep queued safely!
     const pos = Math.max(1, waitingIndex + 1);
     const etaSeconds = this.estimateWaitSeconds(params.poolKey, pos, nowMs);
     const retryDelaySeconds = Math.max(3, Math.min(12, Math.ceil(etaSeconds / 3)));
@@ -372,6 +522,7 @@ export class ContainerPoolCoordinator {
       poolKey: params.poolKey,
       slotIndex: null,
       poolName: null,
+      provider: null,
       usedWarmSlot: false,
       queuePosition: pos,
       totalWaitingInPool: state.waiting.length,
@@ -423,7 +574,11 @@ export class ContainerPoolCoordinator {
         slot.leaseExpiresAtMs = null;
         slot.lastReleasedAtMs = nowMs;
         slot.usedWarmOnCurrentJob = false;
-        return { released: true, poolKey: key, slotIndex: slot.slotIndex };
+        const releasedIndex = slot.slotIndex;
+        if (!state.azureEnabled && slot.provider === 'azure') {
+          state.slots = state.slots.filter((s) => s.slotIndex !== releasedIndex);
+        }
+        return { released: true, poolKey: key, slotIndex: releasedIndex };
       }
     }
 
@@ -432,11 +587,11 @@ export class ContainerPoolCoordinator {
 
   /**
    * Computes realistic dynamic ETA (seconds) for a job at 1-based `queuePosition`.
-   * Accounts for remaining time on currently running slots + batch waves across `maxSlots`.
+   * Accounts for remaining time on currently running slots + batch waves across effective `maxSlots`.
    */
   estimateWaitSeconds(poolKey: ContainerPoolKey, queuePosition: number, nowMs = Date.now()): number {
-    const cfg = CONTAINER_POOL_CONFIGS[poolKey];
     const state = this.pools[poolKey];
+    const effectiveMaxSlots = Math.max(1, state.slots.length);
     const avgSec = this.getAverageDurationSec(poolKey);
 
     const remainingActiveSecs = state.slots
@@ -447,13 +602,13 @@ export class ContainerPoolCoordinator {
       })
       .sort((a, b) => a - b);
 
-    if (remainingActiveSecs.length < cfg.maxSlots) {
+    if (remainingActiveSecs.length < effectiveMaxSlots) {
       // At least one slot is free right now; wait is just queue dispatch latency (~2s) + own conversion time
       return Math.max(2, Math.round(avgSec * 0.5));
     }
 
-    const waveIndex = Math.floor((queuePosition - 1) / cfg.maxSlots);
-    const slotInWave = (queuePosition - 1) % cfg.maxSlots;
+    const waveIndex = Math.floor((queuePosition - 1) / effectiveMaxSlots);
+    const slotInWave = (queuePosition - 1) % effectiveMaxSlots;
     const baseRemaining = remainingActiveSecs[slotInWave] ?? avgSec;
     return Math.max(2, Math.round(baseRemaining + waveIndex * avgSec));
   }
@@ -469,6 +624,7 @@ export class ContainerPoolCoordinator {
     for (const key of keys) {
       const cfg = CONTAINER_POOL_CONFIGS[key];
       const state = this.pools[key];
+      const effectiveMaxSlots = state.slots.length;
       this.sortWaitingQueue(key, nowMs);
 
       const busySlots = state.slots.filter((s) => s.activeJobId !== null).length;
@@ -492,7 +648,7 @@ export class ContainerPoolCoordinator {
           usedWarmSlot: activeSlot.usedWarmOnCurrentJob,
           etaSeconds: Math.max(1, avgSec - elapsedSec),
           busySlots,
-          maxSlots: cfg.maxSlots,
+          maxSlots: effectiveMaxSlots,
           warmIdleSlots,
           updatedAt: new Date(nowMs).toISOString(),
         };
@@ -514,7 +670,7 @@ export class ContainerPoolCoordinator {
           usedWarmSlot: false,
           etaSeconds: this.estimateWaitSeconds(key, pos, nowMs),
           busySlots,
-          maxSlots: cfg.maxSlots,
+          maxSlots: effectiveMaxSlots,
           warmIdleSlots,
           updatedAt: new Date(nowMs).toISOString(),
         };
@@ -535,18 +691,23 @@ export class ContainerPoolCoordinator {
     this.sortWaitingQueue(poolKey, nowMs);
 
     let busySlots = 0;
+    let cloudflareBusySlots = 0;
+    let azureBusySlots = 0;
     let warmIdleSlots = 0;
     let coldIdleSlots = 0;
 
     const slots: ContainerSlotSnapshot[] = state.slots.map((slot) => {
       if (slot.activeJobId) {
         busySlots++;
+        if (slot.provider === 'azure') azureBusySlots++;
+        else cloudflareBusySlots++;
         const leaseRemainingSec = slot.leaseExpiresAtMs
           ? Math.max(0, Math.ceil((slot.leaseExpiresAtMs - nowMs) / 1000))
           : 0;
         return {
           slotIndex: slot.slotIndex,
           poolName: slot.poolName,
+          provider: slot.provider,
           state: 'busy',
           warmRemainingSec: 0,
           leaseRemainingSec,
@@ -561,6 +722,7 @@ export class ContainerPoolCoordinator {
         return {
           slotIndex: slot.slotIndex,
           poolName: slot.poolName,
+          provider: slot.provider,
           state: 'idle_warm',
           warmRemainingSec: Math.max(1, Math.ceil((cfg.warmWindowMs - warmElapsed) / 1000)),
           leaseRemainingSec: 0,
@@ -572,6 +734,7 @@ export class ContainerPoolCoordinator {
       return {
         slotIndex: slot.slotIndex,
         poolName: slot.poolName,
+        provider: slot.provider,
         state: 'idle_cold',
         warmRemainingSec: 0,
         leaseRemainingSec: 0,
@@ -580,20 +743,28 @@ export class ContainerPoolCoordinator {
     });
 
     const ssoWaitingCount = state.waiting.filter((w) => w.priorityTier === 'sso_priority').length;
+    const cloudflareMaxSlots = state.slots.filter((s) => s.provider === 'cloudflare').length;
+    const azureMaxSlots = state.slots.filter((s) => s.provider === 'azure').length;
+    const effectiveMaxSlots = state.slots.length;
 
     return {
       poolKey,
       label: cfg.label,
       instanceType: cfg.instanceType,
       sleepAfterSec: cfg.sleepAfterSec,
-      maxSlots: cfg.maxSlots,
+      maxSlots: effectiveMaxSlots,
+      cloudflareMaxSlots,
+      azureMaxSlots,
+      hybridEnabled: azureMaxSlots > 0,
       busySlots,
+      cloudflareBusySlots,
+      azureBusySlots,
       warmIdleSlots,
       coldIdleSlots,
       waitingCount: state.waiting.length,
       ssoWaitingCount,
       avgDurationSec: this.getAverageDurationSec(poolKey),
-      isFull: busySlots >= cfg.maxSlots,
+      isFull: busySlots >= effectiveMaxSlots,
       slots,
     };
   }

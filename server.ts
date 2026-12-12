@@ -157,8 +157,10 @@ function getDevConfiguredAzurePools(): Record<ContainerPoolKey, boolean> {
 }
 
 function pumpDevPool(poolKey: ContainerPoolKey) {
+  devPoolCoordinator.configureHybridPools(getDevConfiguredAzurePools());
   const cfg = CONTAINER_POOL_CONFIGS[poolKey];
-  // Collect all queued jobs belonging to this pool and try to acquire up to maxSlots concurrently
+  const effectiveMax = devPoolCoordinator.getEffectiveMaxSlots(poolKey);
+  // Collect all queued jobs belonging to this pool and try to acquire up to effectiveMax concurrently
   const queuedCandidates = jobsStore.filter(
     (j) => j.status === 'queued' && (j.poolKey || resolvePoolKeyForJob(j.executionTier, j.sourceFormat)) === poolKey
   );
@@ -172,7 +174,7 @@ function pumpDevPool(poolKey: ContainerPoolKey) {
       inputBytes: job.inputBytes,
     });
     if (!lease.acquired || !lease.slotIndex || !lease.poolName) {
-      job.notes = `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${cfg.label.id} penuh ${cfg.maxSlots}/${cfg.maxSlots}) · Estimasi ~${lease.etaSeconds} dtk`;
+      job.notes = `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${cfg.label.id} penuh ${effectiveMax}/${effectiveMax}) · Estimasi ~${lease.etaSeconds} dtk`;
       job.updatedAt = new Date().toISOString();
       continue;
     }
@@ -528,6 +530,8 @@ interface LocalShareStoreEntry {
   revokeHash: string;
   downloadsCount: number;
   retentionSeconds: number;
+  timerOrigin: 'server_job' | 'share_upload';
+  fileLandedAt: string;
   createdAt: string;
   expiresAt: string;
   bytes: Buffer;
@@ -566,6 +570,7 @@ function formatShareResponse(
   });
   return {
     token: entry.token,
+    jobId: entry.jobId,
     fileName: entry.fileName,
     sourceFormat: entry.sourceFormat,
     targetFormat: entry.targetFormat,
@@ -580,6 +585,8 @@ function formatShareResponse(
     cdnDomain,
     downloadsCount: entry.downloadsCount,
     retentionSeconds: entry.retentionSeconds,
+    timerOrigin: entry.timerOrigin,
+    fileLandedAt: entry.fileLandedAt,
     createdAt: entry.createdAt,
     expiresAt: entry.expiresAt,
     ...(includeRevokeToken ? { revokeToken: includeRevokeToken } : {}),
@@ -1225,6 +1232,7 @@ async function startServer() {
       }
     }
 
+    devPoolCoordinator.configureHybridPools(getDevConfiguredAzurePools());
     const snapshot = devPoolCoordinator.buildStatusResponse({
       authorizedJobIds,
       priorityByJobId,
@@ -2527,6 +2535,8 @@ async function startServer() {
         revokeHash: sha256HexNode(revokeToken),
         downloadsCount: 0,
         retentionSeconds: shareRetention.retentionSeconds,
+        timerOrigin: 'share_upload',
+        fileLandedAt: createdAt,
         createdAt,
         expiresAt,
         bytes: rawBuf,
@@ -2558,8 +2568,19 @@ async function startServer() {
       res.status(403).json({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' });
       return;
     }
+    const jobShareRetention = resolveDynamicRetentionPolicy({
+      sourceFormat: job.sourceFormat,
+      targetFormat: job.targetFormat,
+      fileName: job.inputFileName,
+      sizeBytes: Math.max(job.inputBytes || 0, job.outputBytes || 0),
+      maxOverrideSeconds: TEMP_RETENTION_SECONDS,
+    });
+    const effectiveRetentionSeconds = job.retentionSeconds || jobShareRetention.retentionSeconds;
+    const retentionHoursLabel = formatRetentionDurationLabel(effectiveRetentionSeconds, 'id');
     if (!job.r2OutputKey || (job.expiresAt && isShareExpired(job.expiresAt))) {
-      res.status(404).json({ error: 'Berkas hasil konversi sudah tidak tersedia atau telah melewati retensi 3 jam.' });
+      res.status(404).json({
+        error: `Berkas hasil konversi sudah tidak tersedia atau telah melewati masa retensi ${retentionHoursLabel}.`,
+      });
       return;
     }
 
@@ -2573,15 +2594,17 @@ async function startServer() {
     const mimeType = spec?.mimeType || 'application/octet-stream';
     const now = new Date();
     const createdAt = now.toISOString();
-    const jobShareRetention = resolveDynamicRetentionPolicy({
-      sourceFormat: job.sourceFormat,
-      targetFormat: job.targetFormat,
-      fileName: job.inputFileName,
-      sizeBytes: Math.max(job.inputBytes || 0, job.outputBytes || 0),
-      maxOverrideSeconds: TEMP_RETENTION_SECONDS,
-    });
-    const effectiveRetentionSeconds = job.retentionSeconds || jobShareRetention.retentionSeconds;
-    const expiresAt = job.expiresAt || new Date(now.getTime() + effectiveRetentionSeconds * 1000).toISOString();
+    const jobLandedMs = Date.parse(job.createdAt);
+    const fallbackExpires = new Date(
+      (Number.isFinite(jobLandedMs) ? jobLandedMs : now.getTime()) + effectiveRetentionSeconds * 1000
+    ).toISOString();
+    const expiresAt = job.expiresAt || fallbackExpires;
+    if (isShareExpired(expiresAt, now.getTime())) {
+      res.status(404).json({
+        error: `Masa simpan berkas di server (${retentionHoursLabel}) sudah berakhir.`,
+      });
+      return;
+    }
     const sampleBytes = Buffer.from(
       `VZ Convert Preview Artifact\nJob ID: ${job.id}\nFile: ${safeFileName}\nR2 Key: ${job.r2OutputKey}\n`,
       'utf8'
@@ -2601,6 +2624,8 @@ async function startServer() {
       revokeHash: sha256HexNode(revokeToken),
       downloadsCount: 0,
       retentionSeconds: effectiveRetentionSeconds,
+      timerOrigin: 'server_job',
+      fileLandedAt: job.createdAt,
       createdAt,
       expiresAt,
       bytes: sampleBytes,
@@ -2614,16 +2639,18 @@ async function startServer() {
     const token = req.params.token;
     if (!isValidShareToken(token)) {
       res.status(404).json({
-        error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.',
+        error: 'Tautan berbagi telah kedaluwarsa (melewati masa retensi 1–3 jam) atau berkas sudah dihapus.',
         expired: true,
       });
       return;
     }
     const entry = shareStore.get(token);
-    if (!entry || isShareExpired(entry.expiresAt)) {
+    const linkedJob = entry?.jobId ? jobsStore.find((j) => j.id === entry.jobId) : null;
+    const linkedJobPurged = Boolean(entry?.jobId && linkedJob && !linkedJob.r2OutputKey);
+    if (!entry || linkedJobPurged || isShareExpired(entry.expiresAt)) {
       shareStore.delete(token);
       res.status(404).json({
-        error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.',
+        error: 'Tautan berbagi telah kedaluwarsa (melewati masa retensi 1–3 jam) atau berkas sudah dihapus.',
         expired: true,
       });
       return;
@@ -2635,10 +2662,12 @@ async function startServer() {
     purgeExpiredShares();
     const token = req.params.token;
     const entry = isValidShareToken(token) ? shareStore.get(token) : undefined;
-    if (!entry || isShareExpired(entry.expiresAt)) {
+    const linkedJob = entry?.jobId ? jobsStore.find((j) => j.id === entry.jobId) : null;
+    const linkedJobPurged = Boolean(entry?.jobId && linkedJob && !linkedJob.r2OutputKey);
+    if (!entry || linkedJobPurged || isShareExpired(entry.expiresAt)) {
       shareStore.delete(token);
       res.status(404).json({
-        error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.',
+        error: 'Tautan berbagi telah kedaluwarsa (melewati masa retensi 1–3 jam) atau berkas sudah dihapus.',
         expired: true,
       });
       return;

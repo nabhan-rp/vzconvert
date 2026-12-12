@@ -2330,7 +2330,7 @@ export default function App() {
   const handleShareQueueItem = useCallback(
     async (id: string) => {
       const targetItem = queue.find((q) => q.id === id);
-      if (!targetItem?.result?.blob) return;
+      if (!targetItem) return;
 
       if (targetItem.shareLink && !isShareExpired(targetItem.shareLink.expiresAt)) {
         setShareModalError(null);
@@ -2340,48 +2340,88 @@ export default function App() {
         return;
       }
 
+      const canLinkExistingServerJob = Boolean(
+        targetItem.remoteJobId &&
+          !targetItem.purgedFromServer &&
+          (!targetItem.serverExpiresAt || !isShareExpired(targetItem.serverExpiresAt))
+      );
+
+      if (!canLinkExistingServerJob && !targetItem.result?.blob) return;
+
       setShareModalOpen(true);
       setShareModalLoading(true);
       setShareModalError(null);
       setShareModalRecord(null);
-      setQueue((prev) =>
-        prev.map((q) => (q.id === id ? { ...q, lifecyclePhase: 'uploading_cdn', error: undefined } : q))
-      );
+
+      if (!canLinkExistingServerJob) {
+        setQueue((prev) =>
+          prev.map((q) => (q.id === id ? { ...q, lifecyclePhase: 'uploading_cdn', error: undefined } : q))
+        );
+      }
 
       try {
-        const res = await fetch('/api/v1/shares', {
-          method: 'POST',
-          headers: {
-            'Content-Type': targetItem.result.outputMime || 'application/octet-stream',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-VZ-File-Name': encodeURIComponent(targetItem.result.outputFileName),
-            'X-VZ-Source-Format': targetItem.sourceExt,
-            'X-VZ-Target-Format': targetItem.targetExt,
-            ...(targetItem.result.sha256 ? { 'X-VZ-SHA256': targetItem.result.sha256 } : {}),
-            ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
-          },
-          body: targetItem.result.blob,
-        });
+        const res = canLinkExistingServerJob
+          ? await fetch(`/api/v1/shares/from-job/${encodeURIComponent(targetItem.remoteJobId!)}`, {
+              method: 'POST',
+              headers: {
+                'X-Requested-With': 'XMLHttpRequest',
+                ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+              },
+            })
+          : await fetch('/api/v1/shares', {
+              method: 'POST',
+              headers: {
+                'Content-Type': targetItem.result!.outputMime || 'application/octet-stream',
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-VZ-File-Name': encodeURIComponent(targetItem.result!.outputFileName),
+                'X-VZ-Source-Format': targetItem.sourceExt,
+                'X-VZ-Target-Format': targetItem.targetExt,
+                ...(targetItem.result!.sha256 ? { 'X-VZ-SHA256': targetItem.result!.sha256 } : {}),
+                ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+              },
+              body: targetItem.result!.blob,
+            });
+
         const data = (await res.json().catch(() => ({}))) as {
           share?: ShareLinkRecord;
           error?: string;
         };
         if (!res.ok || !data.share) {
-          throw new Error(data.error || 'Gagal mengunggah berkas ke CDN untuk tautan berbagi.');
+          throw new Error(
+            data.error ||
+              (canLinkExistingServerJob
+                ? 'Berkas hasil konversi di server sudah melewati masa simpan dan tidak dapat dibagikan.'
+                : 'Gagal mengunggah berkas ke CDN untuk tautan berbagi.')
+          );
         }
         setShareModalRecord(data.share);
         setQueue((prev) =>
           prev.map((q) =>
-            q.id === id ? { ...q, lifecyclePhase: 'completed', shareLink: data.share, error: undefined } : q
+            q.id === id
+              ? {
+                  ...q,
+                  lifecyclePhase: 'completed',
+                  shareLink: data.share,
+                  serverExpiresAt: data.share!.expiresAt,
+                  serverRetentionSeconds: data.share!.retentionSeconds,
+                  error: undefined,
+                }
+              : q
           )
         );
       } catch (err) {
         const errMsg =
-          err instanceof Error ? err.message : 'Gagal mengunggah berkas ke CDN untuk tautan berbagi.';
+          err instanceof Error
+            ? err.message
+            : canLinkExistingServerJob
+              ? 'Gagal mengaktifkan tautan berbagi dari berkas server.'
+              : 'Gagal mengunggah berkas ke CDN untuk tautan berbagi.';
         setShareModalError(errMsg);
-        setQueue((prev) =>
-          prev.map((q) => (q.id === id ? { ...q, lifecyclePhase: 'cdn_failed', error: errMsg } : q))
-        );
+        if (!canLinkExistingServerJob) {
+          setQueue((prev) =>
+            prev.map((q) => (q.id === id ? { ...q, lifecyclePhase: 'cdn_failed', error: errMsg } : q))
+          );
+        }
       } finally {
         setShareModalLoading(false);
       }

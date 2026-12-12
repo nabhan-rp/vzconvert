@@ -110,16 +110,19 @@ export function isShareExpired(expiresAtIso: string | null | undefined, nowMs = 
   return nowMs >= parsed;
 }
 
+export const EXPIRING_SOON_THRESHOLD_SECONDS = 15 * 60; // 15 minutes
+
 export function formatRemainingCountdown(
   expiresAtIso: string,
   lang: 'id' | 'en',
   nowMs = Date.now()
-): { expired: boolean; text: string; remainingSec: number } {
+): { expired: boolean; text: string; compactText: string; remainingSec: number } {
   const targetMs = Date.parse(expiresAtIso);
   if (!Number.isFinite(targetMs) || nowMs >= targetMs) {
     return {
       expired: true,
       text: lang === 'id' ? 'Kedaluwarsa (404)' : 'Expired (404)',
+      compactText: lang === 'id' ? 'Habis' : 'Expired',
       remainingSec: 0,
     };
   }
@@ -132,7 +135,194 @@ export function formatRemainingCountdown(
     lang === 'id'
       ? `${h}j ${pad(m)}m ${pad(s)}d`
       : `${h}h ${pad(m)}m ${pad(s)}s`;
-  return { expired: false, text, remainingSec };
+  const compactText =
+    h > 0
+      ? lang === 'id'
+        ? `${h}j ${pad(m)}m`
+        : `${h}h ${pad(m)}m`
+      : m > 0
+        ? lang === 'id'
+          ? `${m}m`
+          : `${m}m`
+        : lang === 'id'
+          ? `< 1m`
+          : `< 1m`;
+  return { expired: false, text, compactText, remainingSec };
+}
+
+/**
+ * Formats an ISO timestamp as an unambiguous local clock label with timezone (e.g. "22.00 WIB" or "10:00 PM").
+ * If the date differs from `nowMs` in the same timezone, includes a concise day indicator ("Besok" / date).
+ */
+export function formatExactClockTime(
+  iso: string | null | undefined,
+  lang: 'id' | 'en',
+  options?: { nowMs?: number; timeZone?: string; includeTimeZone?: boolean }
+): string {
+  if (!iso) return '—';
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) return '—';
+  const date = new Date(parsedMs);
+  const nowDate = new Date(options?.nowMs ?? Date.now());
+  const locale = lang === 'id' ? 'id-ID' : 'en-US';
+  const tz = options?.timeZone;
+  const includeTz = options?.includeTimeZone !== false;
+
+  try {
+    const timeFmt = new Intl.DateTimeFormat(locale, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: lang === 'en',
+      ...(includeTz ? { timeZoneName: 'short' } : {}),
+      ...(tz ? { timeZone: tz } : {}),
+    });
+    const dayFmt = new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      ...(tz ? { timeZone: tz } : {}),
+    });
+    const timeLabel = timeFmt.format(date);
+    const sameCalendarDay = dayFmt.format(date) === dayFmt.format(nowDate);
+    if (sameCalendarDay) {
+      return timeLabel;
+    }
+    const tomorrowDate = new Date(nowDate.getTime() + 86_400_000);
+    if (dayFmt.format(date) === dayFmt.format(tomorrowDate)) {
+      return lang === 'id' ? `Besok ${timeLabel}` : `Tomorrow ${timeLabel}`;
+    }
+    const shortDate = new Intl.DateTimeFormat(locale, {
+      day: 'numeric',
+      month: 'short',
+      ...(tz ? { timeZone: tz } : {}),
+    }).format(date);
+    return `${shortDate}, ${timeLabel}`;
+  } catch {
+    return date.toISOString().slice(11, 16) + ' UTC';
+  }
+}
+
+export interface ShareRetentionViewModel {
+  expired: boolean;
+  expiringSoon: boolean;
+  urgencyTone: 'nominal' | 'warning' | 'expired';
+  remainingSec: number;
+  policyRetentionSeconds: number;
+  policyDurationLabel: string;
+  countdownText: string;
+  compactRemainingText: string;
+  expiresClockLabel: string;
+  landedClockLabel: string | null;
+  remainingPct: number;
+  timerOrigin: 'server_job' | 'share_upload';
+  originSummary: string;
+}
+
+/**
+ * Single source of truth for retention countdown, exact expiration clock, proportional progress bar,
+ * and honest timer origin copy (cloud server job vs fresh browser-local share upload).
+ */
+export function computeShareRetentionState(params: {
+  expiresAt: string;
+  retentionSeconds: number;
+  fileLandedAt?: string | null;
+  createdAt?: string | null;
+  timerOrigin?: 'server_job' | 'share_upload' | null;
+  lang: 'id' | 'en';
+  nowMs?: number;
+  timeZone?: string;
+}): ShareRetentionViewModel {
+  const nowMs = params.nowMs ?? Date.now();
+  const policySec = Math.max(300, Math.round(Number(params.retentionSeconds || DEFAULT_SHARE_TTL_SECONDS)));
+  const countdown = formatRemainingCountdown(params.expiresAt, params.lang, nowMs);
+  const expiringSoon = !countdown.expired && countdown.remainingSec < EXPIRING_SOON_THRESHOLD_SECONDS;
+  const urgencyTone: 'nominal' | 'warning' | 'expired' = countdown.expired
+    ? 'expired'
+    : expiringSoon
+      ? 'warning'
+      : 'nominal';
+
+  const policyHours = Math.max(1, Math.round(policySec / 3600));
+  const policyDurationLabel =
+    policySec < 3600
+      ? params.lang === 'id'
+        ? `${Math.max(1, Math.round(policySec / 60))} menit`
+        : `${Math.max(1, Math.round(policySec / 60))} min`
+      : params.lang === 'id'
+        ? `${policyHours} jam`
+        : policyHours === 1
+          ? '1 hour'
+          : `${policyHours} hours`;
+
+  const expiresClockLabel = formatExactClockTime(params.expiresAt, params.lang, {
+    nowMs,
+    timeZone: params.timeZone,
+    includeTimeZone: true,
+  });
+
+  const landedIso = params.fileLandedAt || params.createdAt || null;
+  const landedClockLabel = landedIso
+    ? formatExactClockTime(landedIso, params.lang, {
+        nowMs,
+        timeZone: params.timeZone,
+        includeTimeZone: true,
+      })
+    : null;
+
+  // Infer timer origin when omitted: if expiresAt - createdAt is noticeably shorter than policySec (>90s),
+  // it inherited an earlier server job's retention clock.
+  let timerOrigin: 'server_job' | 'share_upload' = params.timerOrigin || 'share_upload';
+  if (!params.timerOrigin && params.createdAt) {
+    const createdMs = Date.parse(params.createdAt);
+    const expMs = Date.parse(params.expiresAt);
+    if (Number.isFinite(createdMs) && Number.isFinite(expMs)) {
+      const spanSec = (expMs - createdMs) / 1000;
+      if (spanSec < policySec - 90) {
+        timerOrigin = 'server_job';
+      }
+    }
+  }
+
+  const remainingPct = countdown.expired
+    ? 0
+    : Math.max(1, Math.min(100, Math.round((countdown.remainingSec / policySec) * 100)));
+
+  let originSummary: string;
+  if (timerOrigin === 'server_job') {
+    originSummary =
+      params.lang === 'id'
+        ? landedClockLabel
+          ? `Mengikuti masa simpan berkas di server sejak pukul ${landedClockLabel} (kebijakan ${policyDurationLabel} · tanpa unggah ulang).`
+          : `Mengikuti sisa masa simpan asli berkas di server (kebijakan ${policyDurationLabel} · tanpa unggah ulang).`
+        : landedClockLabel
+          ? `Inherits original server retention since ${landedClockLabel} (${policyDurationLabel} policy · no re-upload).`
+          : `Inherits original server retention (${policyDurationLabel} policy · no re-upload).`;
+  } else {
+    originSummary =
+      params.lang === 'id'
+        ? landedClockLabel
+          ? `Baru diunggah ke server saat tautan diaktifkan pada pukul ${landedClockLabel} (retensi penuh ${policyDurationLabel}).`
+          : `Baru diunggah ke server saat tautan diaktifkan (retensi penuh ${policyDurationLabel}).`
+        : landedClockLabel
+          ? `Uploaded to server when sharing was activated at ${landedClockLabel} (full ${policyDurationLabel} retention).`
+          : `Uploaded to server when sharing was activated (full ${policyDurationLabel} retention).`;
+  }
+
+  return {
+    expired: countdown.expired,
+    expiringSoon,
+    urgencyTone,
+    remainingSec: countdown.remainingSec,
+    policyRetentionSeconds: policySec,
+    policyDurationLabel,
+    countdownText: countdown.text,
+    compactRemainingText: countdown.compactText,
+    expiresClockLabel,
+    landedClockLabel,
+    remainingPct,
+    timerOrigin,
+    originSummary,
+  };
 }
 
 export function generateUrlSafeShareToken(byteLength = 16): string {

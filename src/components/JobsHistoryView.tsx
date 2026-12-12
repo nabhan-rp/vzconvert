@@ -17,7 +17,10 @@ import { COPY } from '../data/i18n';
 import type { Language, QueueStatusResponse, ServerConversionJob } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
 import { formatEtaLabel } from '../utils/containerPoolScheduler';
-import { formatRemainingCountdown, isShareExpired } from '../utils/shareLinkConfig';
+import {
+  computeShareRetentionState,
+  isShareExpired,
+} from '../utils/shareLinkConfig';
 import { inferJobRetentionPolicy } from '../utils/retentionPolicy';
 import { CloudPoolCapacityPanel } from './CloudPoolCapacityPanel';
 
@@ -274,7 +277,17 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                   const isLocalOnly = job.executionTier === 'browser_edge' && !job.r2OutputKey && !job.r2InputKey;
                   const expired = job.expiresAt ? isShareExpired(job.expiresAt, nowMs) : false;
                   const hasActiveServerFile = !isLocalOnly && !expired && Boolean(job.r2OutputKey);
-                  const countdown = job.expiresAt ? formatRemainingCountdown(job.expiresAt, lang, nowMs) : null;
+                  const retentionState = job.expiresAt
+                    ? computeShareRetentionState({
+                        expiresAt: job.expiresAt,
+                        retentionSeconds: retention.retentionSeconds,
+                        fileLandedAt: job.createdAt,
+                        createdAt: job.createdAt,
+                        timerOrigin: 'server_job',
+                        lang,
+                        nowMs,
+                      })
+                    : null;
                   const isConfirming = confirmPurgeId === job.id;
                   const isPurging = purgingId === job.id;
 
@@ -317,16 +330,36 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                             {lang === 'id' ? 'Terhapus dari server' : 'Purged from server'}
                           </span>
                         ) : (
-                          <div className="space-y-0.5">
+                          <div className="space-y-0.5" data-testid={`job-retention-${job.id}`}>
                             <div className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                              <Clock className="w-3 h-3 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                              <Clock
+                                className={`w-3 h-3 shrink-0 ${
+                                  retentionState?.expiringSoon
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-[#2563EB] dark:text-blue-400'
+                                }`}
+                              />
                               <span>
-                                {lang === 'id' ? `Auto-hapus ${retention.shortLabelId}` : `Auto-delete ${retention.shortLabelEn}`}
+                                {lang === 'id'
+                                  ? `Retensi ${retention.shortLabelId}`
+                                  : `${retention.shortLabelEn} retention`}
                               </span>
                             </div>
-                            {countdown && !countdown.expired ? (
-                              <div className="font-mono tabular-nums text-[10px] text-slate-500 dark:text-slate-400">
-                                {lang === 'id' ? 'Sisa' : 'Left'} {countdown.text}
+                            {retentionState && !retentionState.expired ? (
+                              <div
+                                className={`font-mono tabular-nums text-[10px] ${
+                                  retentionState.expiringSoon
+                                    ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {lang === 'id' ? 'Sisa' : 'Left'} {retentionState.compactRemainingText} ·{' '}
+                                {lang === 'id' ? 'Habis' : 'Until'} {retentionState.expiresClockLabel}
+                              </div>
+                            ) : null}
+                            {retentionState?.expiringSoon ? (
+                              <div className="text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                                {lang === 'id' ? 'Segera terhapus (< 15 mnt)' : 'Expiring soon (< 15 min)'}
                               </div>
                             ) : null}
                           </div>
@@ -409,9 +442,13 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                               onClick={() => onShareJob(job.id)}
                               aria-label={`Bagikan tautan ${job.id}`}
                               title={
-                                lang === 'id'
-                                  ? `Bagikan tautan sementara (${retention.shortLabelId})`
-                                  : `Share temporary link (${retention.shortLabelEn})`
+                                retentionState && !retentionState.expired
+                                  ? lang === 'id'
+                                    ? `Bagikan tautan · Sisa ${retentionState.compactRemainingText} · Habis ${retentionState.expiresClockLabel}`
+                                    : `Share link · ${retentionState.compactRemainingText} left · Until ${retentionState.expiresClockLabel}`
+                                  : lang === 'id'
+                                    ? `Bagikan tautan sementara (${retention.shortLabelId})`
+                                    : `Share temporary link (${retention.shortLabelEn})`
                               }
                               className="p-1.5 rounded-md border border-slate-200 dark:border-[#2A303E] text-slate-500 dark:text-slate-300 hover:text-[#2563EB] hover:border-blue-300 dark:hover:text-blue-400 cursor-pointer"
                             >

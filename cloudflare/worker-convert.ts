@@ -21,6 +21,7 @@ import {
 import { APP_VERSION } from '../src/data/i18n';
 import type {
   ContainerPoolKey,
+  ContainerSlotProvider,
   ConversionOptions,
   EcosystemSourceApp,
   FfmpegEngineTarget,
@@ -40,6 +41,7 @@ import {
 import {
   ContainerPoolCoordinator,
   resolvePoolKeyForJob,
+  resolveSafeCloudflarePoolName,
   type AcquireSlotResult,
 } from '../src/utils/containerPoolScheduler';
 import {
@@ -774,8 +776,24 @@ function mapDbRowToShareRecord(
     token,
     r2Key,
   });
+  const jobId = row.job_id ? String(row.job_id) : null;
+  const createdAt = String(row.created_at);
+  const shareExpiresAt = String(row.expires_at);
+  const jobExpiresAt = row.job_expires_at ? String(row.job_expires_at) : null;
+  const effectiveExpiresAt =
+    jobExpiresAt && Number.isFinite(Date.parse(jobExpiresAt)) && Date.parse(jobExpiresAt) < Date.parse(shareExpiresAt)
+      ? jobExpiresAt
+      : shareExpiresAt;
+  const fileLandedAt = row.file_landed_at
+    ? String(row.file_landed_at)
+    : row.job_created_at
+      ? String(row.job_created_at)
+      : createdAt;
+  const timerOrigin = jobId ? 'server_job' : 'share_upload';
+
   return {
     token,
+    jobId,
     fileName: String(row.file_name),
     sourceFormat: row.source_format ? String(row.source_format) : null,
     targetFormat: row.target_format ? String(row.target_format) : null,
@@ -790,8 +808,10 @@ function mapDbRowToShareRecord(
     cdnDomain,
     downloadsCount: Number(row.downloads_count || 0),
     retentionSeconds: Number(row.retention_seconds || DEFAULT_SHARE_TTL_SECONDS),
-    createdAt: String(row.created_at),
-    expiresAt: String(row.expires_at),
+    timerOrigin,
+    fileLandedAt,
+    createdAt,
+    expiresAt: effectiveExpiresAt,
     ...(includeRevokeToken ? { revokeToken: includeRevokeToken } : {}),
   };
 }
@@ -802,13 +822,25 @@ async function resolveActiveShareRow(
 ): Promise<Record<string, unknown> | null> {
   if (!isValidShareToken(token)) return null;
   await ensureD1Schema(env.CONVERT_DB);
-  const row = await env.CONVERT_DB.prepare('SELECT * FROM shared_files WHERE token = ?')
+  const row = await env.CONVERT_DB.prepare(
+    `SELECT s.*, j.created_at AS job_created_at, j.expires_at AS job_expires_at, j.r2_output_key AS job_r2_output_key
+     FROM shared_files s
+     LEFT JOIN conversion_jobs j ON j.id = s.job_id
+     WHERE s.token = ?`
+  )
     .bind(token)
     .first();
   if (!row) return null;
 
   const r2Key = String(row.r2_key || '');
-  const expired = isShareExpired(String(row.expires_at || ''));
+  const shareExpiresAt = String(row.expires_at || '');
+  const jobExpiresAt = row.job_expires_at ? String(row.job_expires_at) : null;
+  const effectiveExpiresAt =
+    jobExpiresAt && Number.isFinite(Date.parse(jobExpiresAt)) && Date.parse(jobExpiresAt) < Date.parse(shareExpiresAt)
+      ? jobExpiresAt
+      : shareExpiresAt;
+  const linkedJobPurged = Boolean(row.job_id && row.job_created_at && !row.job_r2_output_key);
+  const expired = linkedJobPurged || isShareExpired(effectiveExpiresAt);
   let fileMissing = false;
   if (!expired && env.CONVERT_TEMP_R2) {
     if (env.CONVERT_TEMP_R2.head) {
@@ -1379,6 +1411,9 @@ export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
 
   async fetch(request: Request): Promise<Response> {
     const reqUrl = new URL(request.url);
+    if (reqUrl.pathname.startsWith('/pool/')) {
+      this.poolCoordinator.configureHybridPools(resolveAzurePoolUrls(this.env).configured);
+    }
 
     if (reqUrl.pathname === '/pool/enqueue' && request.method === 'POST') {
       const parsed = await readJsonBody<{
@@ -1409,6 +1444,7 @@ export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
         jobId: string;
         poolKey: ContainerPoolKey;
         priorityTier?: JobPriorityTier;
+        preferredProvider?: ContainerSlotProvider | 'any';
         inputBytes?: number;
       }>(request, 16_384);
       if (!parsed.ok || !parsed.data.jobId || !parsed.data.poolKey) {
@@ -1421,6 +1457,7 @@ export class ConvertJobTrackerDO extends DurableObject<CfConvertEnv> {
         jobId: parsed.data.jobId,
         poolKey: parsed.data.poolKey,
         priorityTier: parsed.data.priorityTier === 'sso_priority' ? 'sso_priority' : 'standard',
+        preferredProvider: parsed.data.preferredProvider,
         inputBytes: parsed.data.inputBytes,
       });
       return new Response(JSON.stringify(result), {
@@ -2372,8 +2409,8 @@ async function handleWorkerFetch(
         return jsonResponse(doStatus, 200, origin, { 'Cache-Control': 'private, no-store' });
       }
 
-      // Fallback when JOB_TRACKER_DO is not bound: synthesize an empty coordinator snapshot
-      const fallback = new ContainerPoolCoordinator().buildStatusResponse({
+      // Fallback when JOB_TRACKER_DO is not bound: synthesize a hybrid-aware coordinator snapshot
+      const fallback = new ContainerPoolCoordinator(resolveAzurePoolUrls(env).configured).buildStatusResponse({
         authorizedJobIds: new Set(authorizedJobIds),
         priorityByJobId: new Map(Object.entries(priorityByJobId)),
       });
@@ -4105,6 +4142,7 @@ async function handleWorkerFetch(
       const share = mapDbRowToShareRecord(
         {
           token,
+          job_id: null,
           file_name: safeFileName,
           source_format: sourceFormat || null,
           target_format: targetFormat || null,
@@ -4114,6 +4152,7 @@ async function handleWorkerFetch(
           r2_key: r2Key,
           downloads_count: 0,
           retention_seconds: retentionSeconds,
+          file_landed_at: createdAt,
           created_at: createdAt,
           expires_at: expiresAt,
         },
@@ -4145,8 +4184,21 @@ async function handleWorkerFetch(
       if (!canActorAccessJob(job, adminCheck.user, adminCheck.authorized, guestSess.guestSessionId)) {
         return jsonResponse({ error: 'Akses ditolak (403). Anda hanya dapat membagikan job milik sendiri.' }, 403, origin);
       }
+      const jobRetentionPolicy = resolveDynamicRetentionPolicy({
+        sourceFormat: job.sourceFormat,
+        targetFormat: job.targetFormat,
+        fileName: job.inputFileName,
+        sizeBytes: Math.max(job.outputBytes || 0, job.inputBytes || 0),
+        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : DEFAULT_SHARE_TTL_SECONDS,
+      });
+      const retentionSeconds = job.retentionSeconds || jobRetentionPolicy.retentionSeconds;
+      const retentionHoursLabel = retentionSeconds <= 3600 ? '1 jam' : `${Math.round(retentionSeconds / 3600)} jam`;
       if (!job.r2OutputKey || (job.expiresAt && isShareExpired(job.expiresAt))) {
-        return jsonResponse({ error: 'Berkas hasil konversi sudah tidak tersedia atau telah melewati retensi 3 jam.' }, 404, origin);
+        return jsonResponse(
+          { error: `Berkas hasil konversi sudah tidak tersedia atau telah melewati masa retensi ${retentionHoursLabel}.` },
+          404,
+          origin
+        );
       }
       const safeKey = sanitizeR2ObjectKey(job.r2OutputKey);
       if (!safeKey) {
@@ -4164,18 +4216,20 @@ async function handleWorkerFetch(
       const token = generateUrlSafeShareToken(16);
       const revokeToken = generateUrlSafeShareToken(16);
       const revokeHash = await sha256HexString(revokeToken);
-      const jobRetentionPolicy = resolveDynamicRetentionPolicy({
-        sourceFormat: job.sourceFormat,
-        targetFormat: job.targetFormat,
-        fileName: job.inputFileName,
-        sizeBytes: Math.max(sizeBytes, job.inputBytes || 0),
-        maxOverrideSeconds: env.TEMP_RETENTION_SECONDS ? Number(env.TEMP_RETENTION_SECONDS) : DEFAULT_SHARE_TTL_SECONDS,
-      });
-      const retentionSeconds = job.retentionSeconds || jobRetentionPolicy.retentionSeconds;
       const now = new Date();
       const createdAt = now.toISOString();
-      const fallbackExpires = new Date(now.getTime() + retentionSeconds * 1000).toISOString();
+      const jobLandedMs = Date.parse(job.createdAt);
+      const fallbackExpires = new Date(
+        (Number.isFinite(jobLandedMs) ? jobLandedMs : now.getTime()) + retentionSeconds * 1000
+      ).toISOString();
       const expiresAt = job.expiresAt || fallbackExpires;
+      if (isShareExpired(expiresAt, now.getTime())) {
+        return jsonResponse(
+          { error: `Masa simpan berkas di server (${retentionHoursLabel}) sudah berakhir.` },
+          404,
+          origin
+        );
+      }
       const safeFileName = sanitizeShareFileName(
         `${job.inputFileName.replace(/\.[^/.]+$/, '')}.${job.targetFormat}`,
         job.targetFormat
@@ -4208,6 +4262,9 @@ async function handleWorkerFetch(
       const share = mapDbRowToShareRecord(
         {
           token,
+          job_id: job.id,
+          job_created_at: job.createdAt,
+          job_expires_at: expiresAt,
           file_name: safeFileName,
           source_format: job.sourceFormat,
           target_format: job.targetFormat,
@@ -4233,7 +4290,7 @@ async function handleWorkerFetch(
       const row = await resolveActiveShareRow(env, token);
       if (!row) {
         return jsonResponse(
-          { error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.', expired: true },
+          { error: 'Tautan berbagi telah kedaluwarsa (melewati masa retensi 1–3 jam) atau berkas sudah dihapus.', expired: true },
           404,
           origin
         );
@@ -4243,7 +4300,7 @@ async function handleWorkerFetch(
       if (!obj) {
         await env.CONVERT_DB.prepare('DELETE FROM shared_files WHERE token = ?').bind(token).run();
         return jsonResponse(
-          { error: 'Berkas tidak ditemukan di server (sudah terhapus otomatis setelah 3 jam).', expired: true },
+          { error: 'Berkas tidak ditemukan di server (sudah terhapus otomatis sesuai masa retensi atau dicabut pengirim).', expired: true },
           404,
           origin
         );
@@ -4270,7 +4327,7 @@ async function handleWorkerFetch(
         const row = await resolveActiveShareRow(env, token);
         if (!row) {
           return jsonResponse(
-            { error: 'Tautan berbagi telah kedaluwarsa (melewati batas 3 jam) atau berkas sudah dihapus.', expired: true },
+            { error: 'Tautan berbagi telah kedaluwarsa (melewati masa retensi 1–3 jam) atau berkas sudah dihapus.', expired: true },
             404,
             origin
           );
@@ -4784,61 +4841,42 @@ export default {
             workerFfmpegState.rotationCounter += 1;
           }
 
-          const skipCfLeaseForAzure = Boolean(
-            preDecision &&
-              preDecision.primary === 'azure_worker' &&
-              poolAzureConfigured &&
-              (preDecision.decisionKind === 'quota_guard_shift' ||
-                preDecision.decisionKind === 'smart_rotation' ||
-                preDecision.decisionKind === 'manual_override')
-          );
+          const preferredLeaseProvider: ContainerSlotProvider =
+            preDecision && preDecision.primary === 'azure_worker' && poolAzureConfigured
+              ? 'azure'
+              : 'cloudflare';
 
-          if (poolKey && !skipCfLeaseForAzure) {
+          if (poolKey) {
             const lease = await callPoolCoordinator<AcquireSlotResult>(env, '/pool/acquire', {
               jobId: job.jobId,
               poolKey,
               priorityTier,
+              preferredProvider: preferredLeaseProvider,
               inputBytes: job.inputBytes ?? 0,
             });
             if (lease && !lease.acquired) {
-              // Smart Hybrid Overflow: when CF 4/4 (Office/Asset) or 2/2 (Media/Niche) is full,
-              // immediately offload to Azure Container Apps if configured & within Azure's safe quota!
-              const overflowDecision = poolAzureConfigured
-                ? workerHybridQuotaGuard.selectHybridProvider({
-                    poolKey,
-                    cfConfigured: true,
-                    azureConfigured: true,
-                    cfHealthy,
-                    azureHealthy: azHealthy,
-                    cfPoolFull: true,
-                    estimatedOutputBytes: job.inputBytes ?? 0,
-                    rotationCounter: workerFfmpegState.rotationCounter,
-                    nowMs,
-                  })
-                : null;
-
-              if (overflowDecision && overflowDecision.primary === 'azure_worker') {
-                cfPoolFullOverflow = true;
-              } else {
-                // All slots (4/4 or 2/2) are busy and Azure overflow is unavailable or soft-capped: safely re-queue!
-                await env.CONVERT_DB.prepare(
-                  'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
+              // All active hybrid slots (up to 8/8/4/4 when Azure active, or 4/4/2/2 CF-only) are busy: safely re-queue!
+              await env.CONVERT_DB.prepare(
+                'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
+              )
+                .bind(
+                  'queued',
+                  `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${poolKey.toUpperCase()} penuh) · Estimasi ~${lease.etaSeconds} dtk`,
+                  new Date().toISOString(),
+                  job.jobId
                 )
-                  .bind(
-                    'queued',
-                    `Antrean #${lease.queuePosition ?? 1} dari ${lease.totalWaitingInPool} (${poolKey.toUpperCase()} penuh) · Estimasi ~${lease.etaSeconds} dtk`,
-                    new Date().toISOString(),
-                    job.jobId
-                  )
-                  .run();
-                msg.retry({ delaySeconds: lease.retryDelaySeconds || 5 });
-                return;
-              }
+                .run();
+              msg.retry({ delaySeconds: lease.retryDelaySeconds || 5 });
+              return;
             } else if (lease?.acquired && lease.poolName && lease.slotIndex) {
               leaseAcquired = true;
               leasedPoolName = lease.poolName;
               leasedSlotIndex = lease.slotIndex;
               usedWarmSlot = lease.usedWarmSlot;
+              if (lease.provider === 'azure' && preferredLeaseProvider === 'cloudflare' && poolAzureConfigured) {
+                // CF slots were full so the coordinator transparently leased a free Azure hybrid slot!
+                cfPoolFullOverflow = true;
+              }
             }
           }
 
@@ -4969,7 +5007,7 @@ export default {
                 if (!env.MEDIA_CONTAINER) {
                   throw new Error('Cloudflare MediaFfmpegContainer binding tidak tersedia.');
                 }
-                const mediaPoolName = leasedPoolName || 'media-ffmpeg-pool-1';
+                const mediaPoolName = resolveSafeCloudflarePoolName('media', leasedPoolName, leasedSlotIndex);
                 const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName(mediaPoolName));
                 const cfRes = await mediaStub.fetch(`http://container${mediaActionPath}`, {
                   method: 'POST',
@@ -5063,7 +5101,11 @@ export default {
                 isAssetPool && env.ASSET_CONTAINER
                   ? env.ASSET_CONTAINER
                   : env.OFFICE_CONTAINER || env.ASSET_CONTAINER!;
-              const poolName = leasedPoolName || (isAssetPool ? 'asset-lite-pool-1' : 'office-basic-pool-1');
+              const poolName = resolveSafeCloudflarePoolName(
+                isAssetPool ? 'asset' : 'office',
+                leasedPoolName,
+                leasedSlotIndex
+              );
               const containerStub = targetNamespace.get(targetNamespace.idFromName(poolName));
               const containerRes = await containerStub.fetch('http://container/convert', {
                 method: 'POST',
@@ -5192,7 +5234,7 @@ export default {
               if (!env.NICHE_CONTAINER) {
                 throw new Error('Cloudflare SpecializedNicheContainer tidak tersedia.');
               }
-              const poolName = leasedPoolName || 'niche-standard1-pool-1';
+              const poolName = resolveSafeCloudflarePoolName('niche', leasedPoolName, leasedSlotIndex);
               const nicheStub = env.NICHE_CONTAINER.get(env.NICHE_CONTAINER.idFromName(poolName));
               const nicheRes = await nicheStub.fetch('http://container/convert', {
                 method: 'POST',

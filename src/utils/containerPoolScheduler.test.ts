@@ -6,7 +6,9 @@ import {
   GUEST_AGING_BOOST_MS,
   buildSlotPoolName,
   formatEtaLabel,
+  resolveEffectivePoolCapacity,
   resolvePoolKeyForJob,
+  resolveSafeCloudflarePoolName,
 } from './containerPoolScheduler';
 
 test('resolvePoolKeyForJob routes all execution tiers to the exact container pool', () => {
@@ -201,3 +203,127 @@ test('formatEtaLabel formats seconds and minutes cleanly in ID and EN', () => {
   assert.equal(formatEtaLabel(120, 'en'), '~2m');
   assert.equal(formatEtaLabel(85, 'en'), '~1m 25s');
 });
+
+test('resolveEffectivePoolCapacity scales dynamically from 4/4/2/2 (CF-only) up to 8/8/4/4 (CF + Azure maxReplicas)', () => {
+  // CF-only
+  assert.deepEqual(resolveEffectivePoolCapacity('office', {}), {
+    poolKey: 'office',
+    cloudflareMaxSlots: 4,
+    azureMaxSlots: 0,
+    totalMaxSlots: 4,
+    hybridEnabled: false,
+  });
+  assert.deepEqual(resolveEffectivePoolCapacity('media', { office: true }), {
+    poolKey: 'media',
+    cloudflareMaxSlots: 2,
+    azureMaxSlots: 0,
+    totalMaxSlots: 2,
+    hybridEnabled: false,
+  });
+
+  // Full Azure active across all 4 pools -> 8/8/4/4 (24 total slots)
+  const fullAzure = { office: true, asset: true, media: true, niche: true };
+  assert.equal(resolveEffectivePoolCapacity('office', fullAzure).totalMaxSlots, 8);
+  assert.equal(resolveEffectivePoolCapacity('asset', fullAzure).totalMaxSlots, 8);
+  assert.equal(resolveEffectivePoolCapacity('media', fullAzure).totalMaxSlots, 4);
+  assert.equal(resolveEffectivePoolCapacity('niche', fullAzure).totalMaxSlots, 4);
+});
+
+test('hybrid coordinator honors 50:50 preferredProvider leasing, cross-provider overflow, and preserves active leases on reconfigure', () => {
+  const coord = new ContainerPoolCoordinator({
+    office: true,
+    asset: true,
+    media: true,
+    niche: true,
+  });
+  const t0 = 1_700_000_000_000;
+
+  const snapInit = coord.getPoolSnapshot('media', undefined, t0);
+  assert.equal(snapInit.maxSlots, 4);
+  assert.equal(snapInit.cloudflareMaxSlots, 2);
+  assert.equal(snapInit.azureMaxSlots, 2);
+  assert.equal(snapInit.hybridEnabled, true);
+
+  // 50:50 Round-Robin: preferredProvider cloudflare -> slot #1 (CF), azure -> slot #3 (Azure)
+  const cf1 = coord.acquireSlot({
+    jobId: 'm-cf-1',
+    poolKey: 'media',
+    priorityTier: 'standard',
+    preferredProvider: 'cloudflare',
+    nowMs: t0,
+  });
+  assert.equal(cf1.acquired, true);
+  assert.equal(cf1.provider, 'cloudflare');
+  assert.equal(cf1.slotIndex, 1);
+
+  const az1 = coord.acquireSlot({
+    jobId: 'm-az-1',
+    poolKey: 'media',
+    priorityTier: 'standard',
+    preferredProvider: 'azure',
+    nowMs: t0 + 10,
+  });
+  assert.equal(az1.acquired, true);
+  assert.equal(az1.provider, 'azure');
+  assert.equal(az1.slotIndex, 3);
+  assert.equal(az1.poolName, 'azure-media-pool-1');
+
+  // Fill second CF slot (#2)
+  const cf2 = coord.acquireSlot({
+    jobId: 'm-cf-2',
+    poolKey: 'media',
+    priorityTier: 'standard',
+    preferredProvider: 'cloudflare',
+    nowMs: t0 + 20,
+  });
+  assert.equal(cf2.acquired, true);
+  assert.equal(cf2.provider, 'cloudflare');
+  assert.equal(cf2.slotIndex, 2);
+
+  // 3rd job preferring Cloudflare overflows cleanly onto Azure slot #4 instead of queuing prematurely!
+  const overflow = coord.acquireSlot({
+    jobId: 'm-overflow',
+    poolKey: 'media',
+    priorityTier: 'standard',
+    preferredProvider: 'cloudflare',
+    nowMs: t0 + 30,
+  });
+  assert.equal(overflow.acquired, true);
+  assert.equal(overflow.provider, 'azure');
+  assert.equal(overflow.slotIndex, 4);
+
+  // 5th concurrent media job safely queues (4/4 full)
+  const queued = coord.acquireSlot({
+    jobId: 'm-queued',
+    poolKey: 'media',
+    priorityTier: 'standard',
+    preferredProvider: 'cloudflare',
+    nowMs: t0 + 40,
+  });
+  assert.equal(queued.acquired, false);
+  assert.equal(queued.queuePosition, 1);
+
+  const snapBusy = coord.getPoolSnapshot('media', undefined, t0 + 50);
+  assert.equal(snapBusy.busySlots, 4);
+  assert.equal(snapBusy.cloudflareBusySlots, 2);
+  assert.equal(snapBusy.azureBusySlots, 2);
+
+  // Reconfiguring Azure off for office (idle) shrinks office back to 4 slots without breaking active media leases
+  coord.configureHybridPools({ office: false, asset: true, media: true, niche: false });
+  assert.equal(coord.getEffectiveMaxSlots('office'), 4);
+  assert.equal(coord.getEffectiveMaxSlots('asset'), 8);
+  assert.equal(coord.getEffectiveMaxSlots('media'), 4);
+  assert.equal(coord.getEffectiveMaxSlots('niche'), 2);
+  assert.equal(coord.getPoolSnapshot('media', undefined, t0 + 60).busySlots, 4);
+});
+
+test('resolveSafeCloudflarePoolName clamps hybrid slot indexes strictly within wrangler.toml max_instances', () => {
+  assert.equal(resolveSafeCloudflarePoolName('office', 'office-basic-pool-1', 1), 'office-basic-pool-1');
+  assert.equal(resolveSafeCloudflarePoolName('office', 'office-basic-pool-4', 4), 'office-basic-pool-4');
+  assert.equal(resolveSafeCloudflarePoolName('office', 'azure-office-pool-1', 5), 'office-basic-pool-1');
+  assert.equal(resolveSafeCloudflarePoolName('office', 'azure-office-pool-4', 8), 'office-basic-pool-4');
+  assert.equal(resolveSafeCloudflarePoolName('media', 'azure-media-pool-1', 3), 'media-ffmpeg-pool-1');
+  assert.equal(resolveSafeCloudflarePoolName('media', 'azure-media-pool-2', 4), 'media-ffmpeg-pool-2');
+  assert.equal(resolveSafeCloudflarePoolName('niche', null, 4), 'niche-standard1-pool-2');
+});
+

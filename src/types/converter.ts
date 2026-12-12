@@ -220,8 +220,11 @@ export interface ConversionResultPayload {
   sha256?: string;
 }
 
+export type ShareTimerOrigin = 'server_job' | 'share_upload';
+
 export interface ShareLinkRecord {
   token: string;
+  jobId?: string | null;
   fileName: string;
   sourceFormat?: string | null;
   targetFormat?: string | null;
@@ -236,19 +239,23 @@ export interface ShareLinkRecord {
   cdnDomain: string;
   downloadsCount: number;
   retentionSeconds: number;
+  timerOrigin?: ShareTimerOrigin;
+  fileLandedAt?: string;
   createdAt: string;
   expiresAt: string;
   revokeToken?: string;
 }
 
 export type ContainerPoolKey = 'office' | 'asset' | 'media' | 'niche';
+export type ContainerSlotProvider = 'cloudflare' | 'azure';
 export type JobPriorityTier = 'sso_priority' | 'standard';
 
 export type ContainerSlotState = 'busy' | 'idle_warm' | 'idle_cold';
 
 export interface ContainerSlotSnapshot {
-  slotIndex: number; // 1-based (1..4 or 1..2)
-  poolName: string; // e.g. 'office-basic-pool-1'
+  slotIndex: number; // 1-based (1..8 for office/asset, 1..4 for media/niche when hybrid active)
+  poolName: string; // e.g. 'office-basic-pool-1' or 'azure-office-pool-1'
+  provider: ContainerSlotProvider;
   state: ContainerSlotState;
   warmRemainingSec: number;
   leaseRemainingSec: number;
@@ -261,7 +268,12 @@ export interface ContainerPoolSnapshot {
   instanceType: string;
   sleepAfterSec: number;
   maxSlots: number;
+  cloudflareMaxSlots: number;
+  azureMaxSlots: number;
+  hybridEnabled: boolean;
   busySlots: number;
+  cloudflareBusySlots: number;
+  azureBusySlots: number;
   warmIdleSlots: number;
   coldIdleSlots: number;
   waitingCount: number;

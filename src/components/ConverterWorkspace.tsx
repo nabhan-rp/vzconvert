@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -70,6 +70,10 @@ import {
   formatRetentionDurationLabel,
   resolveDynamicRetentionPolicy,
 } from '../utils/retentionPolicy';
+import {
+  computeShareRetentionState,
+  isShareExpired,
+} from '../utils/shareLinkConfig';
 
 interface ConverterWorkspaceProps {
   lang: Language;
@@ -196,7 +200,20 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   const [mergeTargetExt, setMergeTargetExt] = useState<string>('');
   const [archiveMergeMode, setArchiveMergeMode] = useState<'extract_repack' | 'nested_zip'>('extract_repack');
   const [nestedBatchZip, setNestedBatchZip] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const dragDepth = useRef(0);
+
+  const hasTimedQueueItems = useMemo(
+    () => queue.some((q) => Boolean(q.shareLink?.expiresAt || q.serverExpiresAt)),
+    [queue]
+  );
+
+  useEffect(() => {
+    if (!hasTimedQueueItems) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasTimedQueueItems]);
 
   const activeVisualStudioItem = useMemo(
     () => (visualStudioItemId ? queue.find((q) => q.id === visualStudioItemId) || null : null),
@@ -1101,6 +1118,57 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                             </span>
                           </>
                         ) : null}
+                        {(() => {
+                          const effectiveExpiresAt = item.shareLink?.expiresAt || item.serverExpiresAt;
+                          if (!effectiveExpiresAt || item.purgedFromServer) return null;
+                          const retentionPolicy = resolveDynamicRetentionPolicy({
+                            sourceFormat: item.sourceExt,
+                            targetFormat: item.targetExt,
+                            fileName: item.file.name,
+                            sizeBytes: effectiveItemBytes,
+                          });
+                          const retState = computeShareRetentionState({
+                            expiresAt: effectiveExpiresAt,
+                            retentionSeconds:
+                              item.shareLink?.retentionSeconds ||
+                              item.serverRetentionSeconds ||
+                              retentionPolicy.retentionSeconds,
+                            fileLandedAt: item.shareLink?.fileLandedAt || null,
+                            createdAt: item.shareLink?.createdAt || null,
+                            timerOrigin:
+                              item.shareLink?.timerOrigin ||
+                              (item.remoteJobId ? 'server_job' : 'share_upload'),
+                            lang,
+                            nowMs,
+                          });
+                          return (
+                            <>
+                              <span>·</span>
+                              <span
+                                data-testid={`queue-retention-${item.id}`}
+                                className={`inline-flex items-center gap-1 font-mono tabular-nums ${
+                                  retState.expired
+                                    ? 'text-red-600 dark:text-red-400 font-medium'
+                                    : retState.expiringSoon
+                                      ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                      : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                                title={retState.originSummary}
+                              >
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {retState.expired
+                                    ? lang === 'id'
+                                      ? 'Masa simpan server habis'
+                                      : 'Server retention expired'
+                                    : lang === 'id'
+                                      ? `Sisa ${retState.compactRemainingText} · Habis ${retState.expiresClockLabel}`
+                                      : `${retState.compactRemainingText} left · Until ${retState.expiresClockLabel}`}
+                                </span>
+                              </span>
+                            </>
+                          );
+                        })()}
                       </div>
                       </div>
                     </div>
@@ -1241,33 +1309,80 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                               <span>{t.queue.preview}</span>
                             </button>
                           ) : null}
-                          <button
-                            type="button"
-                            disabled={lifecycle.phase === 'uploading_cdn'}
-                            onClick={() => onShareItem(item.id)}
-                            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                              item.shareLink
-                                ? 'border-[#2563EB] bg-blue-50 text-[#1D4ED8] dark:bg-blue-500/20 dark:text-blue-300'
-                                : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
-                            }`}
-                          >
-                            {lifecycle.phase === 'uploading_cdn' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Share2 className="w-3.5 h-3.5" />
-                            )}
-                            <span>
-                              {lifecycle.phase === 'uploading_cdn'
-                                ? lifecycle.label
-                                : item.shareLink
-                                  ? lang === 'id'
-                                    ? `Tautan ${formatRetentionDurationLabel(item.shareLink.retentionSeconds, 'id')}`
-                                    : `${formatRetentionDurationLabel(item.shareLink.retentionSeconds, 'en')} Link`
-                                  : lang === 'id'
-                                    ? 'Bagikan'
-                                    : 'Share'}
-                            </span>
-                          </button>
+                          {(() => {
+                            const activeShare =
+                              item.shareLink && !isShareExpired(item.shareLink.expiresAt, nowMs)
+                                ? item.shareLink
+                                : null;
+                            const effectiveExp = activeShare?.expiresAt || item.serverExpiresAt || null;
+                            const shareState = effectiveExp
+                              ? computeShareRetentionState({
+                                  expiresAt: effectiveExp,
+                                  retentionSeconds:
+                                    activeShare?.retentionSeconds ||
+                                    item.serverRetentionSeconds ||
+                                    resolveDynamicRetentionPolicy({
+                                      sourceFormat: item.sourceExt,
+                                      targetFormat: item.targetExt,
+                                      fileName: item.file.name,
+                                      sizeBytes: effectiveItemBytes,
+                                    }).retentionSeconds,
+                                  fileLandedAt: activeShare?.fileLandedAt || null,
+                                  createdAt: activeShare?.createdAt || null,
+                                  timerOrigin:
+                                    activeShare?.timerOrigin ||
+                                    (item.remoteJobId ? 'server_job' : 'share_upload'),
+                                  lang,
+                                  nowMs,
+                                })
+                              : null;
+
+                            return (
+                              <button
+                                type="button"
+                                disabled={lifecycle.phase === 'uploading_cdn'}
+                                onClick={() => onShareItem(item.id)}
+                                data-testid={`workspace-share-btn-${item.id}`}
+                                title={
+                                  activeShare && shareState && !shareState.expired
+                                    ? lang === 'id'
+                                      ? `Buka tautan aktif · Sisa ${shareState.compactRemainingText} · Habis ${shareState.expiresClockLabel}`
+                                      : `Open active link · ${shareState.compactRemainingText} left · Until ${shareState.expiresClockLabel}`
+                                    : shareState && !shareState.expired && item.remoteJobId
+                                      ? lang === 'id'
+                                        ? `Aktifkan tautan berbagi (mengikuti sisa retensi server · Habis ${shareState.expiresClockLabel})`
+                                        : `Activate share link (inherits server retention · Until ${shareState.expiresClockLabel})`
+                                      : lang === 'id'
+                                        ? 'Unggah hasil lokal & buat tautan berbagi sementara'
+                                        : 'Upload local result & create temporary share link'
+                                }
+                                className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                  activeShare
+                                    ? shareState?.expiringSoon
+                                      ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300'
+                                      : 'border-[#2563EB] bg-blue-50 text-[#1D4ED8] dark:bg-blue-500/20 dark:text-blue-300'
+                                    : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
+                                }`}
+                              >
+                                {lifecycle.phase === 'uploading_cdn' ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Share2 className="w-3.5 h-3.5" />
+                                )}
+                                <span className={activeShare ? 'font-mono tabular-nums' : undefined}>
+                                  {lifecycle.phase === 'uploading_cdn'
+                                    ? lifecycle.label
+                                    : activeShare && shareState && !shareState.expired
+                                      ? lang === 'id'
+                                        ? `Tautan · ${shareState.compactRemainingText}`
+                                        : `Link · ${shareState.compactRemainingText}`
+                                      : lang === 'id'
+                                        ? 'Bagikan'
+                                        : 'Share'}
+                                </span>
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => triggerBlobDownload(item.result!.blob, item.result!.outputFileName)}
