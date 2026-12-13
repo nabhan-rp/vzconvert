@@ -46,6 +46,7 @@ import {
   executeClientConversion,
   packCompletedBatchIntoZip,
   triggerBlobDownload,
+  triggerStreamingFileDownload,
   type SampleFileKind,
 } from './utils/browserMediaEngine';
 import {
@@ -87,6 +88,13 @@ import {
   splitWavIntoZip,
 } from './utils/mediaSplitMergeEngine';
 import { validateInputFormatExtension } from './utils/remoteUrlIngestion';
+import {
+  isTrackableRemoteQueueItem,
+  MAX_INLINE_BLOB_DOWNLOAD_BYTES,
+  reconcileQueueItemWithServerJob,
+  reconcileQueueItemWithTelemetry,
+  resolveCloudJobPollBudgetMs,
+} from './utils/cloudJobSync';
 
 function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';
@@ -168,6 +176,7 @@ export default function App() {
   const [quotaNotices, setQuotaNotices] = useState<string[]>([]);
   const [zipBundling, setZipBundling] = useState(false);
   const [mergeRunning, setMergeRunning] = useState(false);
+  const [downloadingItemId, setDownloadingItemId] = useState<string | null>(null);
   const [pendingGuestClaim, setPendingGuestClaim] = useState<PendingGuestClaimSummary | null>(null);
   const [guestClaimBusy, setGuestClaimBusy] = useState<'claim' | 'discard' | null>(null);
   const [guestClaimError, setGuestClaimError] = useState<string | null>(null);
@@ -291,7 +300,25 @@ export default function App() {
       });
       if (res.ok) {
         const data = (await res.json()) as { jobs: ServerConversionJob[] };
-        setJobs(Array.isArray(data.jobs) ? data.jobs : []);
+        const nextJobs = Array.isArray(data.jobs) ? data.jobs : [];
+        setJobs(nextJobs);
+        if (nextJobs.length > 0) {
+          const byId = new Map(nextJobs.map((j) => [j.id, j]));
+          setQueue((prev) => {
+            let changed = false;
+            const next = prev.map((item) => {
+              if (!isTrackableRemoteQueueItem(item) || !item.remoteJobId) return item;
+              const srv = byId.get(item.remoteJobId);
+              if (!srv) return item;
+              const reconciled = reconcileQueueItemWithServerJob(item, srv);
+              if (reconciled !== item) {
+                changed = true;
+              }
+              return reconciled;
+            });
+            return changed ? next : prev;
+          });
+        }
       }
     } catch {
       // Ignore network hiccup
@@ -318,32 +345,46 @@ export default function App() {
         setQueueStatus(data);
 
         if (data.jobs && Object.keys(data.jobs).length > 0) {
+          const shouldRefreshJobs = queueRef.current.some((item) => {
+            if (!item.remoteJobId) return false;
+            const live = data.jobs[item.remoteJobId];
+            if (!live) return false;
+            if (live.status === 'completed' && item.lifecyclePhase !== 'completed') return true;
+            if (live.status === 'failed' && item.lifecyclePhase !== 'process_failed') return true;
+            return false;
+          });
+
           setQueue((prev) => {
             let changed = false;
             const next = prev.map((item) => {
               if (!item.remoteJobId) return item;
               const live = data.jobs[item.remoteJobId];
               if (!live) return item;
-              changed = true;
-              return {
-                ...item,
-                queueTelemetry: live,
-                progress:
-                  live.status === 'processing'
-                    ? Math.max(item.progress, 70)
-                    : live.status === 'queued'
-                      ? Math.max(item.progress, 45)
-                      : item.progress,
-              };
+              if (
+                (item.status === 'offloaded' || item.status === 'completed') &&
+                item.lifecyclePhase === 'completed' &&
+                live.status === 'completed'
+              ) {
+                return item;
+              }
+              const reconciled = reconcileQueueItemWithTelemetry(item, live);
+              if (reconciled !== item) {
+                changed = true;
+              }
+              return reconciled;
             });
             return changed ? next : prev;
           });
+
+          if (shouldRefreshJobs) {
+            void fetchJobs();
+          }
         }
       } catch {
         // Ignore transient offline / polling errors
       }
     },
-    [authBearerToken, authUser.isAuthenticated, authUser.sub]
+    [authBearerToken, authUser.isAuthenticated, authUser.sub, fetchJobs]
   );
 
   useEffect(() => {
@@ -352,9 +393,9 @@ export default function App() {
     fetchQueueStatus();
   }, [fetchCapabilities, fetchJobs, fetchQueueStatus]);
 
-  // Live queue status polling when cloud jobs are active or while inspecting Riwayat & Antrean Job
+  // Live queue status polling when cloud jobs (including offloaded in-flight jobs) are active or while inspecting Riwayat & Antrean Job
   const activeRemoteJobIdsKey = queue
-    .filter((q) => q.status === 'converting' && q.remoteJobId)
+    .filter((q) => isTrackableRemoteQueueItem(q) && q.remoteJobId)
     .map((q) => q.remoteJobId as string)
     .concat(
       jobs
@@ -365,7 +406,9 @@ export default function App() {
     .join(',');
 
   const hasActiveCloudQueue = queue.some(
-    (q) => q.status === 'converting' && (q.tier !== 'browser_edge' || Boolean(q.remoteJobId))
+    (q) =>
+      isTrackableRemoteQueueItem(q) &&
+      (q.tier !== 'browser_edge' || Boolean(q.remoteJobId))
   );
 
   useEffect(() => {
@@ -374,7 +417,7 @@ export default function App() {
     if (!shouldPoll) return;
 
     const jobIds = activeRemoteJobIdsKey ? activeRemoteJobIdsKey.split(',').filter(Boolean) : [];
-    const intervalMs = hasActiveCloudQueue ? 1200 : 3000;
+    const intervalMs = hasActiveCloudQueue ? 1500 : 3000;
 
     fetchQueueStatus(jobIds);
     const timer = window.setInterval(() => {
@@ -1387,17 +1430,21 @@ export default function App() {
 
           let finishedJob: ServerConversionJob | null =
             createdJob.status === 'completed' || createdJob.status === 'failed' ? createdJob : null;
+          let lastKnownStatus: ServerConversionJob['status'] = createdJob.status;
 
           if (!finishedJob) {
-            for (let attempt = 0; attempt < 90; attempt++) {
+            const maxPollMs = resolveCloudJobPollBudgetMs(actualInputBytes, tier);
+            const pollStartedAt = Date.now();
+            while (Date.now() - pollStartedAt < maxPollMs) {
               if (abortController.signal.aborted) {
                 throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
               }
-              await new Promise((resolve) => setTimeout(resolve, 2000));
+              await new Promise((resolve) => setTimeout(resolve, 2500));
               if (abortController.signal.aborted) {
                 throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
               }
               const pollRes = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}`, {
+                credentials: 'same-origin',
                 headers: authHeaders,
                 signal: abortController.signal,
               });
@@ -1407,15 +1454,11 @@ export default function App() {
               );
               if (!pollParsed.ok || !pollParsed.data?.job) continue;
               const latest = pollParsed.data.job;
+              lastKnownStatus = latest.status;
               if (latest.status === 'processing' || latest.status === 'queued') {
                 setQueue((prev) =>
                   prev.map((item) =>
-                    item.id === id
-                      ? {
-                          ...item,
-                          lifecyclePhase: latest.status === 'processing' ? 'processing' : 'queued',
-                        }
-                      : item
+                    item.id === id ? reconcileQueueItemWithServerJob(item, latest) : item
                   )
                 );
               }
@@ -1435,11 +1478,14 @@ export default function App() {
             );
           }
 
-          if (finishedJob?.status === 'completed') {
+          if (
+            finishedJob?.status === 'completed' &&
+            (finishedJob.outputBytes ?? 0) <= MAX_INLINE_BLOB_DOWNLOAD_BYTES
+          ) {
             try {
               const dlRes = await fetch(
                 `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
-                { headers: authHeaders, signal: abortController.signal }
+                { credentials: 'same-origin', headers: authHeaders, signal: abortController.signal }
               );
               if (dlRes.ok) {
                 const outBlob = await dlRes.blob();
@@ -1454,6 +1500,13 @@ export default function App() {
                           lifecyclePhase: 'completed',
                           progress: 100,
                           remoteJobId: createdJob.id,
+                          serverExpiresAt: finishedJob!.expiresAt ?? item.serverExpiresAt ?? null,
+                          serverRetentionSeconds:
+                            finishedJob!.retentionSeconds ?? item.serverRetentionSeconds ?? null,
+                          remoteOutputBytes: outBlob.size,
+                          remoteDurationMs:
+                            finishedJob!.durationMs ??
+                            Math.max(1, Math.round(performance.now() - startedRemoteAt)),
                           result: {
                             blob: outBlob,
                             outputFileName,
@@ -1476,19 +1529,27 @@ export default function App() {
             }
           }
 
-          setQueue((prev) =>
-            prev.map((item) =>
-              item.id === id
-                ? {
-                    ...item,
-                    status: 'offloaded',
-                    lifecyclePhase: finishedJob?.status === 'completed' ? 'completed' : 'queued',
-                    progress: 100,
-                    remoteJobId: createdJob.id,
-                  }
-                : item
-            )
-          );
+          if (finishedJob) {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id ? reconcileQueueItemWithServerJob(item, finishedJob!) : item
+              )
+            );
+          } else {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: 'offloaded',
+                      lifecyclePhase: lastKnownStatus === 'processing' ? 'processing' : 'queued',
+                      progress: 100,
+                      remoteJobId: createdJob.id,
+                    }
+                  : item
+              )
+            );
+          }
           await fetchJobs();
         } catch (err) {
           if (isAbortError(err)) {
@@ -1633,15 +1694,19 @@ export default function App() {
               ? { Authorization: `Bearer ${authBearerToken}` }
               : {};
             let finishedJob: ServerConversionJob | null = null;
-            for (let attempt = 0; attempt < 90; attempt++) {
+            let lastKnownStatus: ServerConversionJob['status'] = createdJob.status;
+            const maxPollMs = resolveCloudJobPollBudgetMs(targetItem.file.size, tier);
+            const pollStartedAt = Date.now();
+            while (Date.now() - pollStartedAt < maxPollMs) {
               if (abortController.signal.aborted) {
                 throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
               }
-              await new Promise((resolve) => setTimeout(resolve, 2000));
+              await new Promise((resolve) => setTimeout(resolve, 2500));
               if (abortController.signal.aborted) {
                 throw new DOMException('Konversi dibatalkan oleh pengguna.', 'AbortError');
               }
               const pollRes = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}`, {
+                credentials: 'same-origin',
                 headers: authHeaders,
                 signal: abortController.signal,
               });
@@ -1653,15 +1718,11 @@ export default function App() {
                 continue;
               }
               const latest = pollParsed.data.job;
+              lastKnownStatus = latest.status;
               if (latest.status === 'processing' || latest.status === 'queued') {
                 setQueue((prev) =>
                   prev.map((item) =>
-                    item.id === id
-                      ? {
-                          ...item,
-                          lifecyclePhase: latest.status === 'processing' ? 'processing' : 'queued',
-                        }
-                      : item
+                    item.id === id ? reconcileQueueItemWithServerJob(item, latest) : item
                   )
                 );
               }
@@ -1682,57 +1743,76 @@ export default function App() {
               );
             }
 
-            if (finishedJob?.status === 'completed') {
-              const dlRes = await fetch(
-                `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
-                { headers: authHeaders, signal: abortController.signal }
-              );
-              if (dlRes.ok) {
-                const outBlob = await dlRes.blob();
-                const baseStem = targetItem.file.name.replace(/\.[^/.]+$/, '') || 'converted';
-                const outputFileName = `${baseStem}.${targetItem.targetExt}`;
-                setQueue((prev) =>
-                  prev.map((item) =>
-                    item.id === id
-                      ? {
-                          ...item,
-                          status: 'completed',
-                          lifecyclePhase: 'completed',
-                          progress: 100,
-                          remoteJobId: createdJob.id,
-                          serverExpiresAt: finishedJob!.expiresAt ?? createdJob.expiresAt ?? null,
-                          serverRetentionSeconds: finishedJob!.retentionSeconds ?? createdJob.retentionSeconds ?? null,
-                          result: {
-                            blob: outBlob,
-                            outputFileName,
-                            outputMime: outBlob.type || 'application/octet-stream',
-                            outputBytes: outBlob.size,
-                            durationMs:
-                              finishedJob!.durationMs ?? Math.max(1, Math.round(performance.now() - startedCloudAt)),
-                            tier: finishedJob!.executionTier || tier,
-                          },
-                        }
-                      : item
-                  )
+            if (
+              finishedJob?.status === 'completed' &&
+              (finishedJob.outputBytes ?? 0) <= MAX_INLINE_BLOB_DOWNLOAD_BYTES
+            ) {
+              try {
+                const dlRes = await fetch(
+                  `/api/v1/convert/jobs/${encodeURIComponent(createdJob.id)}/download`,
+                  { credentials: 'same-origin', headers: authHeaders, signal: abortController.signal }
                 );
-                await fetchJobs();
-                return;
+                if (dlRes.ok) {
+                  const outBlob = await dlRes.blob();
+                  const baseStem = targetItem.file.name.replace(/\.[^/.]+$/, '') || 'converted';
+                  const outputFileName = `${baseStem}.${targetItem.targetExt}`;
+                  setQueue((prev) =>
+                    prev.map((item) =>
+                      item.id === id
+                        ? {
+                            ...item,
+                            status: 'completed',
+                            lifecyclePhase: 'completed',
+                            progress: 100,
+                            remoteJobId: createdJob.id,
+                            serverExpiresAt: finishedJob!.expiresAt ?? createdJob.expiresAt ?? null,
+                            serverRetentionSeconds:
+                              finishedJob!.retentionSeconds ?? createdJob.retentionSeconds ?? null,
+                            remoteOutputBytes: outBlob.size,
+                            remoteDurationMs:
+                              finishedJob!.durationMs ?? Math.max(1, Math.round(performance.now() - startedCloudAt)),
+                            result: {
+                              blob: outBlob,
+                              outputFileName,
+                              outputMime: outBlob.type || 'application/octet-stream',
+                              outputBytes: outBlob.size,
+                              durationMs:
+                                finishedJob!.durationMs ?? Math.max(1, Math.round(performance.now() - startedCloudAt)),
+                              tier: finishedJob!.executionTier || tier,
+                            },
+                          }
+                        : item
+                    )
+                  );
+                  await fetchJobs();
+                  return;
+                }
+              } catch {
+                // Fall back to offloaded completed state
               }
             }
 
-            setQueue((prev) =>
-              prev.map((item) =>
-                item.id === id
-                  ? {
-                      ...item,
-                      status: 'offloaded',
-                      lifecyclePhase: 'queued',
-                      progress: 100,
-                      remoteJobId: createdJob.id,
-                    }
-                  : item
-              )
-            );
+            if (finishedJob) {
+              setQueue((prev) =>
+                prev.map((item) =>
+                  item.id === id ? reconcileQueueItemWithServerJob(item, finishedJob!) : item
+                )
+              );
+            } else {
+              setQueue((prev) =>
+                prev.map((item) =>
+                  item.id === id
+                    ? {
+                        ...item,
+                        status: 'offloaded',
+                        lifecyclePhase: lastKnownStatus === 'processing' ? 'processing' : 'queued',
+                        progress: 100,
+                        remoteJobId: createdJob.id,
+                      }
+                    : item
+                )
+              );
+            }
             await fetchJobs();
           }
         } catch (err) {
@@ -2263,6 +2343,140 @@ export default function App() {
     [queue, authBearerToken, shareModalRecord]
   );
 
+  const handleDownloadServerJob = useCallback(
+    async (
+      job: Pick<ServerConversionJob, 'id' | 'inputFileName' | 'targetFormat'>,
+      queueItemId?: string
+    ) => {
+      const trackId = queueItemId || job.id;
+      setDownloadingItemId(trackId);
+      try {
+        const stem = (job.inputFileName || 'converted').replace(/\.[^/.]+$/, '') || 'converted';
+        const fallbackName = `${stem}.${job.targetFormat || 'bin'}`;
+        const ticketRes = await fetch(
+          `/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download-ticket`,
+          {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
+            },
+          }
+        );
+
+        if (ticketRes.status === 404 || ticketRes.status === 405) {
+          const headRes = await fetch(
+            `/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download`,
+            {
+              method: 'HEAD',
+              credentials: 'same-origin',
+              headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+            }
+          );
+          if (!headRes.ok) {
+            throw new Error(
+              lang === 'id'
+                ? `Berkas unduhan belum tersedia atau masa simpan habis (HTTP ${headRes.status}).`
+                : `Download file is unavailable or expired (HTTP ${headRes.status}).`
+            );
+          }
+          triggerStreamingFileDownload(
+            `/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download`,
+            fallbackName
+          );
+          return;
+        }
+
+        const ticketParsed = await parseApiJsonResponse<{
+          downloadUrl?: string;
+          fileName?: string;
+          error?: string;
+        }>(ticketRes, lang);
+
+        if (!ticketParsed.ok || !ticketParsed.data?.downloadUrl) {
+          throw new Error(
+            ticketParsed.errorMessage ||
+              ticketParsed.data?.error ||
+              (lang === 'id'
+                ? 'Gagal menyiapkan tautan unduhan berkas.'
+                : 'Failed to prepare file download link.')
+          );
+        }
+
+        triggerStreamingFileDownload(
+          ticketParsed.data.downloadUrl,
+          ticketParsed.data.fileName || fallbackName
+        );
+      } finally {
+        setDownloadingItemId((curr) => (curr === trackId ? null : curr));
+      }
+    },
+    [authBearerToken, lang]
+  );
+
+  const handleDownloadOffloadedQueueItem = useCallback(
+    async (id: string) => {
+      const targetItem = queue.find((q) => q.id === id);
+      if (!targetItem?.remoteJobId) return;
+      try {
+        await handleDownloadServerJob(
+          {
+            id: targetItem.remoteJobId,
+            inputFileName: targetItem.file.name,
+            targetFormat: targetItem.targetExt,
+          },
+          id
+        );
+      } catch (err) {
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === id
+              ? {
+                  ...q,
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'id'
+                        ? 'Gagal memulai unduhan berkas.'
+                        : 'Failed to start file download.',
+                }
+              : q
+          )
+        );
+      }
+    },
+    [queue, handleDownloadServerJob, lang]
+  );
+
+  const handleReconcileRemoteItem = useCallback(
+    async (id: string) => {
+      const targetItem = queue.find((q) => q.id === id);
+      if (!targetItem?.remoteJobId) return;
+      const jobId = targetItem.remoteJobId;
+      try {
+        const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(jobId)}`, {
+          credentials: 'same-origin',
+          headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
+        });
+        const parsed = await parseApiJsonResponse<{ job?: ServerConversionJob; error?: string }>(
+          res,
+          lang
+        );
+        if (parsed.ok && parsed.data?.job) {
+          const latest = parsed.data.job;
+          setQueue((prev) =>
+            prev.map((item) => (item.id === id ? reconcileQueueItemWithServerJob(item, latest) : item))
+          );
+        }
+        await Promise.all([fetchJobs(), fetchQueueStatus([jobId])]);
+      } catch {
+        // Ignore transient network errors during manual check
+      }
+    },
+    [queue, authBearerToken, lang, fetchJobs, fetchQueueStatus]
+  );
+
   const handleOpenSharePage = useCallback((token: string) => {
     const nextPath = `/s/${encodeURIComponent(token)}`;
     if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
@@ -2283,6 +2497,10 @@ export default function App() {
   const handleSelectMainView = useCallback((view: AppView) => {
     setActiveShareRouteToken(null);
     setActiveView(view);
+    if (view === 'jobs') {
+      void fetchJobs();
+      void fetchQueueStatus();
+    }
     if (typeof window !== 'undefined') {
       const targetPath = resolvePathForView(view);
       // Preserve /<src>-ke-<tgt> path only when returning to converter on a format-pair landing URL
@@ -2294,7 +2512,7 @@ export default function App() {
       const seo = resolveDynamicSeoMeta(nextPath);
       document.title = seo.title;
     }
-  }, []);
+  }, [fetchJobs, fetchQueueStatus]);
 
   const handleSendFromMediaStudio = useCallback(
     (file: File, targetExt: string, options: ConversionOptions) => {
@@ -2639,6 +2857,9 @@ export default function App() {
                   onMergeSelected={handleMergeSelectedItems}
                   mergeRunning={mergeRunning}
                   onShareItem={handleShareQueueItem}
+                  onDownloadOffloadedItem={handleDownloadOffloadedQueueItem}
+                  onReconcileRemoteItem={handleReconcileRemoteItem}
+                  downloadingItemId={downloadingItemId}
                   onPurgeItemNow={handlePurgeQueueItemNow}
                   zipBundling={zipBundling}
                   authUser={authUser}
@@ -2717,14 +2938,7 @@ export default function App() {
                   onDeleteJob={handleDeleteJob}
                   onShareJob={handleShareServerJob}
                   onDownloadJob={async (job) => {
-                    const res = await fetch(`/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download`, {
-                      credentials: 'same-origin',
-                      headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
-                    });
-                    if (!res.ok) return;
-                    const blob = await res.blob();
-                    const stem = job.inputFileName.replace(/\.[^/.]+$/, '') || 'converted';
-                    triggerBlobDownload(blob, `${stem}.${job.targetFormat}`);
+                    await handleDownloadServerJob(job);
                   }}
                 />
               ) : null}

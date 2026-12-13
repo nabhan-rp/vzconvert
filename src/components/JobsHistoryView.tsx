@@ -60,6 +60,8 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null);
   const [purgingId, setPurgingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [purgeBanner, setPurgeBanner] = useState<string | null>(null);
 
   useEffect(() => {
@@ -104,6 +106,25 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
       window.setTimeout(() => setPurgeBanner(null), 5000);
     } finally {
       setPurgingId(null);
+    }
+  };
+
+  const handleTriggerJobDownload = async (job: ServerConversionJob) => {
+    if (!onDownloadJob || downloadingId === job.id) return;
+    setDownloadError(null);
+    setDownloadingId(job.id);
+    try {
+      await onDownloadJob(job);
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error
+          ? err.message
+          : lang === 'id'
+            ? `Gagal mengunduh "${job.inputFileName}" dari server.`
+            : `Failed to download "${job.inputFileName}" from server.`
+      );
+    } finally {
+      setDownloadingId(null);
     }
   };
 
@@ -235,6 +256,23 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
           </select>
         </div>
       </div>
+
+      {downloadError ? (
+        <div
+          role="alert"
+          data-testid="jobs-download-error"
+          className="rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
+        >
+          <span>{downloadError}</span>
+          <button
+            type="button"
+            onClick={() => setDownloadError(null)}
+            className="text-[11px] font-semibold underline cursor-pointer shrink-0"
+          >
+            {lang === 'id' ? 'Tutup' : 'Dismiss'}
+          </button>
+        </div>
+      ) : null}
 
       {/* Data Table */}
       <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] overflow-hidden">
@@ -422,17 +460,31 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                           {job.status === 'completed' && hasActiveServerFile && onDownloadJob ? (
                             <button
                               type="button"
-                              onClick={() => onDownloadJob(job)}
+                              disabled={downloadingId === job.id}
+                              onClick={() => void handleTriggerJobDownload(job)}
+                              data-testid={`history-download-job-${job.id}`}
                               aria-label={`Unduh hasil ${job.id}`}
                               title={
                                 lang === 'id'
                                   ? `Unduh hasil konversi (retensi ${retention.shortLabelId})`
                                   : `Download converted file (${retention.shortLabelEn} retention)`
                               }
-                              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium transition-colors cursor-pointer"
+                              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-medium transition-colors cursor-pointer"
                             >
-                              <Download className="w-3 h-3 shrink-0" />
-                              <span>{lang === 'id' ? 'Unduh' : 'Download'}</span>
+                              {downloadingId === job.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              ) : (
+                                <Download className="w-3 h-3 shrink-0" />
+                              )}
+                              <span>
+                                {downloadingId === job.id
+                                  ? lang === 'id'
+                                    ? 'Menyiapkan...'
+                                    : 'Preparing...'
+                                  : lang === 'id'
+                                    ? 'Unduh'
+                                    : 'Download'}
+                              </span>
                             </button>
                           ) : null}
 

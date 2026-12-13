@@ -1549,9 +1549,30 @@ export function triggerBlobDownload(blob: Blob, fileName: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   setTimeout(() => {
-    document.body.removeChild(anchor);
+    if (anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
     URL.revokeObjectURL(url);
-  }, 500);
+  }, 60_000);
+}
+
+/**
+ * Triggers an instant native browser download for HTTP(S) endpoints returning
+ * `Content-Disposition: attachment` without buffering the whole payload into a JS Blob.
+ */
+export function triggerStreamingFileDownload(url: string, fileName: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.rel = 'noopener noreferrer';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  setTimeout(() => {
+    if (anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    }
+  }, 2000);
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Globe,
   Link2,
@@ -383,6 +384,24 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
                   </p>
 
                   <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
+                    <a
+                      href={retention.expired ? undefined : linkMode === 'cdn' ? share.cdnDirectUrl : share.downloadUrl}
+                      download={share.fileName}
+                      target={linkMode === 'cdn' ? '_blank' : undefined}
+                      rel={linkMode === 'cdn' ? 'noopener noreferrer' : undefined}
+                      aria-disabled={retention.expired}
+                      onClick={(e) => {
+                        if (retention.expired) e.preventDefault();
+                      }}
+                      data-testid="share-modal-download-btn"
+                      className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors whitespace-nowrap ${
+                        retention.expired ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+                      }`}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{lang === 'id' ? 'Unduh Berkas' : 'Download File'}</span>
+                    </a>
+
                     <button
                       type="button"
                       disabled={retention.expired}

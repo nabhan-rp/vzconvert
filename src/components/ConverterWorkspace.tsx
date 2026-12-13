@@ -100,6 +100,9 @@ interface ConverterWorkspaceProps {
   }) => Promise<void>;
   mergeRunning?: boolean;
   onShareItem: (id: string) => Promise<void>;
+  onDownloadOffloadedItem?: (id: string) => Promise<void>;
+  onReconcileRemoteItem?: (id: string) => Promise<void>;
+  downloadingItemId?: string | null;
   onPurgeItemNow?: (id: string) => Promise<void>;
   zipBundling: boolean;
   authUser: AuthSessionUser;
@@ -172,6 +175,9 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   onMergeSelected,
   mergeRunning = false,
   onShareItem,
+  onDownloadOffloadedItem,
+  onReconcileRemoteItem,
+  downloadingItemId = null,
   onPurgeItemNow,
   zipBundling,
   authUser,
@@ -1106,6 +1112,16 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                               ({item.result.durationMs} ms)
                             </span>
                           </>
+                        ) : item.status === 'offloaded' &&
+                          item.lifecyclePhase === 'completed' &&
+                          (item.remoteOutputBytes != null || item.remoteDurationMs != null) ? (
+                          <>
+                            <span>·</span>
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              {item.remoteOutputBytes != null ? formatBytes(item.remoteOutputBytes) : null}
+                              {item.remoteDurationMs != null ? ` (${item.remoteDurationMs} ms)` : ''}
+                            </span>
+                          </>
                         ) : null}
                         {item.reusedR2Source ? (
                           <>
@@ -1408,6 +1424,150 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                             </button>
                           ) : null}
                         </>
+                      ) : item.status === 'offloaded' && item.lifecyclePhase === 'completed' ? (
+                        <>
+                          {item.optionsDirty && onReconvertItem ? (
+                            <button
+                              type="button"
+                              onClick={() => onReconvertItem(item.id)}
+                              data-testid={`queue-reconvert-btn-${item.id}`}
+                              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>{lang === 'id' ? 'Konversi Ulang' : 'Re-convert'}</span>
+                            </button>
+                          ) : null}
+                          {(() => {
+                            const activeShare =
+                              item.shareLink && !isShareExpired(item.shareLink.expiresAt, nowMs)
+                                ? item.shareLink
+                                : null;
+                            const effectiveExp = activeShare?.expiresAt || item.serverExpiresAt || null;
+                            const shareState = effectiveExp
+                              ? computeShareRetentionState({
+                                  expiresAt: effectiveExp,
+                                  retentionSeconds:
+                                    activeShare?.retentionSeconds ||
+                                    item.serverRetentionSeconds ||
+                                    resolveDynamicRetentionPolicy({
+                                      sourceFormat: item.sourceExt,
+                                      targetFormat: item.targetExt,
+                                      fileName: item.file.name,
+                                      sizeBytes: effectiveItemBytes,
+                                    }).retentionSeconds,
+                                  fileLandedAt: activeShare?.fileLandedAt || null,
+                                  createdAt: activeShare?.createdAt || null,
+                                  timerOrigin: activeShare?.timerOrigin || 'server_job',
+                                  lang,
+                                  nowMs,
+                                })
+                              : null;
+
+                            return (
+                              <button
+                                type="button"
+                                disabled={!item.remoteJobId || Boolean(item.purgedFromServer)}
+                                onClick={() => onShareItem(item.id)}
+                                data-testid={`workspace-share-btn-${item.id}`}
+                                title={
+                                  activeShare && shareState && !shareState.expired
+                                    ? lang === 'id'
+                                      ? `Buka tautan aktif · Sisa ${shareState.compactRemainingText} · Habis ${shareState.expiresClockLabel}`
+                                      : `Open active link · ${shareState.compactRemainingText} left · Until ${shareState.expiresClockLabel}`
+                                    : shareState && !shareState.expired
+                                      ? lang === 'id'
+                                        ? `Aktifkan tautan berbagi (mengikuti sisa retensi server · Habis ${shareState.expiresClockLabel})`
+                                        : `Activate share link (inherits server retention · Until ${shareState.expiresClockLabel})`
+                                      : lang === 'id'
+                                        ? 'Aktifkan tautan berbagi dari hasil server'
+                                        : 'Activate share link from server output'
+                                }
+                                className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                                  activeShare
+                                    ? shareState?.expiringSoon
+                                      ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300'
+                                      : 'border-[#2563EB] bg-blue-50 text-[#1D4ED8] dark:bg-blue-500/20 dark:text-blue-300'
+                                    : 'border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B]'
+                                }`}
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                                <span className={activeShare ? 'font-mono tabular-nums' : undefined}>
+                                  {activeShare && shareState && !shareState.expired
+                                    ? lang === 'id'
+                                      ? `Tautan · ${shareState.compactRemainingText}`
+                                      : `Link · ${shareState.compactRemainingText}`
+                                    : lang === 'id'
+                                      ? 'Bagikan'
+                                      : 'Share'}
+                                </span>
+                              </button>
+                            );
+                          })()}
+                          {onDownloadOffloadedItem && item.remoteJobId && !item.purgedFromServer ? (
+                            <button
+                              type="button"
+                              disabled={downloadingItemId === item.id}
+                              onClick={() => onDownloadOffloadedItem(item.id)}
+                              data-testid={`workspace-offloaded-download-${item.id}`}
+                              className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                            >
+                              {downloadingItemId === item.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {downloadingItemId === item.id
+                                  ? lang === 'id'
+                                    ? 'Menyiapkan...'
+                                    : 'Preparing...'
+                                  : t.queue.download}
+                              </span>
+                            </button>
+                          ) : null}
+                          {onPurgeItemNow ? (
+                            <button
+                              type="button"
+                              onClick={() => onPurgeItemNow(item.id)}
+                              data-testid={`workspace-purge-now-${item.id}`}
+                              title={
+                                lang === 'id'
+                                  ? 'Hapus permanen berkas dari server & memori browser sekarang juga'
+                                  : 'Permanently delete file from server & browser memory right now'
+                              }
+                              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-red-200 dark:border-red-500/35 bg-red-50/80 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{lang === 'id' ? 'Hapus Permanen' : 'Delete Now'}</span>
+                            </button>
+                          ) : null}
+                        </>
+                      ) : item.status === 'offloaded' ? (
+                        <div className="inline-flex items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#2563EB] dark:text-blue-400">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>
+                              {item.lifecyclePhase === 'processing'
+                                ? lang === 'id'
+                                  ? 'Diproses di cloud'
+                                  : 'Processing in cloud'
+                                : lang === 'id'
+                                  ? 'Menunggu status cloud'
+                                  : 'Awaiting cloud status'}
+                            </span>
+                          </span>
+                          {onReconcileRemoteItem && item.remoteJobId ? (
+                            <button
+                              type="button"
+                              onClick={() => onReconcileRemoteItem(item.id)}
+                              data-testid={`workspace-reconcile-btn-${item.id}`}
+                              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 dark:border-[#2A303E] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C212B] transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>{lang === 'id' ? 'Periksa Status' : 'Check Status'}</span>
+                            </button>
+                          ) : null}
+                        </div>
                       ) : (
                         <button
                           type="button"
@@ -1448,7 +1608,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                         </button>
                       )}
 
-                      {!(item.status === 'completed' && item.result && onPurgeItemNow) ? (
+                      {!(((item.status === 'completed' && item.result) || (item.status === 'offloaded' && item.lifecyclePhase === 'completed')) && onPurgeItemNow) ? (
                         <button
                           type="button"
                           onClick={() => onRemoveItem(item.id)}
@@ -1482,7 +1642,9 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                   ) : null}
 
                   {/* Live Queue & Processing Status Card */}
-                  {item.status === 'converting' &&
+                  {(item.status === 'converting' ||
+                    (item.status === 'offloaded' &&
+                      (lifecycle.phase === 'queued' || lifecycle.phase === 'processing'))) &&
                   (lifecycle.phase === 'queued' || lifecycle.phase === 'processing') &&
                   (isCloudOnly || item.queueTelemetry) ? (() => {
                     const resolvedPool =
@@ -1531,19 +1693,49 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                       sourceFormat: item.sourceExt,
                       targetFormat: item.targetExt,
                       fileName: item.file.name,
-                      sizeBytes: item.remoteProbedSizeBytes || item.file.size,
+                      sizeBytes: Math.max(
+                        item.remoteProbedSizeBytes || item.file.size,
+                        item.remoteOutputBytes || 0
+                      ),
                     });
                     const durLabel = formatRetentionDurationLabel(
-                      item.serverRetentionSeconds || itemRetention.retentionSeconds,
+                      item.serverRetentionSeconds || item.shareLink?.retentionSeconds || itemRetention.retentionSeconds,
                       lang
                     );
+                    const outputFileName = `${item.file.name.replace(/\.[^/.]+$/, '') || 'converted'}.${item.targetExt}`;
+                    if (item.lifecyclePhase === 'completed') {
+                      return (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-700 dark:text-emerald-400">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="font-mono">{outputFileName}</span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            ·{' '}
+                            {lang === 'id'
+                              ? `Selesai di cloud · auto-hapus ${durLabel} · atau klik Hapus Permanen setelah mengunduh`
+                              : `Completed in cloud · auto-delete ${durLabel} · or click Delete Now after downloading`}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (item.lifecyclePhase === 'processing') {
+                      return (
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[#2563EB] dark:text-blue-400">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>
+                            {lang === 'id'
+                              ? `Sedang diproses di server · auto-hapus ${durLabel} (status disinkronkan otomatis).`
+                              : `Processing on server · auto-deletes after ${durLabel} (status synced automatically).`}
+                          </span>
+                        </div>
+                      );
+                    }
                     return (
                       <div className="flex flex-wrap items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
                         <CloudUpload className="w-3.5 h-3.5 shrink-0" />
                         <span>
                           {lang === 'id'
-                            ? `Dalam antrean pemrosesan · auto-hapus ${durLabel} (bisa dihapus permanen kapan saja di Riwayat Job).`
-                            : `In processing queue · auto-deletes after ${durLabel} (can be permanently deleted anytime in Job History).`}
+                            ? `Dalam antrean pemrosesan · auto-hapus ${durLabel} (otomatis diperbarui saat selesai).`
+                            : `In processing queue · auto-deletes after ${durLabel} (updates automatically when done).`}
                         </span>
                       </div>
                     );

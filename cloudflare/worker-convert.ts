@@ -60,6 +60,7 @@ import {
   doesDualIdentityOwnRecord,
   evictSessionCacheByBearer,
   executeReadOnlyUserSummaryQuery,
+  extractSealedAuthBearerFromCookie,
   extractVerifiedGuestSessionId,
   isAllowedVzOrigin,
   resolveEffectiveAuthHeader,
@@ -75,6 +76,12 @@ import {
   type AuthVerifyOptions,
   type VzServiceBindingFetcher,
 } from '../src/utils/vzAuthVerify';
+import {
+  createSignedJobDownloadTicket,
+  DEFAULT_JOB_DOWNLOAD_TICKET_TTL_SECONDS,
+  mergeQueueStatusWithD1Jobs,
+  verifySignedJobDownloadTicket,
+} from '../src/utils/cloudJobSync';
 import type { AuthSessionUser } from '../src/types/converter';
 import {
   buildHumansTxt,
@@ -942,6 +949,48 @@ async function resolveWorkerAuthHeader(
     request.headers.get('Cookie'),
     resolveCookieSessionSecret(env)
   );
+}
+
+async function resolveWorkerSessionAccess(
+  request: Request,
+  env: CfConvertEnv
+): Promise<{
+  adminCheck: Awaited<ReturnType<typeof verifyAdminAccess>>;
+  resolvedAuth: { authHeader: string | null; source: 'header' | 'cookie' | 'none' };
+}> {
+  const authOptions = resolveWorkerAuthOptions(env);
+  const expectedEcosystemSecret = env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET;
+  const adminSecretHeader = request.headers.get('X-VZ-Admin-Secret');
+  const resolvedAuth = await resolveWorkerAuthHeader(request, env);
+  const adminCheck = await verifyAdminAccess({
+    authHeader: resolvedAuth.authHeader,
+    adminSecretHeader,
+    expectedEcosystemSecret,
+    authOptions,
+  });
+
+  if (!adminCheck.authorized && !adminCheck.user.isAuthenticated && resolvedAuth.source === 'header') {
+    const cookieBearer = await extractSealedAuthBearerFromCookie(
+      request.headers.get('Cookie'),
+      resolveCookieSessionSecret(env)
+    );
+    if (cookieBearer && cookieBearer !== resolvedAuth.authHeader) {
+      const cookieAdminCheck = await verifyAdminAccess({
+        authHeader: cookieBearer,
+        adminSecretHeader,
+        expectedEcosystemSecret,
+        authOptions,
+      });
+      if (cookieAdminCheck.authorized || cookieAdminCheck.user.isAuthenticated) {
+        return {
+          adminCheck: cookieAdminCheck,
+          resolvedAuth: { authHeader: cookieBearer, source: 'cookie' },
+        };
+      }
+    }
+  }
+
+  return { adminCheck, resolvedAuth };
 }
 
 async function resolveWorkerGuestSession(
@@ -2027,11 +2076,8 @@ async function handleWorkerFetch(
       if (!allowed) {
         return jsonResponse({ error: 'Terlalu banyak permintaan verifikasi sesi. Silakan tunggu sebentar.' }, 429, origin);
       }
-      const resolvedAuth = await resolveWorkerAuthHeader(request, env);
-      const user = await verifyVzAccountsBearerToken(
-        resolvedAuth.authHeader,
-        resolveWorkerAuthOptions(env)
-      );
+      const { adminCheck, resolvedAuth } = await resolveWorkerSessionAccess(request, env);
+      const user = adminCheck.user;
       let recoveredLegacyCount = 0;
       let pendingGuestClaim: PendingGuestClaimSummary = { count: 0, sampleFileNames: [], jobIds: [] };
       const extraHeaders: Record<string, string | string[] | null | undefined> = {
@@ -2386,12 +2432,7 @@ async function handleWorkerFetch(
     // ── Live Multi-Slot Pool Capacity & Anonymized Queue Status Telemetry ──
     if (url.pathname === '/api/v1/queue/status' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const session = adminCheck.user;
       const guestSess = !adminCheck.authorized && !session.isAuthenticated
         ? await resolveWorkerGuestSession(request, env, false)
@@ -2404,6 +2445,7 @@ async function handleWorkerFetch(
 
       const authorizedJobIds: string[] = [];
       const priorityByJobId: Record<string, JobPriorityTier> = {};
+      const d1JobsById: Record<string, ServerConversionJob> = {};
 
       for (const jid of rawJobIds) {
         const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jid).first();
@@ -2412,6 +2454,7 @@ async function handleWorkerFetch(
         if (canActorAccessJob(job, session, adminCheck.authorized, guestSess.guestSessionId)) {
           authorizedJobIds.push(job.id);
           priorityByJobId[job.id] = job.priorityTier || 'standard';
+          d1JobsById[job.id] = job;
         }
       }
 
@@ -2420,7 +2463,9 @@ async function handleWorkerFetch(
         priorityByJobId,
       });
       if (doStatus) {
-        return jsonResponse(doStatus, 200, origin, { 'Cache-Control': 'private, no-store' });
+        return jsonResponse(mergeQueueStatusWithD1Jobs(doStatus, d1JobsById), 200, origin, {
+          'Cache-Control': 'private, no-store',
+        });
       }
 
       // Fallback when JOB_TRACKER_DO is not bound: synthesize a hybrid-aware coordinator snapshot
@@ -2428,18 +2473,15 @@ async function handleWorkerFetch(
         authorizedJobIds: new Set(authorizedJobIds),
         priorityByJobId: new Map(Object.entries(priorityByJobId)),
       });
-      return jsonResponse(fallback, 200, origin, { 'Cache-Control': 'private, no-store' });
+      return jsonResponse(mergeQueueStatusWithD1Jobs(fallback, d1JobsById), 200, origin, {
+        'Cache-Control': 'private, no-store',
+      });
     }
 
     // ── List Scoped Conversion Jobs (Dual-Identity Lookup & Strict Per-User / Per-Guest Isolation) ──
     if (url.pathname === '/api/v1/convert/jobs' && request.method === 'GET') {
       await ensureD1Schema(env.CONVERT_DB);
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const session = adminCheck.user;
 
       let rows: Record<string, unknown>[] = [];
@@ -2508,22 +2550,17 @@ async function handleWorkerFetch(
       });
     }
 
-    // ── Download Completed Cloud Job Output (Strict Ownership Enforcement) ──
-    const downloadJobMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})\/download$/);
-    if (downloadJobMatch && request.method === 'GET') {
-      const jobId = downloadJobMatch[1];
+    // ── Mint Short-Lived Signed Streaming Download Ticket for Native Browser Downloads ──
+    const downloadTicketMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})\/download-ticket$/);
+    if (downloadTicketMatch && request.method === 'POST') {
+      const jobId = downloadTicketMatch[1];
       await ensureD1Schema(env.CONVERT_DB);
       const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jobId).first();
       if (!row) {
         return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
       }
       const job = mapDbRowToJob(row);
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const session = adminCheck.user;
       const guestSess = !adminCheck.authorized && !session.isAuthenticated
         ? await resolveWorkerGuestSession(request, env, false)
@@ -2538,17 +2575,100 @@ async function handleWorkerFetch(
       if (!safeKey || !env.CONVERT_TEMP_R2) {
         return jsonResponse({ error: 'Berkas hasil konversi sementara sudah kedaluwarsa atau tidak tersedia di R2.' }, 404, origin);
       }
-      const r2Obj = await env.CONVERT_TEMP_R2.get(safeKey);
-      if (!r2Obj) {
-        return jsonResponse({ error: 'Berkas hasil konversi tidak ditemukan di penyimpanan sementara R2 (retensi 3 jam).' }, 404, origin);
+      let r2Size = job.outputBytes || 0;
+      if (env.CONVERT_TEMP_R2.head) {
+        const head = await env.CONVERT_TEMP_R2.head(safeKey);
+        if (!head) {
+          return jsonResponse({ error: 'Berkas hasil konversi tidak ditemukan di penyimpanan sementara R2 (retensi 1–3 jam).' }, 404, origin);
+        }
+        r2Size = head.size;
+      }
+      const expiresAtEpochSec = Math.floor(Date.now() / 1000) + DEFAULT_JOB_DOWNLOAD_TICKET_TTL_SECONDS;
+      const ticket = await createSignedJobDownloadTicket({
+        jobId: job.id,
+        expiresAtEpochSec,
+        secret: resolveInternalHmacSecret(env),
+      });
+      const safeBaseName = sanitizeShareFileName(
+        `${job.inputFileName.replace(/\.[^/.]+$/, '') || 'converted'}.${job.targetFormat}`
+      );
+      return jsonResponse(
+        {
+          ok: true,
+          downloadUrl: `/api/v1/convert/jobs/${encodeURIComponent(job.id)}/download?dt=${encodeURIComponent(ticket)}`,
+          fileName: safeBaseName,
+          sizeBytes: r2Size,
+          expiresInSeconds: DEFAULT_JOB_DOWNLOAD_TICKET_TTL_SECONDS,
+        },
+        200,
+        origin,
+        { 'Cache-Control': 'private, no-store' }
+      );
+    }
+
+    // ── Download Completed Cloud Job Output (Strict Ownership or Signed Ticket Enforcement) ──
+    const downloadJobMatch = url.pathname.match(/^\/api\/v1\/convert\/jobs\/([a-zA-Z0-9_-]{4,64})\/download$/);
+    if (downloadJobMatch && (request.method === 'GET' || request.method === 'HEAD')) {
+      const jobId = downloadJobMatch[1];
+      await ensureD1Schema(env.CONVERT_DB);
+      const row = await env.CONVERT_DB.prepare('SELECT * FROM conversion_jobs WHERE id = ?').bind(jobId).first();
+      if (!row) {
+        return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
+      }
+      const job = mapDbRowToJob(row);
+      const downloadTicket = (url.searchParams.get('dt') || '').trim();
+      const hasValidTicket = downloadTicket
+        ? await verifySignedJobDownloadTicket({
+            token: downloadTicket,
+            jobId: job.id,
+            secret: resolveInternalHmacSecret(env),
+          })
+        : false;
+      if (!hasValidTicket) {
+        const { adminCheck } = await resolveWorkerSessionAccess(request, env);
+        const session = adminCheck.user;
+        const guestSess = !adminCheck.authorized && !session.isAuthenticated
+          ? await resolveWorkerGuestSession(request, env, false)
+          : { guestSessionId: null, setCookieHeader: null };
+        if (!canActorAccessJob(job, session, adminCheck.authorized, guestSess.guestSessionId)) {
+          return jsonResponse({ error: 'Akses ditolak (403). Job ini milik pengguna lain.' }, 403, origin);
+        }
+      }
+      if (job.status !== 'completed') {
+        return jsonResponse({ error: `Output belum siap diunduh (status saat ini: ${job.status}).` }, 409, origin);
+      }
+      const safeKey = sanitizeR2ObjectKey(job.r2OutputKey);
+      if (!safeKey || !env.CONVERT_TEMP_R2) {
+        return jsonResponse({ error: 'Berkas hasil konversi sementara sudah kedaluwarsa atau tidak tersedia di R2.' }, 404, origin);
       }
       const targetSpec = getFormatSpec(job.targetFormat);
       const safeBaseName = sanitizeShareFileName(
         `${job.inputFileName.replace(/\.[^/.]+$/, '') || 'converted'}.${job.targetFormat}`
       );
+      if (request.method === 'HEAD') {
+        const headObj = env.CONVERT_TEMP_R2.head ? await env.CONVERT_TEMP_R2.head(safeKey) : null;
+        if (env.CONVERT_TEMP_R2.head && !headObj) {
+          return jsonResponse({ error: 'Berkas hasil konversi tidak ditemukan di penyimpanan sementara R2 (retensi 3 jam).' }, 404, origin);
+        }
+        const headers = buildSecurityHeaders(origin, true);
+        headers.set('Content-Type', targetSpec?.mimeType || 'application/octet-stream');
+        headers.set('Content-Disposition', `attachment; filename="${safeBaseName}"`);
+        if (headObj && typeof headObj.size === 'number') {
+          headers.set('Content-Length', String(headObj.size));
+        }
+        headers.set('Cache-Control', 'private, no-store');
+        return new Response(null, { status: 200, headers });
+      }
+      const r2Obj = await env.CONVERT_TEMP_R2.get(safeKey);
+      if (!r2Obj) {
+        return jsonResponse({ error: 'Berkas hasil konversi tidak ditemukan di penyimpanan sementara R2 (retensi 3 jam).' }, 404, origin);
+      }
       const headers = buildSecurityHeaders(origin, true);
       headers.set('Content-Type', targetSpec?.mimeType || 'application/octet-stream');
       headers.set('Content-Disposition', `attachment; filename="${safeBaseName}"`);
+      if (typeof r2Obj.size === 'number') {
+        headers.set('Content-Length', String(r2Obj.size));
+      }
       headers.set('Cache-Control', 'private, no-store');
       const bodyPayload = r2Obj.body ?? (await r2Obj.arrayBuffer());
       return new Response(bodyPayload, { status: 200, headers });
@@ -2564,12 +2684,7 @@ async function handleWorkerFetch(
         return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
       }
       const job = mapDbRowToJob(row);
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const session = adminCheck.user;
       const guestSess = !adminCheck.authorized && !session.isAuthenticated
         ? await resolveWorkerGuestSession(request, env, false)
@@ -2759,10 +2874,8 @@ async function handleWorkerFetch(
       if (!getFormatSpec(src) || !getFormatSpec(tgt)) {
         return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
       }
-      const session = await verifyVzAccountsBearerToken(
-        (await resolveWorkerAuthHeader(request, env)).authHeader,
-        resolveWorkerAuthOptions(env)
-      );
+      const { adminCheck: mpInitAuth } = await resolveWorkerSessionAccess(request, env);
+      const session = mpInitAuth.user;
 
       const inputFileName = String(body.inputFileName || `document.${src}`).trim().slice(0, 180);
       const inputBytes = Math.max(0, Number(body.inputBytes || 0));
@@ -2935,12 +3048,7 @@ async function handleWorkerFetch(
         return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
       }
 
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const session = adminCheck.user;
 
       if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
@@ -3714,12 +3822,7 @@ async function handleWorkerFetch(
         return jsonResponse({ error: 'Format sumber atau target tidak didukung.' }, 400, origin);
       }
 
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const session = adminCheck.user;
 
       // Prevent cross-tenant arbitrary R2 bucket key reads by untrusted callers
@@ -4189,12 +4292,7 @@ async function handleWorkerFetch(
         return jsonResponse({ error: 'Job konversi tidak ditemukan.' }, 404, origin);
       }
       const job = mapDbRowToJob(jobRow);
-      const adminCheck = await verifyAdminAccess({
-        authHeader: (await resolveWorkerAuthHeader(request, env)).authHeader,
-        adminSecretHeader: request.headers.get('X-VZ-Admin-Secret'),
-        expectedEcosystemSecret: env.INTERNAL_RPC_SECRET || env.VZ_ECOSYSTEM_SHARED_SECRET,
-        authOptions: resolveWorkerAuthOptions(env),
-      });
+      const { adminCheck } = await resolveWorkerSessionAccess(request, env);
       const guestSess = !adminCheck.authorized && !adminCheck.user.isAuthenticated
         ? await resolveWorkerGuestSession(request, env, false)
         : { guestSessionId: null, setCookieHeader: null };

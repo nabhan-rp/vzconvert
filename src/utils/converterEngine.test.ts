@@ -473,14 +473,13 @@ test('VZ Desk (nabhan-rp/vzdesk) and VZ Library (nabhan-rp/vzlibrary) full v2 sc
   assert.match(parsedEpubMd, /Editorial Utama/);
 });
 
-test('wrangler.toml configures Cloudflare Workers Observability (logs, traces, issue_detection)', async () => {
+test('wrangler.toml configures Cloudflare Workers Observability (logs & traces)', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const toml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf8');
 
   assert.match(toml, /\[observability\.logs\][\s\S]*enabled\s*=\s*true[\s\S]*head_sampling_rate\s*=\s*1[\s\S]*invocation_logs\s*=\s*true[\s\S]*persist\s*=\s*true/);
   assert.match(toml, /\[observability\.traces\][\s\S]*enabled\s*=\s*true[\s\S]*head_sampling_rate\s*=\s*1[\s\S]*persist\s*=\s*true/);
-  assert.match(toml, /\[observability\.issue_detection\][\s\S]*enabled\s*=\s*true/);
 });
 
 

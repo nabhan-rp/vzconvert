@@ -692,6 +692,7 @@ function sendXhrWithUploadProgress(params: {
 
     const xhr = new XMLHttpRequest();
     xhr.open(params.method, params.url, true);
+    xhr.withCredentials = true;
 
     for (const [k, v] of Object.entries(params.headers)) {
       if (v) xhr.setRequestHeader(k, v);
@@ -815,6 +816,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
   ) {
     const reuseRes = await fetch('/api/v1/convert/jobs', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
         ...authHeaders,
         'Content-Type': 'application/json',
@@ -917,6 +919,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
   // Streams directly from File handle via zero-copy `file.slice(start, end)` without loading full file into RAM
   const initRes = await fetch('/api/v1/upload/multipart/init', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       ...authHeaders,
       'Content-Type': 'application/json',
@@ -960,6 +963,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
     try {
       await fetch('/api/v1/upload/multipart/abort', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           ...authHeaders,
           'Content-Type': 'application/json',
@@ -1037,6 +1041,7 @@ export async function uploadCloudJobWithProgressAndMultipart(
 
     const completeRes = await fetch('/api/v1/upload/multipart/complete', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
         ...authHeaders,
         'Content-Type': 'application/json',

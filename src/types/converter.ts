@@ -348,6 +348,8 @@ export interface ConversionQueueItem {
   remoteProvider?: string;
   remoteProviderLabel?: string;
   remoteProbedSizeBytes?: number | null;
+  remoteOutputBytes?: number | null;
+  remoteDurationMs?: number | null;
   serverExpiresAt?: string | null;
   serverRetentionSeconds?: number | null;
   purgedFromServer?: boolean;
