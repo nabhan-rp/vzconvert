@@ -6,6 +6,7 @@ import type { AppView, Language } from '../types/converter';
 interface BrandFooterProps {
   lang: Language;
   onSelectView: (view: AppView) => void;
+  onOpenFormatDirectory?: () => void;
   onOpenPwaModal: () => void;
   isPwaInstalled: boolean;
 }
@@ -13,6 +14,7 @@ interface BrandFooterProps {
 export const BrandFooter: React.FC<BrandFooterProps> = ({
   lang,
   onSelectView,
+  onOpenFormatDirectory,
   onOpenPwaModal,
   isPwaInstalled,
 }) => {
@@ -77,6 +79,18 @@ export const BrandFooter: React.FC<BrandFooterProps> = ({
                 {t.footer.legalHeading}
               </h3>
               <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
+                <a
+                  href="/formats"
+                  onClick={(e) => {
+                    if (onOpenFormatDirectory) {
+                      e.preventDefault();
+                      onOpenFormatDirectory();
+                    }
+                  }}
+                  className="font-medium text-[#2563EB] dark:text-blue-400 hover:underline underline-offset-2 cursor-pointer"
+                >
+                  {lang === 'id' ? 'Direktori 286 Format' : '286 Format Directory'}
+                </a>
                 <button
                   type="button"
                   onClick={onOpenPwaModal}

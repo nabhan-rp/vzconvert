@@ -7,12 +7,16 @@
 import {
   ALL_FORMATS,
   FORMAT_CATEGORIES,
+  getCategorySeoSlug,
   getFormatSpec,
+  getSupportedTargets,
   normalizeExtension,
   resolveDynamicSeoMeta,
   resolveExecutionTier,
+  resolveFormatCategoryFromSlug,
 } from '../data/formats';
 import { APP_VERSION, CHANGELOG_ENTRIES, ECOSYSTEM_LINKS, LEGAL_CONTACTS } from '../data/i18n';
+import { renderDynamicOgCardPng, type OgPngCardContent } from './ogPngRenderer';
 
 function escapeXml(value: string): string {
   return value
@@ -21,6 +25,15 @@ function escapeXml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function renderAdaptiveMonogramSvg(size = 64): string {
@@ -47,38 +60,42 @@ export interface OgCardRenderParams {
   from?: string | null;
   to?: string | null;
   view?: string | null;
+  category?: string | null;
 }
 
 function tierBadgeLabel(tier: string): { code: string; label: string; color: string } {
   switch (tier) {
     case 'cf_niche_container':
       return {
-        code: 'TIER 4 · NICHE ENGINE (STANDARD-1)',
-        label: 'Calibre · Inkscape · GNU LibreDWG + ezdxf (Scale-to-Zero 1m)',
+        code: 'VEKTOR, CAD & E-BOOK · STUDIO KONVERSI',
+        label: 'Dukung CDR, AI, INDD, DWG, DXF & EPUB · Auto-Hapus 3J',
         color: '#C084FC',
       };
     case 'azure_media_worker':
       return {
-        code: 'TIER 3 · HYBRID FFMPEG ENGINE',
-        label: 'Cloudflare MediaFfmpegContainer (standard-2) + Failover',
+        code: 'VIDEO, AUDIO & ARSIP BESAR · PROSES AMAN',
+        label: 'Konversi MP4, WEBM, MP3, RAR & ZST · Auto-Hapus 3 Jam',
         color: '#FBBF24',
       };
     case 'cf_container':
       return {
-        code: 'TIER 2 · OFFICE, OCR & ASSET ENGINE',
-        label: 'LibreOffice nogui · Pandoc · Tesseract OCR 6 Bahasa · LibRaw',
+        code: 'DOKUMEN, PDF OCR & FOTO RAW · PRESISI TINGGI',
+        label: 'Dukung DOCX, PDF OCR 6 Bahasa & RAW · Auto-Hapus 1 Jam',
         color: '#34D399',
       };
     default:
       return {
-        code: 'TIER 1 · BROWSER & EDGE ENGINE',
-        label: 'Pemrosesan Instan WebAssembly & Canvas (Zero Server Upload)',
+        code: 'KONVERSI INSTAN DI BROWSER · PRIVASI PENUH',
+        label: 'Pemrosesan Cepat di Perangkat · Tanpa Simpan Permanen',
         color: '#60A5FA',
       };
   }
 }
 
-export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string {
+function resolveOgCardContent(params: OgCardRenderParams = {}): {
+  content: OgPngCardContent;
+  accentColor: string;
+} {
   const rawPath = (params.pathname || '/').trim() || '/';
   const seo = resolveDynamicSeoMeta(rawPath);
   const srcExt = normalizeExtension(params.from || seo.sourceExt || '');
@@ -87,60 +104,110 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
   const tgtSpec = tgtExt ? getFormatSpec(tgtExt) : undefined;
 
   const totalFormats = ALL_FORMATS.length;
-  let kicker = `convert.vz.gay · ${APP_VERSION} · Galbay SSO`;
-  let headline = 'Konverter File Multi-Ekstensi & OCR 2-Mode';
-  let subheadline = `${totalFormats} Format · 12 Kategori · Adobe & Corel · Hybrid 4-Pool CF ↔ Azure · Auto-Hapus 3 Jam`;
-  let accentBadge = `${totalFormats} EKSTENSI · 12 KATEGORI · REST API V1 · 50:50 HYBRID`;
-  let accentDetail = 'Terintegrasi dengan VZ Desk, VZ Forms, VZ Builder, VZ Work & VZ Files';
+  let kicker = `convert.vz.gay · ${APP_VERSION} · Konverter Online`;
+  let headline = 'Konverter File Online, PDF Studio & OCR';
+  let subheadline = `${totalFormats} Format · 12 Kategori · Auto-Hapus 1-3 Jam`;
+  let accentBadge = `${totalFormats} EKSTENSI · 12 KATEGORI · PDF STUDIO · MEDIA LITE`;
+  let accentDetail = 'DOCX ke PDF · RAR ke ZIP · OCR PDF · Ekosistem vz.gay';
   let accentColor = '#60A5FA';
+
+  const resolvedCatId =
+    (params.category ? resolveFormatCategoryFromSlug(params.category) : undefined) || seo.categoryId;
 
   if (srcSpec && tgtSpec) {
     const tier = resolveExecutionTier(srcSpec.ext, tgtSpec.ext, 5 * 1024 * 1024, Boolean(srcSpec.supportsOcr));
     const tierMeta = tierBadgeLabel(tier);
     kicker = `convert.vz.gay/${srcSpec.ext}-ke-${tgtSpec.ext} · ${APP_VERSION}`;
-    headline = `Konversi ${srcSpec.ext.toUpperCase()} → ${tgtSpec.ext.toUpperCase()}`;
-    subheadline = `${srcSpec.label} ke ${tgtSpec.label} · ${srcSpec.supportsOcr ? 'Mendukung OCR 2-Mode (Ekstrak & Searchable PDF)' : 'Presisi Tinggi & Cepat'}`;
+    headline = `Konversi ${srcSpec.ext.toUpperCase()} -> ${tgtSpec.ext.toUpperCase()}`;
+    subheadline = `${srcSpec.ext.toUpperCase()} ke ${tgtSpec.ext.toUpperCase()} · ${srcSpec.supportsOcr ? 'OCR 2-Mode & Auto-Hapus 1-3 Jam' : 'Cepat, Aman & Auto-Hapus 1-3 Jam'}`;
     accentBadge = tierMeta.code;
     accentDetail = tierMeta.label;
     accentColor = tierMeta.color;
+  } else if (resolvedCatId) {
+    const catMeta = FORMAT_CATEGORIES.find((c) => c.id === resolvedCatId);
+    const catCount = ALL_FORMATS.filter((f) => f.category === resolvedCatId).length;
+    if (catMeta) {
+      kicker = `convert.vz.gay/formats/${getCategorySeoSlug(resolvedCatId)} · Direktori Format`;
+      headline = `Konverter ${catMeta.label.id} (${catCount} Format)`;
+      subheadline = `${catCount} Format ${catMeta.label.id} · Konversi Silang N ke M`;
+      accentBadge = `DIREKTORI ${catMeta.label.id.toUpperCase()} · ${catCount} EKSTENSI`;
+      accentDetail = catMeta.commonConversions
+        .map((p) => `${p.from.toUpperCase()} ke ${p.to.toUpperCase()}`)
+        .join(' · ');
+      accentColor = '#60A5FA';
+    }
+  } else if (rawPath === '/formats' || rawPath === '/katalog-format' || params.view === 'formats') {
+    kicker = `convert.vz.gay/formats · Direktori ${totalFormats} Format`;
+    headline = `Direktori ${totalFormats} Format Konversi`;
+    subheadline = '12 Kategori: Dokumen, RAW, Video, CDR, DWG & .vz*';
+    accentBadge = `MATRIKS N-TO-M · ${totalFormats} FORMAT LINTAS 12 KATEGORI`;
+    accentDetail = 'DOCX ke PDF · RAR ke ZIP · CDR ke SVG · DWG ke DXF';
+    accentColor = '#60A5FA';
   } else if (rawPath === '/changelog' || params.view === 'changelog') {
-    kicker = `convert.vz.gay/changelog · Riwayat Versi Pengembangan`;
+    kicker = `convert.vz.gay/changelog · Catatan Rilis`;
     headline = `Changelog & Rilis ${APP_VERSION}`;
-    subheadline = `Riwayat SemVer v0.1.0-dev s.d. ${APP_VERSION} · ${totalFormats} Format Adobe/Corel, OCR 2-Mode & 50:50 Hybrid Azure`;
-    accentBadge = `SEMVER RELEASE LOG · V0.1.0-DEV → ${APP_VERSION.toUpperCase()}`;
-    accentDetail = '286 Format · OCR Searchable PDF + PIN Anti-Copy · PDF Studio + VZ Forms · 4-Pool CF ↔ Azure';
+    subheadline = `Rilis v0.1.0-dev - ${APP_VERSION} · ${totalFormats} Format & OCR`;
+    accentBadge = `SEMVER RELEASE LOG · V0.1.0-DEV -> ${APP_VERSION.toUpperCase()}`;
+    accentDetail = '286 Format · OCR Searchable PDF · Media Studio Lite';
     accentColor = '#34D399';
   } else if (rawPath === '/pdf-studio' || params.view === 'pdf-studio') {
-    kicker = `convert.vz.gay/pdf-studio · PDF Studio Lengkap & OCR 2-Mode`;
-    headline = 'PDF Studio, Searchable PDF & VZ Forms';
-    subheadline = 'Organize, Merge, Split, Compress, Sign, Redact, Compare, Repair, Translate & OCR 2-Mode + PIN Anti-Copy';
+    kicker = `convert.vz.gay/pdf-studio · PDF Studio & OCR 2-Mode`;
+    headline = 'PDF Studio, Searchable PDF & OCR';
+    subheadline = 'Gabung, Kompres, Tanda Tangan & OCR 2-Mode + PIN';
     accentBadge = 'PDF STUDIO LENGKAP + OCR 2-MODE (DUAL-LAYER & REFLOWED)';
-    accentDetail = '6 Bahasa OCR · Anti-Copy PIN (qpdf) · Ekspor Skema .vzform ke forms.vz.gay';
+    accentDetail = '6 Bahasa OCR · PIN Anti-Copy · Ekspor .vzform';
+    accentColor = '#34D399';
   } else if (rawPath === '/media-studio' || params.view === 'media-studio') {
-    kicker = `convert.vz.gay/media-studio · Media Studio Lite (Foto, Vektor, Video & Audio)`;
+    kicker = `convert.vz.gay/media-studio · Media Studio Lite`;
     headline = 'Media Studio Lite & Kanvas Visual';
-    subheadline = 'Crop Interaktif, Putar, Upscale Tajam, Render Ulang SVG/Vektor, Trim Video & Gelombang Audio Lokal';
-    accentBadge = 'KANVAS VISUAL INTERAKTIF · FOTO · VEKTOR · VIDEO · AUDIO';
-    accentDetail = 'Pratinjau & pengeditan cepat di browser; Studio penuh segera hadir di media.vz.gay / studio.vz.gay';
+    subheadline = 'Crop Foto, Upscale SVG, Trim Video & Audio Browser';
+    accentBadge = 'KANVAS VISUAL · FOTO · VEKTOR SVG · VIDEO · AUDIO';
+    accentDetail = 'Editor cepat · Studio penuh di studio.vz.gay';
+    accentColor = '#FBBF24';
   } else if (rawPath === '/vz-package' || params.view === 'vz-package') {
     kicker = `convert.vz.gay/vz-package · VZ Open Package v2.0.0`;
     headline = 'Inspektor & Konverter Paket .vz*';
-    subheadline = '17 Format .vz* VZ Desk, .vzcite, .vzdesk & Cadangan Terenkripsi .vzbk VZ Builder';
+    subheadline = '20 Format Native (.vzdoc, .vzform, .vzbk) ke PDF/ZIP';
     accentBadge = '20 FORMAT NATIVE EKOSISTEM VZ.GAY';
-    accentDetail = 'Verifikasi SHA-256 · Sanitasi Anti-Zip-Slip · Konversi ke PDF/DOCX/XLSX/ZIP';
+    accentDetail = 'Verifikasi SHA-256 · Konversi Instan di Browser';
+    accentColor = '#C084FC';
   } else if (rawPath === '/api-docs' || rawPath === '/ecosystem' || params.view === 'ecosystem') {
-    kicker = `convert.vz.gay/api-docs · REST API v1 & Service Binding RPC`;
-    headline = 'Portal API v1 & Integrasi Ekosistem';
-    subheadline = 'ConverterRPC Service Binding · Hybrid 4-Pool CF ↔ Azure (50:50) · Webhook HMAC-SHA256';
-    accentBadge = 'REST API V1 · CLOUDFLARE WORKERS + AZURE CONTAINER APPS';
-    accentDetail = 'Terhubung dengan desk.vz.gay, forms.vz.gay, builder.vz.gay, work.vz.gay & files.vz.gay';
+    kicker = `convert.vz.gay/api-docs · REST API v1`;
+    headline = 'Portal API v1 & Ekosistem vz.gay';
+    subheadline = 'Otomasi Konversi 286 Format & Webhook HMAC-SHA256';
+    accentBadge = 'REST API V1 · KONVERSI OTOMATIS & WEBHOOK TERVERIFIKASI';
+    accentDetail = 'Terhubung ke desk, forms, builder & studio.vz.gay';
   } else if (rawPath === '/legal' || params.view === 'legal') {
-    kicker = `convert.vz.gay/legal · Kepatuhan UU PDP & TLD .gay`;
-    headline = 'Privasi, Kepatuhan & Retensi 3 Jam';
-    subheadline = 'UU No. 27/2022 (UU PDP) · Zero Permanent Storage · Auto-Hapus R2 180 Menit';
+    kicker = `convert.vz.gay/legal · Kepatuhan UU PDP & Retensi`;
+    headline = 'Privasi, UU PDP & Retensi 1-3 Jam';
+    subheadline = 'Tanpa Simpan Permanen · Auto-Hapus 1-3 Jam';
     accentBadge = 'ZERO PERMANENT RETENTION · UU PDP RI';
-    accentDetail = `Operator: PT Galeri Langkah Bahagia Yuwana ("galbay") · ${LEGAL_CONTACTS.privacy}`;
+    accentDetail = `PT Galeri Langkah Bahagia Yuwana · ${LEGAL_CONTACTS.privacy}`;
   }
+
+  return {
+    content: {
+      kicker,
+      headline,
+      subheadline,
+      badge: accentBadge,
+      detail: accentDetail,
+      accentHex: accentColor,
+    },
+    accentColor,
+  };
+}
+
+export async function renderDynamicOgCardPngImage(
+  params: OgCardRenderParams = {}
+): Promise<Uint8Array> {
+  const { content } = resolveOgCardContent(params);
+  return renderDynamicOgCardPng(content);
+}
+
+export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string {
+  const { content, accentColor } = resolveOgCardContent(params);
+  const { kicker, headline, subheadline, badge: accentBadge, detail: accentDetail } = content;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" fill="none">
   <defs>
@@ -193,7 +260,7 @@ export function renderDynamicOgCardSvg(params: OgCardRenderParams = {}): string 
     <text x="798" y="54" fill="#F1F5F9" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="700">Calibre · Inkscape · CAD</text>
     <text x="798" y="72" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="11">standard-1 · Scale-to-0</text>
   </g>
-  <text x="88" y="544" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="15">PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia · Ekosistem vz.gay (desk · builder · work · files)</text>
+  <text x="88" y="544" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="15">PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia · Ekosistem vz.gay (desk · studio · work · files)</text>
 </svg>`;
 }
 
@@ -239,15 +306,16 @@ ${categoryLines}
 ## 3. Peta Rute Utama & Endpoint API / Primary Routes & API Endpoints
 
 - \`/\` — Workspace Konverter Multi-Ekstensi (${totalFormats} Format), Split/Merge Media & Arsip (ZIP-in-ZIP)
+- \`/formats\` & \`/formats/<kategori>\` — Direktori HTML Lengkap ${totalFormats} Format (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Presentasi, E-book, Arsip, Vektor, CAD, Fon & Paket VZ)
 - \`/pdf-studio\` — PDF Studio Lengkap (Organize, Merge, Split, Compress, Sign, Annotate, Crop, Redact, Flatten, Forms + VZ Forms \`forms.vz.gay\`, Compare, Repair, PDF/A, Translate 2-Mode) & OCR 2-Mode (Ekstrak Teks + Searchable PDF & PIN Anti-Copy)
-- \`/media-studio\` — Media Studio Lite (Kanvas visual crop/putar/ubah ukuran foto & vektor SVG tajam, trim video, dan gelombang audio interaktif di browser; edisi penuh coming soon di \`media.vz.gay\` / \`studio.vz.gay\`)
+- \`/media-studio\` — Media Studio Lite (Kanvas visual crop/putar/ubah ukuran foto & vektor SVG tajam, trim video, dan gelombang audio interaktif di browser; edisi penuh sedang dikembangkan di \`studio.vz.gay\`)
 - \`/vz-package\` — Inspektor & Konverter Paket Native \`.vz*\` (VZ Open Package v2.0.0) & \`.vzbk\`
 - \`/jobs\` — Riwayat & Antrean Job Konversi (Per-User Scoping)
 - \`/api-docs\` (\`/ecosystem\`) — Dokumentasi REST API v1, Sandbox & Integrasi Ekosistem (\`ConverterRPC\`)
 - \`/changelog\` — Riwayat Rilis Versi Pengembangan SemVer (\`v0.1.0-dev\` s.d. \`${APP_VERSION}\`)
 - \`/legal\` — Kebijakan Privasi (UU PDP), Syarat Layanan, Sub-Prosesor & Pelaporan Abuse/DMCA
 - \`/<asal>-ke-<tujuan>\` (mis. \`/docx-ke-pdf\`, \`/idml-ke-pdf\`, \`/cdt-ke-svg\`, \`/dwg-ke-svg\`, \`/rar-ke-zip\`, \`/zst-ke-zip\`, \`/vzdoc-ke-pdf\`) — Rute SEO Dinamis Pasangan Format
-- \`/api/og\` & \`/api/icon\` — Generator Kartu Sosial OpenGraph Dinamis (1200×630) & Ikon Monogram VZ Convert
+- \`/api/og\` & \`/api/icon\` — Generator Kartu Sosial OpenGraph Dinamis (1200×630 PNG) & Ikon Monogram VZ Convert
 - \`/api/v1/capabilities\`, \`/api/v1/convert/jobs\`, \`/api/v1/convert/batch-merge\`, \`/api/v1/translate\`, \`/api/v1/shares\`, \`/api/auth/session\`, \`/api/auth/logout\`
 
 ## 4. Keterkaitan Ekosistem vz.gay / vz.gay Ecosystem Integration
@@ -359,9 +427,11 @@ export function buildRobotsTxt(): string {
 
 User-agent: *
 Allow: /
+Allow: /formats
 Allow: /api/og
 Allow: /api/icon
 Disallow: /s/
+Disallow: /jobs
 Disallow: /api/v1/shares/
 Disallow: /api/v1/admin/
 Disallow: /api/auth/
@@ -418,15 +488,100 @@ Sitemap: https://convert.vz.gay/sitemap.xml
 `;
 }
 
+const FEATURED_SOURCE_EXTENSIONS = [
+  'pdf', 'docx', 'doc', 'odt', 'rtf', 'txt', 'md', 'html', 'djvu', 'hwp', 'hwpx', 'idml', 'indd',
+  'png', 'jpg', 'jpeg', 'webp', 'avif', 'heic', 'heif', 'gif', 'bmp', 'tif', 'tiff', 'psd', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'ico',
+  'mp4', 'webm', 'mov', 'mkv', 'avi', 'flv', 'wmv', '3gp', 'm4v', 'ts',
+  'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'aiff', 'amr',
+  'xlsx', 'xls', 'ods', 'csv', 'tsv', 'json', 'yaml', 'xml', 'numbers',
+  'pptx', 'ppt', 'odp', 'key', 'ppsx',
+  'epub', 'mobi', 'azw3', 'azw', 'cbz', 'cbr', 'fb2', 'chm',
+  'zip', '7z', 'rar', 'tar.gz', 'tar.zst', 'zst', 'tar.xz', 'lz4', 'br', 'iso',
+  'svg', 'ai', 'eps', 'cdr', 'cdt', 'cmx', 'wpg', 'vsd', 'xd', 'emf',
+  'dwg', 'dxf', 'dwf',
+  'ttf', 'otf', 'woff', 'woff2', 'eot',
+  'vzdoc', 'vzsheet', 'vzslide', 'vzform', 'vzbk', 'vzcite', 'vzdesk',
+];
+
+const CURATED_POPULAR_TARGETS: ReadonlyArray<string> = [
+  'pdf', 'docx', 'txt', 'md', 'html', 'odt',
+  'png', 'jpg', 'webp', 'avif', 'svg',
+  'mp4', 'webm', 'gif', 'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
+  'xlsx', 'csv', 'json', 'yaml', 'pptx', 'epub', 'mobi', 'azw3',
+  'zip', '7z', 'tar.zst', 'tar.gz', 'dxf', 'dwg', 'woff2', 'woff', 'ttf', 'otf',
+];
+
+export function buildPopularConversionPairs(limit = 220): Array<{ from: string; to: string }> {
+  const seen = new Set<string>();
+  const pairs: Array<{ from: string; to: string }> = [];
+
+  const pushPair = (fromRaw: string, toRaw: string) => {
+    const from = normalizeExtension(fromRaw);
+    const to = normalizeExtension(toRaw);
+    if (!from || !to || from === to) return;
+    const srcSpec = getFormatSpec(from);
+    const tgtSpec = getFormatSpec(to);
+    if (!srcSpec || !tgtSpec || !srcSpec.supportsInput || !tgtSpec.supportsOutput) return;
+    const key = `${from}->${to}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    pairs.push({ from, to });
+  };
+
+  for (const cat of FORMAT_CATEGORIES) {
+    for (const pair of cat.commonConversions) {
+      pushPair(pair.from, pair.to);
+    }
+  }
+
+  const curatedSeeds = [
+    ['docx', 'pdf'], ['pdf', 'docx'], ['pdf', 'txt'], ['pdf', 'jpg'], ['pdf', 'png'], ['pdf', 'vzform'],
+    ['jpg', 'pdf'], ['png', 'pdf'], ['jpg', 'webp'], ['png', 'webp'], ['webp', 'png'], ['heic', 'jpg'],
+    ['heic', 'png'], ['heic', 'webp'], ['avif', 'png'], ['png', 'ico'], ['svg', 'png'], ['svg', 'pdf'],
+    ['mp4', 'mp3'], ['webm', 'mp4'], ['mov', 'mp4'], ['mkv', 'mp4'], ['avi', 'mp4'], ['3gp', 'mp4'],
+    ['mp4', 'gif'], ['webm', 'gif'], ['wav', 'mp3'], ['mp3', 'wav'], ['flac', 'mp3'], ['m4a', 'mp3'],
+    ['ogg', 'mp3'], ['opus', 'mp3'], ['xlsx', 'csv'], ['csv', 'xlsx'], ['csv', 'json'], ['json', 'csv'],
+    ['yaml', 'json'], ['json', 'yaml'], ['pptx', 'pdf'], ['key', 'pptx'], ['odp', 'pdf'],
+    ['epub', 'pdf'], ['mobi', 'epub'], ['azw3', 'pdf'], ['cbz', 'pdf'], ['cbr', 'cbz'],
+    ['rar', 'zip'], ['rar', '7z'], ['7z', 'zip'], ['zst', 'zip'], ['tar.zst', 'zip'], ['tar.gz', 'zip'],
+    ['cdr', 'svg'], ['cdr', 'pdf'], ['cdt', 'svg'], ['cmx', 'svg'], ['cpt', 'png'], ['pspimage', 'png'],
+    ['wpg', 'svg'], ['ai', 'svg'], ['ai', 'pdf'], ['indd', 'pdf'], ['idml', 'pdf'], ['xd', 'svg'],
+    ['ase', 'json'], ['vsd', 'pdf'], ['dwg', 'dxf'], ['dwg', 'svg'], ['dwg', 'pdf'], ['dxf', 'dwg'],
+    ['cr3', 'jpg'], ['nef', 'jpg'], ['arw', 'jpg'], ['dng', 'jpg'], ['raf', 'jpg'],
+    ['ttf', 'woff2'], ['otf', 'ttf'], ['woff', 'woff2'],
+    ['vzdoc', 'pdf'], ['vzdoc', 'docx'], ['vzsheet', 'xlsx'], ['vzslide', 'pptx'], ['vzform', 'json'], ['vzbk', 'zip'],
+  ];
+  for (const [src, tgt] of curatedSeeds) {
+    pushPair(src, tgt);
+  }
+
+  for (const src of FEATURED_SOURCE_EXTENSIONS) {
+    if (pairs.length >= limit) break;
+    const supportedTargets = getSupportedTargets(src);
+    let addedForSrc = 0;
+    for (const tgt of CURATED_POPULAR_TARGETS) {
+      if (pairs.length >= limit || addedForSrc >= 4) break;
+      if (supportedTargets.includes(tgt)) {
+        const before = pairs.length;
+        pushPair(src, tgt);
+        if (pairs.length > before) addedForSrc += 1;
+      }
+    }
+  }
+
+  return pairs.slice(0, limit);
+}
+
 export function buildSitemapXml(): string {
-  const lastMod = '2026-12-07';
+  const lastMod = '2026-12-13';
   const coreUrls: Array<{ loc: string; priority: string; changefreq: string }> = [
     { loc: 'https://convert.vz.gay/', priority: '1.0', changefreq: 'daily' },
-    { loc: 'https://convert.vz.gay/pdf-studio', priority: '0.9', changefreq: 'weekly' },
+    { loc: 'https://convert.vz.gay/formats', priority: '0.95', changefreq: 'weekly' },
+    { loc: 'https://convert.vz.gay/pdf-studio', priority: '0.95', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/media-studio', priority: '0.9', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/vz-package', priority: '0.9', changefreq: 'weekly' },
-    { loc: 'https://convert.vz.gay/api-docs', priority: '0.9', changefreq: 'weekly' },
-    { loc: 'https://convert.vz.gay/changelog', priority: '0.9', changefreq: 'daily' },
+    { loc: 'https://convert.vz.gay/api-docs', priority: '0.85', changefreq: 'weekly' },
+    { loc: 'https://convert.vz.gay/changelog', priority: '0.85', changefreq: 'daily' },
     { loc: 'https://convert.vz.gay/legal', priority: '0.7', changefreq: 'monthly' },
     { loc: 'https://convert.vz.gay/llms.txt', priority: '0.8', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/llms-full.txt', priority: '0.8', changefreq: 'weekly' },
@@ -439,41 +594,16 @@ export function buildSitemapXml(): string {
   ];
 
   for (const cat of FORMAT_CATEGORIES) {
-    for (const pair of cat.commonConversions) {
-      coreUrls.push({
-        loc: `https://convert.vz.gay/${pair.from}-ke-${pair.to}`,
-        priority: '0.8',
-        changefreq: 'weekly',
-      });
-    }
+    const slug = getCategorySeoSlug(cat.id);
+    coreUrls.push({
+      loc: `https://convert.vz.gay/formats/${slug}`,
+      priority: '0.85',
+      changefreq: 'weekly',
+    });
   }
 
-  // Add featured Tier 4 Niche, Adobe/Corel, and Archive pairs
-  const extraPairs = [
-    'mobi-ke-epub',
-    'azw3-ke-pdf',
-    'cdr-ke-svg',
-    'cdt-ke-svg',
-    'cmx-ke-svg',
-    'cpt-ke-png',
-    'pspimage-ke-png',
-    'wpg-ke-svg',
-    'indd-ke-pdf',
-    'idml-ke-pdf',
-    'xd-ke-svg',
-    'ase-ke-json',
-    'vsd-ke-pdf',
-    'dwg-ke-dxf',
-    'dwg-ke-svg',
-    'dxf-ke-dwg',
-    'cr3-ke-jpg',
-    'heic-ke-webp',
-    'rar-ke-zip',
-    'zst-ke-zip',
-    'vzdoc-ke-docx',
-  ];
-  for (const slug of extraPairs) {
-    const loc = `https://convert.vz.gay/${slug}`;
+  for (const pair of buildPopularConversionPairs(230)) {
+    const loc = `https://convert.vz.gay/${pair.from}-ke-${pair.to}`;
     if (!coreUrls.some((u) => u.loc === loc)) {
       coreUrls.push({ loc, priority: '0.8', changefreq: 'weekly' });
     }
@@ -496,3 +626,470 @@ ${entriesXml}
 </urlset>
 `;
 }
+
+function buildRouteFaqs(pathname: string): Array<{ question: string; answer: string }> {
+  const seo = resolveDynamicSeoMeta(pathname);
+  if (seo.sourceExt && seo.targetExt) {
+    const srcUpper = seo.sourceExt.toUpperCase();
+    const tgtUpper = seo.targetExt.toUpperCase();
+    return [
+      {
+        question: `Bagaimana cara konversi ${srcUpper} ke ${tgtUpper} di VZ Convert?`,
+        answer: `Unggah atau tarik berkas .${seo.sourceExt} ke area konversi VZ Convert (convert.vz.gay/${seo.sourceExt}-ke-${seo.targetExt}), pastikan target .${seo.targetExt} terpilih, aktifkan opsi OCR atau lanjutan bila perlu, lalu klik Konversi dan unduh hasilnya.`,
+      },
+      {
+        question: `Apakah konversi ${srcUpper} ke ${tgtUpper} aman dan gratis?`,
+        answer: `Ya. Berkas ringan diproses langsung di browser tanpa diunggah ke server, sedangkan berkas besar di awan terhapus otomatis dalam 1–3 jam dan dapat dihapus permanen seketika oleh pengguna.`,
+      },
+      {
+        question: `Apakah VZ Convert mendukung OCR untuk berkas pindaian?`,
+        answer: `Ya. VZ Convert menyediakan OCR 2-Mode (Ekstrak Teks .txt/.md dan Searchable PDF Dual-Layer/Reflowed lengkap dengan kunci PIN Anti-Copy) untuk PDF, DjVu, gambar, dan kamera RAW.`,
+      },
+    ];
+  }
+
+  if (pathname === '/pdf-studio') {
+    return [
+      {
+        question: 'Fitur apa saja yang tersedia di PDF Studio & OCR VZ Convert?',
+        answer:
+          'PDF Studio menyediakan atur halaman, gabung (Merge), pisah (Split), kompresi ukuran, tanda tangan & stempel, anotasi, redaksi, bandingkan PDF, perbaikan berkas, PDF/A, terjemahan 2-Mode, ekspor skema .vzform ke forms.vz.gay, serta OCR 2-Mode dengan PIN Anti-Copy.',
+      },
+      {
+        question: 'Apa perbedaan OCR Ekstrak Teks dan Searchable PDF?',
+        answer:
+          'OCR Ekstrak Teks menghasilkan dokumen teks polos (.txt/.md), sedangkan OCR Searchable PDF membuat berkas PDF yang bisa dicari dan disalin (pilihan Dual-Layer Sandwiched atau Reflowed Clean A4) serta dapat dikunci dengan PIN Anti-Copy.',
+      },
+      {
+        question: 'Apakah berkas PDF saya disimpan permanen di server?',
+        answer:
+          'Tidak. Sebagian besar alat PDF Studio berjalan 100% lokal di browser. Jika memakai OCR awan untuk PDF pindaian besar, berkas sementara terhapus otomatis dalam 1–3 jam.',
+      },
+    ];
+  }
+
+  if (pathname === '/media-studio') {
+    return [
+      {
+        question: 'Apa bedanya Media Studio Lite di convert.vz.gay dengan studio.vz.gay?',
+        answer:
+          'Media Studio Lite di VZ Convert (convert.vz.gay/media-studio) berfokus pada penyuntingan cepat di browser: crop foto tarik-garis, putar, upscale vektor SVG tajam, trim timeline video, dan gelombang audio. Suite multi-track penuh sedang dikembangkan di studio.vz.gay.',
+      },
+      {
+        question: 'Bisakah saya mengirim hasil edit Media Studio Lite ke konverter 286 format?',
+        answer:
+          'Bisa. Setelah mengatur crop, resolusi, atau titik potong video/audio di kanvas visual, Anda dapat mengunduh langsung atau mengirimkannya ke antrean konversi VZ Convert.',
+      },
+    ];
+  }
+
+  return [
+    {
+      question: 'Apa itu VZ Convert (convert.vz.gay)?',
+      answer:
+        'VZ Convert adalah platform konverter file online Indonesia dalam ekosistem vz.gay (dioperasikan oleh PT Galeri Langkah Bahagia Yuwana / galbay) yang mendukung 286 format lintas 12 kategori, PDF Studio lengkap + OCR 2-Mode, dan Media Studio Lite.',
+    },
+    {
+      question: 'Berapa lama berkas hasil konversi disimpan di server?',
+      answer:
+        'Konversi ringan berjalan lokal di browser (0 byte di server). Berkas cloud ringan otomatis terhapus dalam 1 jam dan media/arsip besar maksimal 3 jam, atau bisa langsung dihapus permanen kapan saja.',
+    },
+    {
+      question: 'Apakah VZ Convert memiliki PDF Studio OCR dan editor media?',
+      answer:
+        'Ya. Tersedia PDF Studio lengkap dengan OCR 2-Mode (Ekstrak Teks & Searchable PDF + PIN Anti-Copy) di /pdf-studio dan Media Studio Lite di /media-studio (dengan studio penuh yang sedang dikembangkan di studio.vz.gay).',
+    },
+  ];
+}
+
+export function buildRouteJsonLd(pathname: string, baseUrl = 'https://convert.vz.gay'): string {
+  const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
+  if (cleanPath.startsWith('/s/') || cleanPath === '/jobs') {
+    return '';
+  }
+
+  const seo = resolveDynamicSeoMeta(cleanPath);
+  const canonicalUrl = `${baseUrl}${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
+  const faqs = buildRouteFaqs(cleanPath);
+
+  const breadcrumbs: Array<{ name: string; item: string }> = [
+    { name: 'Ekosistem vz.gay', item: 'https://vz.gay/' },
+    { name: 'VZ Convert', item: `${baseUrl}/` },
+  ];
+
+  if (seo.categoryId) {
+    const catMeta = FORMAT_CATEGORIES.find((c) => c.id === seo.categoryId);
+    breadcrumbs.push({ name: 'Direktori Format', item: `${baseUrl}/formats` });
+    if (catMeta) {
+      breadcrumbs.push({ name: catMeta.label.id, item: canonicalUrl });
+    }
+  } else if (seo.sourceExt && seo.targetExt) {
+    breadcrumbs.push({ name: 'Direktori Format', item: `${baseUrl}/formats` });
+    breadcrumbs.push({
+      name: `${seo.sourceExt.toUpperCase()} ke ${seo.targetExt.toUpperCase()}`,
+      item: canonicalUrl,
+    });
+  } else if (cleanPath !== '/') {
+    breadcrumbs.push({ name: seo.h1, item: canonicalUrl });
+  }
+
+  const graph: Array<Record<string, unknown>> = [
+    {
+      '@type': 'Organization',
+      '@id': 'https://vz.gay/#organization',
+      name: 'PT Galeri Langkah Bahagia Yuwana (galbay)',
+      alternateName: ['galbay', 'VZ Ecosystem', 'vz.gay'],
+      url: 'https://vz.gay',
+      logo: `${baseUrl}/favicon.svg`,
+      contactPoint: [
+        {
+          '@type': 'ContactPoint',
+          email: LEGAL_CONTACTS.privacy,
+          contactType: 'data protection officer',
+          availableLanguage: ['Indonesian', 'English'],
+        },
+        {
+          '@type': 'ContactPoint',
+          email: LEGAL_CONTACTS.legal,
+          contactType: 'legal',
+          availableLanguage: ['Indonesian', 'English'],
+        },
+        {
+          '@type': 'ContactPoint',
+          email: LEGAL_CONTACTS.abuse,
+          contactType: 'abuse and security',
+          availableLanguage: ['Indonesian', 'English'],
+        },
+      ],
+      sameAs: [
+        'https://vz.gay',
+        'https://studio.vz.gay',
+        'https://desk.vz.gay',
+        'https://forms.vz.gay',
+        'https://builder.vz.gay',
+        'https://files.vz.gay',
+        'https://data.vz.gay',
+        'https://work.vz.gay',
+      ],
+    },
+    {
+      '@type': 'WebSite',
+      '@id': `${baseUrl}/#website`,
+      url: `${baseUrl}/`,
+      name: 'VZ Convert — Konverter File Online, PDF Studio & OCR',
+      alternateName: ['convert.vz.gay', 'VZ Convert Indonesia'],
+      inLanguage: ['id-ID', 'en-US'],
+      publisher: { '@id': 'https://vz.gay/#organization' },
+      potentialAction: {
+        '@type': 'SearchAction',
+        target: `${baseUrl}/formats?q={search_term_string}`,
+        'query-input': 'required name=search_term_string',
+      },
+      description: seo.description,
+    },
+    {
+      '@type': ['WebApplication', 'SoftwareApplication'],
+      '@id': `${baseUrl}/#app`,
+      name: 'VZ Convert',
+      alternateName: 'Konverter File Online VZ Convert',
+      url: `${baseUrl}/`,
+      image: seo.ogImageUrl,
+      softwareVersion: APP_VERSION,
+      applicationCategory: 'UtilitiesApplication',
+      applicationSubCategory: 'File Converter, PDF Studio, OCR Searchable PDF, Media Studio Lite',
+      operatingSystem: 'Web Browser (Windows, macOS, Linux, Android, iOS)',
+      inLanguage: ['id-ID', 'en-US'],
+      creator: { '@id': 'https://vz.gay/#organization' },
+      knowsAbout: [
+        'Konverter File Online Indonesia',
+        'VZ Convert',
+        'PDF Studio Online',
+        'OCR Searchable PDF',
+        'Media Studio Lite',
+        'Konversi DOCX ke PDF',
+        'Ekstrak RAR ke ZIP',
+        'Konversi CorelDRAW CDR ke SVG',
+        'Konversi CAD DWG ke DXF',
+        'Konversi Video MP4 WEBM 3GP',
+      ],
+      offers: {
+        '@type': 'Offer',
+        price: '0',
+        priceCurrency: 'IDR',
+        description: 'Gratis untuk pengguna publik dan pemegang Akun VZ (myaccount.vz.gay).',
+      },
+      featureList: [
+        '286 ekstensi berkas lintas 12 kategori (Dokumen, Adobe & Corel, Gambar & Kamera RAW, Video, Audio, Spreadsheet, Slide, E-book, Arsip, Vektor, CAD, Fon & Paket VZ .vz*)',
+        'PDF Studio Lengkap (Organize, Merge, Split, Compress, Sign, Annotate, Redact, Compare, Repair, Translate 2-Mode & VZ Forms)',
+        'OCR 2-Mode: Ekstrak Teks (.txt/.md) dan Searchable PDF (Dual-Layer & Reflowed A4) + Kunci PIN Anti-Copy',
+        'Media Studio Lite: Crop foto, upscale SVG vektor tajam, trim video dan gelombang audio di browser (studio penuh dikembangkan di studio.vz.gay)',
+        'Pemrosesan lokal browser untuk berkas ringan dan auto-hapus otomatis 1–3 jam dengan opsi Hapus Permanen instan',
+      ],
+    },
+    {
+      '@type': 'BreadcrumbList',
+      '@id': `${canonicalUrl}#breadcrumbs`,
+      itemListElement: breadcrumbs.map((crumb, idx) => ({
+        '@type': 'ListItem',
+        position: idx + 1,
+        name: crumb.name,
+        item: crumb.item,
+      })),
+    },
+    {
+      '@type': 'FAQPage',
+      '@id': `${canonicalUrl}#faq`,
+      mainEntity: faqs.map((faq) => ({
+        '@type': 'Question',
+        name: faq.question,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: faq.answer,
+        },
+      })),
+    },
+  ];
+
+  if (seo.sourceExt && seo.targetExt) {
+    graph.push({
+      '@type': 'HowTo',
+      '@id': `${canonicalUrl}#howto`,
+      name: seo.h1,
+      description: seo.description,
+      step: [
+        {
+          '@type': 'HowToStep',
+          position: 1,
+          name: `Unggah berkas .${seo.sourceExt.toUpperCase()}`,
+          text: `Pilih atau seret berkas .${seo.sourceExt} dari perangkat atau tempel tautan URL di VZ Convert.`,
+        },
+        {
+          '@type': 'HowToStep',
+          position: 2,
+          name: `Pilih format tujuan .${seo.targetExt.toUpperCase()} & opsi konversi`,
+          text: `Pastikan target .${seo.targetExt} aktif, sesuaikan opsi kualitas, resolusi, atau OCR 2-Mode jika diperlukan.`,
+        },
+        {
+          '@type': 'HowToStep',
+          position: 3,
+          name: 'Konversi & unduh hasil',
+          text: `Klik tombol Konversi untuk memproses di browser atau awan lalu unduh berkas .${seo.targetExt} Anda.`,
+        },
+      ],
+    });
+  } else if (cleanPath === '/formats' || cleanPath === '/katalog-format' || seo.categoryId) {
+    const items = seo.categoryId
+      ? ALL_FORMATS.filter((f) => f.category === seo.categoryId).map((f, idx) => ({
+          '@type': 'ListItem',
+          position: idx + 1,
+          name: f.label,
+          url: `${baseUrl}/${f.ext}-ke-${getSupportedTargets(f.ext)[0] || 'pdf'}`,
+        }))
+      : FORMAT_CATEGORIES.map((cat, idx) => ({
+          '@type': 'ListItem',
+          position: idx + 1,
+          name: `${cat.label.id} (${cat.label.en})`,
+          url: `${baseUrl}/formats/${getCategorySeoSlug(cat.id)}`,
+        }));
+
+    graph.push({
+      '@type': 'CollectionPage',
+      '@id': `${canonicalUrl}#collection`,
+      name: seo.h1,
+      description: seo.description,
+      url: canonicalUrl,
+      mainEntity: {
+        '@type': 'ItemList',
+        numberOfItems: items.length,
+        itemListElement: items.slice(0, 80),
+      },
+    });
+  }
+
+  return JSON.stringify({ '@context': 'https://schema.org', '@graph': graph }).replace(
+    /<\/script/gi,
+    '<\\/script'
+  );
+}
+
+export function buildEdgeSemanticSsrHtml(pathname: string): string {
+  const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
+  if (cleanPath.startsWith('/s/') || cleanPath === '/jobs') {
+    return '';
+  }
+
+  const seo = resolveDynamicSeoMeta(cleanPath);
+  const faqs = buildRouteFaqs(cleanPath);
+  const totalFormats = ALL_FORMATS.length;
+  const popularPairs = buildPopularConversionPairs(24);
+
+  const navLinks = [
+    { href: '/', label: 'Konverter 286 Format' },
+    { href: '/formats', label: 'Direktori Format' },
+    { href: '/pdf-studio', label: 'PDF Studio & OCR' },
+    { href: '/media-studio', label: 'Media Studio Lite' },
+    { href: '/vz-package', label: 'Paket .vz*' },
+    { href: '/api-docs', label: 'API v1' },
+    { href: '/changelog', label: 'Changelog' },
+    { href: '/legal', label: 'Privasi & Legal' },
+  ];
+
+  let mainSectionHtml = '';
+
+  if (seo.categoryId) {
+    const catMeta = FORMAT_CATEGORIES.find((c) => c.id === seo.categoryId);
+    const catFormats = ALL_FORMATS.filter((f) => f.category === seo.categoryId);
+    const formatLinksHtml = catFormats
+      .map((fmt) => {
+        const targets = getSupportedTargets(fmt.ext).slice(0, 4);
+        const pairLinks = targets
+          .map(
+            (tgt) =>
+              `<a href="/${escapeHtml(fmt.ext)}-ke-${escapeHtml(tgt)}" class="underline text-blue-600 dark:text-blue-400 mr-2">${escapeHtml(fmt.ext.toUpperCase())} ke ${escapeHtml(tgt.toUpperCase())}</a>`
+          )
+          .join(' ');
+        return `<li class="p-3 rounded-lg border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C]">
+          <div class="font-semibold text-sm">${escapeHtml(fmt.label)}</div>
+          <p class="text-xs text-slate-600 dark:text-slate-400 mt-0.5">${escapeHtml(fmt.description.id)}</p>
+          <div class="text-xs mt-1.5">${pairLinks}</div>
+        </li>`;
+      })
+      .join('');
+
+    mainSectionHtml = `<section class="space-y-4">
+      <h2 class="text-lg font-bold">Daftar ${catFormats.length} Format ${escapeHtml(catMeta?.label.id || '')}</h2>
+      <ul class="grid grid-cols-1 md:grid-cols-2 gap-3">${formatLinksHtml}</ul>
+    </section>`;
+  } else if (cleanPath === '/formats' || cleanPath === '/katalog-format') {
+    const catCardsHtml = FORMAT_CATEGORIES.map((cat) => {
+      const slug = getCategorySeoSlug(cat.id);
+      const count = ALL_FORMATS.filter((f) => f.category === cat.id).length;
+      const samplePairs = cat.commonConversions
+        .map(
+          (p) =>
+            `<a href="/${escapeHtml(p.from)}-ke-${escapeHtml(p.to)}" class="text-xs underline text-blue-600 dark:text-blue-400 mr-2">${escapeHtml(p.from.toUpperCase())} ke ${escapeHtml(p.to.toUpperCase())}</a>`
+        )
+        .join('');
+      return `<article class="p-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] space-y-1.5">
+        <h2 class="font-bold text-base"><a href="/formats/${escapeHtml(slug)}" class="hover:underline">${escapeHtml(cat.label.id)} (${count} format)</a></h2>
+        <p class="text-xs text-slate-600 dark:text-slate-400">${escapeHtml(cat.summary.id)}</p>
+        <div>${samplePairs}</div>
+      </article>`;
+    }).join('');
+
+    mainSectionHtml = `<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">${catCardsHtml}</section>`;
+  } else if (seo.sourceExt && seo.targetExt) {
+    const srcSpec = getFormatSpec(seo.sourceExt);
+    const tgtSpec = getFormatSpec(seo.targetExt);
+    const altTargets = getSupportedTargets(seo.sourceExt)
+      .filter((t) => t !== seo.targetExt)
+      .slice(0, 8);
+    const altLinksHtml = altTargets
+      .map(
+        (t) =>
+          `<a href="/${escapeHtml(seo.sourceExt!)}-ke-${escapeHtml(t)}" class="px-2.5 py-1 rounded border border-slate-200 dark:border-[#232732] text-xs font-mono">${escapeHtml(seo.sourceExt!.toUpperCase())} ke ${escapeHtml(t.toUpperCase())}</a>`
+      )
+      .join(' ');
+
+    mainSectionHtml = `<section class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <article class="p-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] space-y-2">
+        <h2 class="font-bold text-base">Tentang Konversi ${escapeHtml(seo.sourceExt.toUpperCase())} ke ${escapeHtml(seo.targetExt.toUpperCase())}</h2>
+        <p class="text-xs text-slate-600 dark:text-slate-400">Sumber: <strong>${escapeHtml(srcSpec?.label || seo.sourceExt)}</strong> — ${escapeHtml(srcSpec?.description.id || '')}.</p>
+        <p class="text-xs text-slate-600 dark:text-slate-400">Tujuan: <strong>${escapeHtml(tgtSpec?.label || seo.targetExt)}</strong> — ${escapeHtml(tgtSpec?.description.id || '')}.</p>
+        <p class="text-xs text-slate-600 dark:text-slate-400">Privasi terjaga: berkas ringan diproses langsung di browser, sedangkan berkas besar dihapus otomatis maksimal 1–3 jam.</p>
+      </article>
+      <article class="p-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] space-y-2">
+        <h2 class="font-bold text-base">Pasangan Konversi Terkait</h2>
+        <div class="flex flex-wrap gap-1.5">${altLinksHtml}</div>
+      </article>
+    </section>`;
+  } else {
+    const categoryLinksHtml = FORMAT_CATEGORIES.map((cat) => {
+      const slug = getCategorySeoSlug(cat.id);
+      const count = ALL_FORMATS.filter((f) => f.category === cat.id).length;
+      return `<a href="/formats/${escapeHtml(slug)}" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] text-xs font-medium">${escapeHtml(cat.label.id)} (${count})</a>`;
+    }).join(' ');
+
+    const pairLinksHtml = popularPairs
+      .map(
+        (pair) =>
+          `<a href="/${escapeHtml(pair.from)}-ke-${escapeHtml(pair.to)}" class="px-2.5 py-1 rounded border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] text-xs font-mono">${escapeHtml(pair.from.toUpperCase())} → ${escapeHtml(pair.to.toUpperCase())}</a>`
+      )
+      .join(' ');
+
+    mainSectionHtml = `<section class="space-y-4">
+      <div class="p-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] space-y-2">
+        <h2 class="font-bold text-base">Konverter File Online Indonesia · PDF Studio + OCR &amp; Media Studio Lite</h2>
+        <p class="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          VZ Convert (convert.vz.gay) adalah konverter file online multi-ekstensi gratis yang mendukung ${totalFormats} format lintas 12 kategori,
+          dilengkapi PDF Studio &amp; OCR 2-Mode (Ekstrak Teks dan Searchable PDF dengan kunci PIN Anti-Copy), serta Media Studio Lite
+          untuk crop foto, upscale vektor SVG, trim video, dan gelombang audio (versi studio penuh sedang dikembangkan di
+          <a href="https://studio.vz.gay" class="underline text-blue-600 dark:text-blue-400">studio.vz.gay</a>).
+        </p>
+      </div>
+      <div class="space-y-2">
+        <h2 class="font-bold text-sm uppercase tracking-wider text-slate-500">12 Kategori Direktori Format</h2>
+        <div class="flex flex-wrap gap-2">${categoryLinksHtml}</div>
+      </div>
+      <div class="space-y-2">
+        <h2 class="font-bold text-sm uppercase tracking-wider text-slate-500">Konversi Format Populer</h2>
+        <div class="flex flex-wrap gap-1.5">${pairLinksHtml}</div>
+      </div>
+    </section>`;
+  }
+
+  const faqHtml = faqs
+    .map(
+      (f) => `<article class="p-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] space-y-1">
+        <h3 class="font-semibold text-sm">${escapeHtml(f.question)}</h3>
+        <p class="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">${escapeHtml(f.answer)}</p>
+      </article>`
+    )
+    .join('');
+
+  const navHtml = navLinks
+    .map(
+      (n) =>
+        `<a href="${escapeHtml(n.href)}" class="text-xs font-medium text-slate-700 dark:text-slate-300 hover:underline">${escapeHtml(n.label)}</a>`
+    )
+    .join(' ');
+
+  return `<div data-edge-seo="1" class="min-h-screen bg-[#FAFAFA] dark:bg-[#0B0D11] text-slate-900 dark:text-slate-100">
+  <header class="border-b border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C]">
+    <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-4">
+      <a href="/" class="font-bold text-sm">VZ Convert · convert.vz.gay</a>
+      <nav aria-label="Navigasi Utama" class="flex flex-wrap items-center gap-3">${navHtml}</nav>
+    </div>
+  </header>
+  <main class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+    <nav aria-label="Breadcrumb" class="text-xs text-slate-500">
+      <a href="https://vz.gay" class="hover:underline">Ekosistem vz.gay</a> /
+      <a href="/" class="hover:underline">VZ Convert</a>
+      ${cleanPath !== '/' ? ` / <span>${escapeHtml(seo.h1)}</span>` : ''}
+    </nav>
+    <section class="space-y-2">
+      <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">${escapeHtml(seo.h1)}</h1>
+      <p class="text-sm text-slate-600 dark:text-slate-400 max-w-3xl leading-relaxed">${escapeHtml(seo.subtitle)}</p>
+    </section>
+    ${mainSectionHtml}
+    <section aria-label="Pertanyaan Umum (FAQ)" class="space-y-3">
+      <h2 class="font-bold text-base">Pertanyaan Umum (FAQ)</h2>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">${faqHtml}</div>
+    </section>
+  </main>
+  <footer class="border-t border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] py-6">
+    <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+      <span>VZ Convert (${escapeHtml(APP_VERSION)}) · PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia</span>
+      <div class="flex flex-wrap gap-3">
+        <a href="/formats" class="hover:underline">Direktori 286 Format</a>
+        <a href="/pdf-studio" class="hover:underline">PDF Studio &amp; OCR</a>
+        <a href="/media-studio" class="hover:underline">Media Studio Lite</a>
+        <a href="https://studio.vz.gay" class="hover:underline">VZ Studio</a>
+        <a href="/sitemap.xml" class="hover:underline">Sitemap</a>
+        <a href="/llms.txt" class="hover:underline">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+</div>`;
+}
+

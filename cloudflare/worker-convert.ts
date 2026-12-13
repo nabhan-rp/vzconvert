@@ -84,12 +84,15 @@ import {
 } from '../src/utils/cloudJobSync';
 import type { AuthSessionUser } from '../src/types/converter';
 import {
+  buildEdgeSemanticSsrHtml,
   buildHumansTxt,
   buildLlmsFullText,
   buildLlmsSummaryText,
   buildRobotsTxt,
+  buildRouteJsonLd,
   buildSitemapXml,
   renderAdaptiveMonogramSvg,
+  renderDynamicOgCardPngImage,
   renderDynamicOgCardSvg,
 } from '../src/utils/seoAndCrawlerAssets';
 import { handleDocumentTranslateRequest } from '../src/utils/serverTranslateHandler';
@@ -1938,10 +1941,20 @@ async function handleWorkerFetch(
       const from = url.searchParams.get('from');
       const to = url.searchParams.get('to');
       const view = url.searchParams.get('view');
+      const category = url.searchParams.get('category');
+      const format = (url.searchParams.get('format') || '').toLowerCase();
       const headers = buildSecurityHeaders(origin, true);
-      headers.set('Content-Type', 'image/svg+xml; charset=utf-8');
-      headers.set('Cache-Control', 'public, max-age=3600');
-      return new Response(renderDynamicOgCardSvg({ pathname, from, to, view }), { status: 200, headers });
+      headers.set('Cache-Control', 'public, max-age=86400, s-maxage=86400');
+      if (format === 'svg') {
+        headers.set('Content-Type', 'image/svg+xml; charset=utf-8');
+        return new Response(renderDynamicOgCardSvg({ pathname, from, to, view, category }), {
+          status: 200,
+          headers,
+        });
+      }
+      const pngBytes = await renderDynamicOgCardPngImage({ pathname, from, to, view, category });
+      headers.set('Content-Type', 'image/png');
+      return new Response(new Uint8Array(pngBytes), { status: 200, headers });
     }
 
     if (url.pathname === '/llms.txt' || url.pathname === '/llvm.txt' || url.pathname === '/llvm') {
@@ -4735,6 +4748,8 @@ async function handleWorkerFetch(
     let rewroteHtml = false;
 
     if (contentType.toLowerCase().includes('text/html')) {
+      const cleanPath = url.pathname.replace(/\/+$/, '') || '/';
+      const isPrivateNoIndex = Boolean(sharePathToken) || cleanPath === '/jobs';
       const effectiveTitle = sharePageTitle || seo.title;
       const effectiveDesc = sharePathToken
         ? sharePathStatus === 404
@@ -4743,9 +4758,24 @@ async function handleWorkerFetch(
         : seo.description;
       const effectiveCanonical = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
       const effectiveOgImg = seo.ogImageUrl;
+      const effectiveRobots = isPrivateNoIndex
+        ? 'noindex, nofollow'
+        : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1';
+      const routeJsonLd = isPrivateNoIndex ? '' : buildRouteJsonLd(cleanPath);
+      const edgeSsrHtml = isPrivateNoIndex ? '' : buildEdgeSemanticSsrHtml(cleanPath);
+
       const HTMLRewriterCtor = (globalThis as unknown as {
         HTMLRewriter?: new () => {
-          on(selector: string, handlers: Record<string, (el: { setInnerContent(s: string): void; setAttribute(k: string, v: string): void }) => void>): unknown;
+          on(
+            selector: string,
+            handlers: Record<
+              string,
+              (el: {
+                setInnerContent(s: string, opts?: { html?: boolean }): void;
+                setAttribute(k: string, v: string): void;
+              }) => void
+            >
+          ): unknown;
           transform(res: Response): Response;
         };
       }).HTMLRewriter;
@@ -4756,9 +4786,19 @@ async function handleWorkerFetch(
             el.setInnerContent(effectiveTitle);
           },
         });
+        rewriter.on('meta[name="robots"]', {
+          element(el) {
+            el.setAttribute('content', effectiveRobots);
+          },
+        });
         rewriter.on('meta[name="description"]', {
           element(el) {
             el.setAttribute('content', effectiveDesc);
+          },
+        });
+        rewriter.on('meta[name="keywords"]', {
+          element(el) {
+            el.setAttribute('content', seo.keywords);
           },
         });
         rewriter.on('meta[property="og:title"]', {
@@ -4786,6 +4826,11 @@ async function handleWorkerFetch(
             el.setAttribute('content', effectiveOgImg);
           },
         });
+        rewriter.on('meta[property="og:image:type"]', {
+          element(el) {
+            el.setAttribute('content', 'image/png');
+          },
+        });
         rewriter.on('meta[name="twitter:title"]', {
           element(el) {
             el.setAttribute('content', effectiveTitle);
@@ -4811,6 +4856,25 @@ async function handleWorkerFetch(
             el.setAttribute('href', effectiveCanonical);
           },
         });
+        rewriter.on('link[rel="alternate"][hreflang]', {
+          element(el) {
+            el.setAttribute('href', effectiveCanonical);
+          },
+        });
+        if (routeJsonLd) {
+          rewriter.on('script[type="application/ld+json"]', {
+            element(el) {
+              el.setInnerContent(routeJsonLd);
+            },
+          });
+        }
+        if (edgeSsrHtml) {
+          rewriter.on('#root', {
+            element(el) {
+              el.setInnerContent(edgeSsrHtml, { html: true });
+            },
+          });
+        }
         finalResponse = rewriter.transform(assetResponse);
         rewroteHtml = true;
       }

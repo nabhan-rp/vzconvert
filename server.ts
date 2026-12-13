@@ -65,12 +65,15 @@ import {
 } from './src/utils/vzAuthVerify';
 import { APP_VERSION } from './src/data/i18n';
 import {
+  buildEdgeSemanticSsrHtml,
   buildHumansTxt,
   buildLlmsFullText,
   buildLlmsSummaryText,
   buildRobotsTxt,
+  buildRouteJsonLd,
   buildSitemapXml,
   renderAdaptiveMonogramSvg,
+  renderDynamicOgCardPngImage,
   renderDynamicOgCardSvg,
 } from './src/utils/seoAndCrawlerAssets';
 import { convertTabularData } from './src/utils/tabularEngine';
@@ -618,24 +621,40 @@ function escapeHtmlAttr(val: string): string {
 }
 
 function injectDynamicSeoIntoHtml(html: string, pathname: string): string {
-  const seo = resolveDynamicSeoMeta(pathname);
+  const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
+  const seo = resolveDynamicSeoMeta(cleanPath);
   const titleSafe = escapeHtmlAttr(seo.title);
   const descSafe = escapeHtmlAttr(seo.description);
+  const keywordsSafe = escapeHtmlAttr(seo.keywords);
   const ogImgSafe = escapeHtmlAttr(seo.ogImageUrl);
   const canonicalUrl = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
+  const isPrivateNoIndex = cleanPath.startsWith('/s/') || cleanPath === '/jobs';
+  const robotsSafe = isPrivateNoIndex
+    ? 'noindex, nofollow'
+    : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1';
+  const routeJsonLd = isPrivateNoIndex ? '' : buildRouteJsonLd(cleanPath);
+  const edgeSsrHtml = isPrivateNoIndex ? '' : buildEdgeSemanticSsrHtml(cleanPath);
 
-  return html
+  let updated = html
     .replace(/<title>[\s\S]*?<\/title>/i, `<title>${titleSafe}</title>`)
     .replace(
-      /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+      /<meta\s+name="robots"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="robots" content="${robotsSafe}" />`
+    )
+    .replace(
+      /<meta\s+name="description"[\s\S]*?content="[^"]*"[\s\S]*?\/?>/i,
       `<meta name="description" content="${descSafe}" />`
+    )
+    .replace(
+      /<meta\s+name="keywords"[\s\S]*?content="[^"]*"[\s\S]*?\/?>/i,
+      `<meta name="keywords" content="${keywordsSafe}" />`
     )
     .replace(
       /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
       `<meta property="og:title" content="${titleSafe}" />`
     )
     .replace(
-      /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+      /<meta\s+property="og:description"[\s\S]*?content="[^"]*"[\s\S]*?\/?>/i,
       `<meta property="og:description" content="${descSafe}" />`
     )
     .replace(
@@ -651,11 +670,15 @@ function injectDynamicSeoIntoHtml(html: string, pathname: string): string {
       `<meta property="og:image:secure_url" content="${ogImgSafe}" />`
     )
     .replace(
+      /<meta\s+property="og:image:type"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:image:type" content="image/png" />`
+    )
+    .replace(
       /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
       `<meta name="twitter:title" content="${titleSafe}" />`
     )
     .replace(
-      /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
+      /<meta\s+name="twitter:description"[\s\S]*?content="[^"]*"[\s\S]*?\/?>/i,
       `<meta name="twitter:description" content="${descSafe}" />`
     )
     .replace(
@@ -669,7 +692,25 @@ function injectDynamicSeoIntoHtml(html: string, pathname: string): string {
     .replace(
       /<link\s+rel="canonical"\s+href="[^"]*"\s*\/?>/i,
       `<link rel="canonical" href="${canonicalUrl}" />`
+    )
+    .replace(
+      /(<link\s+rel="alternate"\s+hreflang="(?:id|en|x-default)"\s+href=")[^"]*(")/gi,
+      `$1${canonicalUrl}$2`
     );
+
+  if (routeJsonLd) {
+    updated = updated.replace(
+      /<script(?:\s+id="vz-jsonld")?\s+type="application\/ld\+json">[\s\S]*?<\/script>/i,
+      `<script id="vz-jsonld" type="application/ld+json">${routeJsonLd}</script>`
+    );
+  }
+  if (edgeSsrHtml) {
+    updated = updated.replace(
+      /<div\s+id="root"><\/div>/i,
+      `<div id="root">${edgeSsrHtml}</div>`
+    );
+  }
+  return updated;
 }
 
 function purgeExpiredTempReferences() {
@@ -815,15 +856,23 @@ async function startServer() {
     res.send(svg);
   });
 
-  app.get('/api/og', (req, res) => {
+  app.get('/api/og', async (req, res) => {
     const pathname = typeof req.query.path === 'string' ? req.query.path : '/';
     const from = typeof req.query.from === 'string' ? req.query.from : null;
     const to = typeof req.query.to === 'string' ? req.query.to : null;
     const view = typeof req.query.view === 'string' ? req.query.view : null;
-    const svg = renderDynamicOgCardSvg({ pathname, from, to, view });
-    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.send(svg);
+    const category = typeof req.query.category === 'string' ? req.query.category : null;
+    const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : '';
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (format === 'svg') {
+      const svg = renderDynamicOgCardSvg({ pathname, from, to, view, category });
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.send(svg);
+      return;
+    }
+    const pngBytes = await renderDynamicOgCardPngImage({ pathname, from, to, view, category });
+    res.setHeader('Content-Type', 'image/png');
+    res.send(Buffer.from(pngBytes));
   });
 
   // ── AI Crawler & SEO Manifests (llms.txt, llms-full, llvm, llvm-full) ──

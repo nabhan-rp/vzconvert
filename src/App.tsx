@@ -22,15 +22,18 @@ import { VzPackageView } from './components/VzPackageView';
 import type { QueuedRemoteUrlDraft } from './components/UrlIngestPanel';
 import {
   detectFormatFromFileName,
+  getCategorySeoSlug,
   getSupportedTargets,
   resolveDynamicSeoMeta,
   resolveExecutionTier,
 } from './data/formats';
+import { buildRouteJsonLd } from './utils/seoAndCrawlerAssets';
 import type {
   AppView,
   AuthSessionUser,
   ConversionOptions,
   ConversionQueueItem,
+  FormatCategory,
   JobQueueTelemetry,
   Language,
   PendingGuestClaimSummary,
@@ -140,6 +143,51 @@ function resolvePathForView(view: AppView): string {
   }
 }
 
+function syncClientSeoHead(pathname: string): void {
+  if (typeof document === 'undefined') return;
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  const isPrivateRoute = cleanPath.startsWith('/s/') || cleanPath === '/jobs';
+  const seo = resolveDynamicSeoMeta(cleanPath);
+  const canonicalUrl = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
+
+  document.title = seo.title;
+
+  const setMetaContent = (selector: string, content: string) => {
+    const el = document.querySelector<HTMLMetaElement>(selector);
+    if (el) el.setAttribute('content', content);
+  };
+
+  setMetaContent(
+    'meta[name="robots"]',
+    isPrivateRoute
+      ? 'noindex, nofollow'
+      : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
+  );
+  setMetaContent('meta[name="description"]', seo.description);
+  setMetaContent('meta[name="keywords"]', seo.keywords);
+  setMetaContent('meta[property="og:title"]', seo.title);
+  setMetaContent('meta[property="og:description"]', seo.description);
+  setMetaContent('meta[property="og:url"]', canonicalUrl);
+  setMetaContent('meta[property="og:image"]', seo.ogImageUrl);
+  setMetaContent('meta[property="og:image:secure_url"]', seo.ogImageUrl);
+  setMetaContent('meta[name="twitter:title"]', seo.title);
+  setMetaContent('meta[name="twitter:description"]', seo.description);
+  setMetaContent('meta[name="twitter:url"]', canonicalUrl);
+  setMetaContent('meta[name="twitter:image"]', seo.ogImageUrl);
+
+  const canonicalLink = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+  if (canonicalLink) canonicalLink.setAttribute('href', canonicalUrl);
+
+  document
+    .querySelectorAll<HTMLLinkElement>('link[rel="alternate"][hreflang]')
+    .forEach((linkEl) => linkEl.setAttribute('href', canonicalUrl));
+
+  const jsonLdEl = document.getElementById('vz-jsonld');
+  if (jsonLdEl) {
+    jsonLdEl.textContent = isPrivateRoute ? '' : buildRouteJsonLd(cleanPath);
+  }
+}
+
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>(() =>
     typeof window !== 'undefined' ? resolveViewFromPath(window.location.pathname) : 'converter'
@@ -171,6 +219,15 @@ export default function App() {
   const [queueStatus, setQueueStatus] = useState<QueueStatusResponse | null>(null);
   const [queue, setQueue] = useState<ConversionQueueItem[]>([]);
   const [seoPairBanner, setSeoPairBanner] = useState<{ sourceExt: string; targetExt: string } | null>(null);
+  const [formatDirectoryMeta, setFormatDirectoryMeta] = useState<{
+    h1: string;
+    subtitle: string;
+    isDirectory: boolean;
+  } | null>(null);
+  const [requestedCatalogCategory, setRequestedCatalogCategory] = useState<{
+    category: FormatCategory;
+    seq: number;
+  } | null>(null);
   const [preferredSourceExt, setPreferredSourceExt] = useState<string>('auto');
   const [preferredTargetExt, setPreferredTargetExt] = useState<string>('pdf');
   const [quotaNotices, setQuotaNotices] = useState<string[]>([]);
@@ -258,18 +315,36 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [activeView]);
 
-  // Detect dynamic SEO format-pair path (e.g. /docx-ke-pdf), /changelog, and browser history changes for /s/:token
+  // Detect dynamic SEO format-pair path (e.g. /docx-ke-pdf), /formats directory, /changelog, and browser history changes for /s/:token
   useEffect(() => {
     const syncRoute = () => {
-      const shareTok = extractShareTokenFromPath(window.location.pathname);
+      const cleanPath = window.location.pathname;
+      const shareTok = extractShareTokenFromPath(cleanPath);
       setActiveShareRouteToken(shareTok);
+      syncClientSeoHead(cleanPath);
       if (!shareTok) {
-        const nextView = resolveViewFromPath(window.location.pathname);
+        const nextView = resolveViewFromPath(cleanPath);
         setActiveView(nextView);
-        const seo = resolveDynamicSeoMeta(window.location.pathname);
-        document.title = seo.title;
+        const seo = resolveDynamicSeoMeta(cleanPath);
         if (seo.sourceExt && seo.targetExt) {
           setSeoPairBanner({ sourceExt: seo.sourceExt, targetExt: seo.targetExt });
+          setPreferredSourceExt(seo.sourceExt);
+          setPreferredTargetExt(seo.targetExt);
+          setFormatDirectoryMeta(null);
+        } else if (seo.canonicalPath === '/formats' || seo.categoryId) {
+          setSeoPairBanner(null);
+          setFormatDirectoryMeta({
+            h1: seo.h1,
+            subtitle: seo.subtitle,
+            isDirectory: true,
+          });
+          setRequestedCatalogCategory((prev) => ({
+            category: seo.categoryId ?? 'document',
+            seq: (prev?.seq ?? 0) + 1,
+          }));
+        } else {
+          setSeoPairBanner(null);
+          setFormatDirectoryMeta(null);
         }
       }
     };
@@ -2492,6 +2567,45 @@ export default function App() {
     }
     setActiveShareRouteToken(null);
     setActiveView('converter');
+    setSeoPairBanner(null);
+    setFormatDirectoryMeta(null);
+    syncClientSeoHead('/');
+  }, []);
+
+  const handleOpenFormatDirectory = useCallback((category?: FormatCategory) => {
+    setActiveShareRouteToken(null);
+    setActiveView('converter');
+    setSeoPairBanner(null);
+    const nextPath = category ? `/formats/${getCategorySeoSlug(category)}` : '/formats';
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    syncClientSeoHead(nextPath);
+    const seo = resolveDynamicSeoMeta(nextPath);
+    setFormatDirectoryMeta({
+      h1: seo.h1,
+      subtitle: seo.subtitle,
+      isDirectory: true,
+    });
+    setRequestedCatalogCategory((prev) => ({
+      category: category ?? 'document',
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, []);
+
+  const handleSelectPairRoute = useCallback((sourceExt: string, targetExt: string) => {
+    const cleanPath = `/${sourceExt}-ke-${targetExt}`;
+    setActiveShareRouteToken(null);
+    setActiveView('converter');
+    setFormatDirectoryMeta(null);
+    setSeoPairBanner({ sourceExt, targetExt });
+    setPreferredSourceExt(sourceExt);
+    setPreferredTargetExt(targetExt);
+    if (typeof window !== 'undefined' && window.location.pathname !== cleanPath) {
+      window.history.pushState({}, '', cleanPath);
+    }
+    syncClientSeoHead(cleanPath);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   const handleSelectMainView = useCallback((view: AppView) => {
@@ -2509,8 +2623,11 @@ export default function App() {
       if (window.location.pathname !== nextPath) {
         window.history.pushState({}, '', nextPath);
       }
-      const seo = resolveDynamicSeoMeta(nextPath);
-      document.title = seo.title;
+      if (nextPath === '/') {
+        setSeoPairBanner(null);
+        setFormatDirectoryMeta(null);
+      }
+      syncClientSeoHead(nextPath);
     }
   }, [fetchJobs, fetchQueueStatus]);
 
@@ -2880,6 +2997,24 @@ export default function App() {
                   quotaNotices={quotaNotices}
                   onDismissQuotaNotices={() => setQuotaNotices([])}
                   seoPairBanner={seoPairBanner}
+                  formatDirectoryMeta={formatDirectoryMeta}
+                  requestedCatalogCategory={requestedCatalogCategory}
+                  onSelectCatalogCategory={(cat) => {
+                    if (formatDirectoryMeta?.isDirectory) {
+                      const nextPath = `/formats/${getCategorySeoSlug(cat)}`;
+                      if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+                        window.history.pushState({}, '', nextPath);
+                      }
+                      syncClientSeoHead(nextPath);
+                      const seo = resolveDynamicSeoMeta(nextPath);
+                      setFormatDirectoryMeta({
+                        h1: seo.h1,
+                        subtitle: seo.subtitle,
+                        isDirectory: true,
+                      });
+                    }
+                  }}
+                  onSelectPairRoute={handleSelectPairRoute}
                   queueStatus={queueStatus}
                 />
               ) : null}
@@ -2964,6 +3099,7 @@ export default function App() {
         <BrandFooter
           lang={lang}
           onSelectView={handleSelectMainView}
+          onOpenFormatDirectory={() => handleOpenFormatDirectory()}
           onOpenPwaModal={() => setPwaModalOpen(true)}
           isPwaInstalled={pwa.isPwaInstalled}
         />

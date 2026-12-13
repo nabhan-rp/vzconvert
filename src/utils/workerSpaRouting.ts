@@ -76,6 +76,7 @@ export function isSpaHtmlNavigationRoute(method: string, pathname: string): bool
 
   const seo = resolveDynamicSeoMeta(pathname);
   if (seo.sourceExt && seo.targetExt) return true;
+  if (seo.categoryId || seo.canonicalPath === '/formats') return true;
 
   return !STATIC_ASSET_EXT_REGEX.test(pathname);
 }

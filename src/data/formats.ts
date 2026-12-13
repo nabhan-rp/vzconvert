@@ -949,18 +949,87 @@ export const FORMAT_CATEGORIES: CategoryMeta[] = [
   },
 ];
 
+export const CATEGORY_SEO_SLUGS: Record<FormatCategory, string> = {
+  document: 'dokumen',
+  image: 'gambar',
+  video: 'video',
+  audio: 'audio',
+  spreadsheet: 'spreadsheet',
+  presentation: 'presentasi',
+  ebook: 'ebook',
+  archive: 'arsip',
+  vector: 'vektor',
+  cad: 'cad',
+  font: 'fon',
+  vz_native: 'paket-vz',
+};
+
+const CATEGORY_SLUG_ALIASES: Record<string, FormatCategory> = {
+  dokumen: 'document',
+  document: 'document',
+  documents: 'document',
+  gambar: 'image',
+  image: 'image',
+  images: 'image',
+  raw: 'image',
+  video: 'video',
+  audio: 'audio',
+  spreadsheet: 'spreadsheet',
+  spreadsheets: 'spreadsheet',
+  data: 'spreadsheet',
+  presentasi: 'presentation',
+  presentation: 'presentation',
+  slides: 'presentation',
+  ebook: 'ebook',
+  'e-book': 'ebook',
+  arsip: 'archive',
+  archive: 'archive',
+  archives: 'archive',
+  vektor: 'vector',
+  vector: 'vector',
+  cad: 'cad',
+  fon: 'font',
+  font: 'font',
+  fonts: 'font',
+  'paket-vz': 'vz_native',
+  vz_native: 'vz_native',
+  vznative: 'vz_native',
+};
+
+export function getCategorySeoSlug(category: FormatCategory): string {
+  return CATEGORY_SEO_SLUGS[category] || category;
+}
+
+export function resolveFormatCategoryFromSlug(slug: string): FormatCategory | undefined {
+  return CATEGORY_SLUG_ALIASES[slug.trim().toLowerCase()];
+}
+
 export interface DynamicSeoMeta {
   title: string;
   description: string;
+  keywords: string;
   canonicalPath: string;
   ogImageUrl: string;
+  h1: string;
+  subtitle: string;
   sourceExt?: string;
   targetExt?: string;
+  categoryId?: FormatCategory;
+}
+
+function fitSerpText(text: string, maxLen: number): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) return normalized;
+  const sliced = normalized.slice(0, Math.max(1, maxLen - 1));
+  const lastSpace = sliced.lastIndexOf(' ');
+  const cut = lastSpace > Math.floor(maxLen * 0.65) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[.,;:\s-]+$/, '')}.`;
 }
 
 /**
- * Shared SEO route resolver used both by the SPA router and Cloudflare Worker HTMLRewriter
- * so URLs like /changelog, /docx-ke-pdf, /dwg-ke-svg, or /vzdoc-ke-pdf get rich dynamic <title>, <meta>, and OG tags!
+ * Shared SEO route resolver used by the SPA router, Express server, and Cloudflare Worker HTMLRewriter
+ * so URLs like /, /formats, /formats/dokumen, /pdf-studio, /media-studio, and /docx-ke-pdf
+ * get SERP-sized <title> (30-60 chars), <meta description> (120-160 chars), canonical, and OG tags.
  */
 export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
@@ -971,82 +1040,173 @@ export function resolveDynamicSeoMeta(pathname: string): DynamicSeoMeta {
     const srcSpec = getFormatSpec(src);
     const tgtSpec = getFormatSpec(tgt);
     if (srcSpec && tgtSpec) {
+      const srcUpper = src.toUpperCase();
+      const tgtUpper = tgt.toUpperCase();
+      const fullPairTitle = `Konversi ${srcUpper} ke ${tgtUpper} Online · VZ Convert`;
+      const pairTitle =
+        fullPairTitle.length <= 60
+          ? fullPairTitle
+          : `${srcUpper} ke ${tgtUpper} Online · VZ Convert`;
+      const pairDesc = fitSerpText(
+        `Ubah file ${srcSpec.label} ke ${tgtSpec.label} online cepat & aman di VZ Convert, dengan OCR opsional dan auto-hapus server 1–3 jam.`,
+        158
+      );
       return {
-        title: `Konversi ${src.toUpperCase()} ke ${tgt.toUpperCase()} Gratis & Cepat · VZ Convert (convert.vz.gay)`,
-        description: `Ubah berkas ${srcSpec.label} menjadi ${tgtSpec.label} langsung di browser atau mesin konversi awan multi-tier dengan OCR opsional dan auto-hapus server 3 jam. Bagian dari ekosistem vz.gay.`,
+        title: pairTitle,
+        description: pairDesc,
+        keywords: `konversi ${src} ke ${tgt}, ${src} to ${tgt}, ${srcSpec.label}, ${tgtSpec.label}, konverter file online, VZ Convert, convert.vz.gay`,
         canonicalPath: `/${src}-ke-${tgt}`,
         ogImageUrl: `https://convert.vz.gay/api/og?from=${encodeURIComponent(src)}&to=${encodeURIComponent(tgt)}`,
+        h1: `Konversi ${srcUpper} ke ${tgtUpper} Online Gratis`,
+        subtitle: `Ubah berkas ${srcSpec.label} ke ${tgtSpec.label} langsung di browser atau mesin konversi hybrid awan dengan penghapusan otomatis 1–3 jam.`,
         sourceExt: src,
         targetExt: tgt,
       };
     }
   }
 
+  if (cleanPath === '/formats' || cleanPath === '/katalog-format') {
+    return {
+      title: 'Direktori 286 Format Konversi File · VZ Convert',
+      description:
+        'Jelajahi direktori 286 format konversi file lintas 12 kategori: Dokumen, PDF OCR, RAW, Video, Audio, CDR/AI, DWG CAD & .vz* di VZ Convert.',
+      keywords:
+        'direktori format file, daftar ekstensi konversi, 286 format konversi, DOCX ke PDF, RAR ke ZIP, CDR ke SVG, DWG ke DXF, VZ Convert',
+      canonicalPath: '/formats',
+      ogImageUrl: 'https://convert.vz.gay/api/og?view=formats',
+      h1: 'Direktori Lengkap 286 Format Konversi File',
+      subtitle:
+        'Telusuri seluruh 12 kategori format yang didukung VZ Convert (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Slide, E-book, Arsip, Vektor, CAD, Fon & Paket VZ).',
+    };
+  }
+
+  const catMatch = cleanPath.match(/^\/(?:formats|katalog-format)\/([a-z0-9_-]+)$/i);
+  if (catMatch) {
+    const categoryId = resolveFormatCategoryFromSlug(catMatch[1]);
+    if (categoryId) {
+      const meta = FORMAT_CATEGORIES.find((c) => c.id === categoryId)!;
+      const count = ALL_FORMATS.filter((f) => f.category === categoryId).length;
+      const slug = getCategorySeoSlug(categoryId);
+      const rawTitle = `Konverter ${meta.label.id} (${count} Format) · VZ Convert`;
+      const title =
+        rawTitle.length <= 60 ? rawTitle : `Konverter ${meta.label.id} Online · VZ Convert`;
+      const description = fitSerpText(
+        `Konversi ${count} format ${meta.label.id} (${meta.summary.id}) secara online & aman di VZ Convert dengan auto-hapus server 1–3 jam.`,
+        158
+      );
+      return {
+        title,
+        description,
+        keywords: `konverter ${meta.label.id.toLowerCase()}, ${meta.summary.id}, konversi ${slug} online, VZ Convert, convert.vz.gay`,
+        canonicalPath: `/formats/${slug}`,
+        ogImageUrl: `https://convert.vz.gay/api/og?view=formats&category=${encodeURIComponent(categoryId)}`,
+        h1: `Konverter ${meta.label.id} Online (${count} Format)`,
+        subtitle: `${meta.summary.id} — konversi silang N ke M langsung dari browser atau mesin awan multi-tier VZ Convert.`,
+        categoryId,
+      };
+    }
+  }
+
   if (cleanPath === '/changelog') {
     return {
-      title: 'Changelog & Catatan Rilis (v0.1.0-dev s.d. v0.8.0-dev) · VZ Convert (convert.vz.gay)',
+      title: 'Changelog & Catatan Rilis VZ Convert',
       description:
-        'Riwayat pengembangan SemVer VZ Convert hingga v0.8.0-dev: Akun VZ OIDC PKCE (accounts.vz.gay), 286 format termasuk keluarga lengkap Adobe & Corel, 2-Mode OCR Searchable PDF dengan kunci anti-copy, PDF Studio & VZ Forms, serta Split/Merge Media & Arsip.',
+        'Riwayat rilis VZ Convert hingga v0.8.0-dev: 286 format Adobe/Corel, PDF Studio + VZ Forms, 2-Mode OCR Searchable PDF & Media Studio Lite.',
+      keywords:
+        'changelog VZ Convert, rilis convert.vz.gay, update PDF Studio OCR, konverter 286 format',
       canonicalPath: '/changelog',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=changelog',
+      h1: 'Changelog & Catatan Rilis VZ Convert',
+      subtitle:
+        'Evolusi pengembangan konverter file online multi-ekstensi, PDF Studio & OCR 2-Mode, Media Studio Lite, dan integrasi ekosistem vz.gay.',
     };
   }
 
   if (cleanPath === '/pdf-studio') {
     return {
-      title: 'PDF Studio Lengkap, 2-Mode OCR Searchable PDF & VZ Forms · VZ Convert (convert.vz.gay)',
+      title: 'PDF Studio & OCR Searchable PDF Gratis · VZ Convert',
       description:
-        'Organize drag-and-drop, Edit & Sign, Compare, Repair, PDF/A, Translate 2-mode, jembatan VZ Forms (forms.vz.gay), serta 2-Mode OCR (Ekstrak Teks + Searchable Text PDF Dual-Layer/Reflowed dengan kunci salin) di convert.vz.gay.',
+        'Gabung, pisah, kompres, tanda tangan, PIN Anti-Copy, VZ Forms, dan OCR 2-Mode Searchable PDF gratis langsung di browser via VZ Convert.',
+      keywords:
+        'PDF Studio online, OCR Searchable PDF Indonesia, ekstrak teks PDF, gabung PDF gratis, kompres PDF, tanda tangan PDF, PIN anti copy PDF, VZ Convert',
       canonicalPath: '/pdf-studio',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=pdf-studio',
+      h1: 'PDF Studio Lengkap & OCR Searchable PDF 2-Mode',
+      subtitle:
+        'Atur halaman, gabung, pisah, kompres, tanda tangani, terjemahkan PDF, dan jalankan OCR Dual-Layer / Reflowed A4 lengkap dengan kunci PIN Anti-Copy.',
     };
   }
 
   if (cleanPath === '/media-studio') {
     return {
-      title: 'Media Studio Lite — Kanvas Crop, Upscale Tajam & Gelombang Audio · VZ Convert (convert.vz.gay)',
+      title: 'Media Studio Lite: Crop Foto & Video · VZ Convert',
       description:
-        'Kanvas visual lokal untuk crop tarik-garis, putar, upscale tajam Foto & Vektor SVG (tanpa batas 150px), trim timeline Video/GIF, serta visualisasi gelombang Audio di convert.vz.gay.',
+        'Edit cepat crop foto, putar, upscale vektor SVG, trim video, dan gelombang audio di browser (studio penuh dikembangkan di studio.vz.gay).',
+      keywords:
+        'Media Studio Lite, crop foto online, upscale SVG vektor, potong video online, editor audio browser, studio.vz.gay, VZ Convert',
       canonicalPath: '/media-studio',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=media-studio',
+      h1: 'Media Studio Lite — Editor Foto, Vektor, Video & Audio',
+      subtitle:
+        'Kanvas visual lokal untuk crop, putar, upscale SVG tajam, trim video/GIF, dan gelombang audio. Suite studio penuh sedang dikembangkan di studio.vz.gay.',
     };
   }
 
   if (cleanPath === '/vz-package') {
     return {
-      title: 'Inspektor & Konverter Paket .vz* (VZ Open Package v2.0.0) · VZ Convert (convert.vz.gay)',
+      title: 'Inspektor & Konverter Paket .vz* · VZ Convert',
       description:
-        'Periksa manifest SHA-256 dan konversi 20 format native ekosistem vz.gay (.vzdoc, .vzsheet, .vzslide, .vzform, .vzcite, .vzdesk, .vzbk) ke PDF, DOCX, XLSX, atau ZIP.',
+        'Buka, verifikasi SHA-256, dan konversi 20 format paket VZ (.vzdoc, .vzsheet, .vzform, .vzbk) ke PDF, DOCX, XLSX atau ZIP di VZ Convert.',
+      keywords:
+        'buka file vzdoc, konverter paket vz, vzsheet ke xlsx, vzbk ke zip, VZ Open Package, VZ Convert',
       canonicalPath: '/vz-package',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=vz-package',
+      h1: 'Inspektor & Konverter Paket Native Ekosistem .vz*',
+      subtitle:
+        'Inspeksi integritas SHA-256 dan konversi 20 format VZ Open Package v2.0.0 (.vzdoc, .vzsheet, .vzslide, .vzform, .vzbk) ke format standar.',
     };
   }
 
   if (cleanPath === '/api-docs' || cleanPath === '/ecosystem') {
     return {
-      title: 'Dokumentasi REST API v1 & Integrasi Ekosistem · VZ Convert (convert.vz.gay)',
+      title: 'REST API v1 Konverter File & Ekosistem · VZ Convert',
       description:
-        'Integrasi konversi 286 format via REST API v1, batch split/merge, autentikasi Akun VZ OIDC PKCE, dan webhook HMAC-SHA256.',
+        'Dokumentasi REST API v1 VZ Convert untuk otomasi konversi 286 format, batch split/merge media, Akun VZ SSO & webhook HMAC-SHA256.',
+      keywords:
+        'REST API konverter file, API konversi dokumen PDF video, webhook HMAC-SHA256, ekosistem vz.gay, VZ Convert API',
       canonicalPath: '/api-docs',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=ecosystem',
+      h1: 'Dokumentasi REST API v1 & Integrasi Ekosistem vz.gay',
+      subtitle:
+        'Otomasi konversi 286 format berkas, batch split/merge media, autentikasi Akun VZ OIDC PKCE, dan callback webhook terverifikasi.',
     };
   }
 
   if (cleanPath === '/legal') {
     return {
-      title: 'Kebijakan Privasi (UU PDP), Syarat Layanan & Retensi 3 Jam · VZ Convert (convert.vz.gay)',
+      title: 'Privasi UU PDP, Syarat & Retensi 3 Jam · VZ Convert',
       description:
-        'Kepatuhan UU No. 27/2022 (UU PDP), kebijakan TLD .gay, penghapusan otomatis berkas sementara maksimal 3 jam, dan pelaporan Abuse/DMCA oleh PT Galeri Langkah Bahagia Yuwana (galbay).',
+        'Kebijakan privasi UU PDP RI, zero permanent storage, penghapusan otomatis berkas 1–3 jam, dan pelaporan resmi PT Galeri Langkah Bahagia Yuwana.',
+      keywords:
+        'kebijakan privasi VZ Convert, UU PDP konverter file, auto hapus berkas 3 jam, PT Galeri Langkah Bahagia Yuwana',
       canonicalPath: '/legal',
       ogImageUrl: 'https://convert.vz.gay/api/og?view=legal',
+      h1: 'Privasi UU PDP, Syarat Layanan & Retensi Otomatis 1–3 Jam',
+      subtitle:
+        'Zero permanent file retention: pemrosesan lokal browser tanpa unggah untuk berkas ringan dan penghapusan server otomatis maksimal 3 jam.',
     };
   }
 
   return {
-    title: 'VZ Convert — Konverter 286 Format, PDF Studio & 2-Mode OCR · convert.vz.gay',
+    title: 'VZ Convert — Konverter File Online, PDF Studio & OCR',
     description:
-      'Konversi 286 ekstensi lintas 12 kategori termasuk keluarga lengkap Adobe & Corel, PDF Studio & VZ Forms, Split/Merge Media & Arsip, 2-Mode OCR Searchable PDF, dan mesin konversi awan multi-tier di convert.vz.gay.',
+      'Konverter file online gratis 286 format di Indonesia: DOCX ke PDF, RAR ke ZIP, PDF Studio + OCR 2-Mode & Media Studio Lite di convert.vz.gay.',
+    keywords:
+      'VZ Convert, konverter file online Indonesia, convert file gratis, konversi 286 format, DOCX ke PDF, RAR ke ZIP, CDR ke SVG, DWG ke DXF, PDF Studio online, OCR Searchable PDF, Media Studio Lite, convert.vz.gay',
     canonicalPath: '/',
     ogImageUrl: 'https://convert.vz.gay/api/og',
+    h1: 'VZ Convert — Konverter File Online 286 Format, PDF Studio & OCR',
+    subtitle:
+      'Konversi dokumen, PDF, gambar RAW, Adobe/Corel, CAD, video, audio & paket .vz* tanpa instalasi. Dilengkapi PDF Studio, OCR 2-Mode, dan Media Studio Lite.',
   };
 }

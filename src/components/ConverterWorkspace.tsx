@@ -31,6 +31,7 @@ import {
 import {
   ALL_FORMATS,
   FORMAT_CATEGORIES,
+  getCategorySeoSlug,
   getFormatSpec,
   getGroupedSupportedTargets,
   getSupportedTargets,
@@ -115,6 +116,10 @@ interface ConverterWorkspaceProps {
   quotaNotices: string[];
   onDismissQuotaNotices: () => void;
   seoPairBanner?: { sourceExt: string; targetExt: string } | null;
+  formatDirectoryMeta?: { h1: string; subtitle: string; isDirectory: boolean } | null;
+  requestedCatalogCategory?: { category: FormatCategory; seq: number } | null;
+  onSelectCatalogCategory?: (category: FormatCategory) => void;
+  onSelectPairRoute?: (sourceExt: string, targetExt: string) => void;
   queueStatus?: QueueStatusResponse | null;
 }
 
@@ -190,6 +195,10 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   quotaNotices,
   onDismissQuotaNotices,
   seoPairBanner,
+  formatDirectoryMeta,
+  requestedCatalogCategory,
+  onSelectCatalogCategory,
+  onSelectPairRoute,
   queueStatus,
 }) => {
   const t = COPY[lang];
@@ -199,7 +208,9 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   const [openOptionsId, setOpenOptionsId] = useState<string | null>(null);
   const [visualStudioItemId, setVisualStudioItemId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<ConversionQueueItem | null>(null);
-  const [activeCategory, setActiveCategory] = useState<FormatCategory>('document');
+  const [activeCategory, setActiveCategory] = useState<FormatCategory>(
+    () => requestedCatalogCategory?.category ?? 'document'
+  );
   const [selectedCatalogExt, setSelectedCatalogExt] = useState<string>('pdf');
   const [formatQuery, setFormatQuery] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -208,6 +219,19 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
   const [nestedBatchZip, setNestedBatchZip] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const dragDepth = useRef(0);
+  const formatDirectoryRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!requestedCatalogCategory) return;
+    setFormatQuery('');
+    setActiveCategory(requestedCatalogCategory.category);
+    const first = ALL_FORMATS.find((f) => f.category === requestedCatalogCategory.category);
+    if (first) setSelectedCatalogExt(first.ext);
+    const timer = window.setTimeout(() => {
+      formatDirectoryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [requestedCatalogCategory]);
 
   const hasTimedQueueItems = useMemo(
     () => queue.some((q) => Boolean(q.shareLink?.expiresAt || q.serverExpiresAt)),
@@ -411,18 +435,22 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
       <section className="space-y-2.5">
         <p className="font-mono text-xs text-[#2563EB] dark:text-blue-400">
           {seoPairBanner
-            ? `convert.vz.gay/${seoPairBanner.sourceExt}-ke-${seoPairBanner.targetExt} · Dynamic SEO Route`
-            : t.hero.kicker}
+            ? `convert.vz.gay/${seoPairBanner.sourceExt}-ke-${seoPairBanner.targetExt} · Konverter Online`
+            : formatDirectoryMeta?.isDirectory
+              ? `convert.vz.gay/formats/${getCategorySeoSlug(activeCategory)} · Direktori 286 Format`
+              : t.hero.kicker}
         </p>
         <h1 className="font-display font-bold text-2xl sm:text-3xl tracking-tight text-slate-900 dark:text-slate-100 text-balance max-w-3xl">
           {seoPairBanner
             ? lang === 'id'
               ? `Konversi ${seoPairBanner.sourceExt.toUpperCase()} ke ${seoPairBanner.targetExt.toUpperCase()} langsung di browser & edge`
               : `Convert ${seoPairBanner.sourceExt.toUpperCase()} to ${seoPairBanner.targetExt.toUpperCase()} directly in browser & edge`
-            : t.hero.title}
+            : formatDirectoryMeta?.isDirectory
+              ? formatDirectoryMeta.h1
+              : t.hero.title}
         </h1>
         <p className="text-sm sm:text-[15px] text-slate-600 dark:text-slate-400 max-w-3xl leading-relaxed">
-          {t.hero.subtitle}
+          {formatDirectoryMeta?.isDirectory ? formatDirectoryMeta.subtitle : t.hero.subtitle}
         </p>
         <p className="text-xs text-slate-500 dark:text-slate-400">
           {t.hero.privacyNote}
@@ -1786,8 +1814,12 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
         )}
       </section>
 
-      {/* Complete 245-Format Catalog (12 Categories) + Interactive N-to-M Matrix Inspector */}
-      <section className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] p-5 sm:p-6 space-y-5">
+      {/* Complete 286-Format Catalog (12 Categories) + Interactive N-to-M Matrix Inspector */}
+      <section
+        id="format-directory"
+        ref={formatDirectoryRef}
+        className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#13161C] p-5 sm:p-6 space-y-5 scroll-mt-20"
+      >
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1">
             <h2 className="font-display font-bold text-lg sm:text-xl text-slate-900 dark:text-slate-100">
@@ -1810,19 +1842,22 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
           />
         </div>
 
-        {/* 12 Category Tabs with Exact Counts */}
+        {/* 12 Category Tabs with Exact Counts & Crawlable Category Paths */}
         <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-[#232732] pb-3">
           {FORMAT_CATEGORIES.map((cat) => {
             const isSelected = !searchMatches && activeCategory === cat.id;
+            const catSlug = getCategorySeoSlug(cat.id);
             return (
-              <button
+              <a
                 key={cat.id}
-                type="button"
-                onClick={() => {
+                href={`/formats/${catSlug}`}
+                onClick={(e) => {
+                  e.preventDefault();
                   setFormatQuery('');
                   setActiveCategory(cat.id);
                   const first = ALL_FORMATS.find((f) => f.category === cat.id);
                   if (first) setSelectedCatalogExt(first.ext);
+                  onSelectCatalogCategory?.(cat.id);
                 }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                   isSelected
@@ -1834,7 +1869,7 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
                 <span className="font-mono text-[11px] tabular-nums opacity-70">
                   {categoryCounts[cat.id] || 0}
                 </span>
-              </button>
+              </a>
             );
           })}
         </div>
@@ -1958,19 +1993,24 @@ export const ConverterWorkspace: React.FC<ConverterWorkspaceProps> = ({
               <ul className="space-y-2.5">
                 {activeCategoryMeta.commonConversions.map((pair) => (
                   <li key={`${pair.from}-${pair.to}`} className="space-y-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onChangePreferredSourceExt(pair.from);
-                        onChangePreferredTargetExt(pair.to);
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                    <a
+                      href={`/${pair.from}-ke-${pair.to}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        if (onSelectPairRoute) {
+                          onSelectPairRoute(pair.from, pair.to);
+                        } else {
+                          onChangePreferredSourceExt(pair.from);
+                          onChangePreferredTargetExt(pair.to);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }
                       }}
-                      className="flex items-center gap-1.5 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 hover:text-[#2563EB] uppercase cursor-pointer"
+                      className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 hover:text-[#2563EB] uppercase cursor-pointer"
                     >
                       <span>{pair.from}</span>
                       <ArrowRight className="w-3 h-3 text-slate-400" />
                       <span className="text-[#2563EB] dark:text-blue-400">{pair.to}</span>
-                    </button>
+                    </a>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       {pair.caption[lang]}
                     </p>

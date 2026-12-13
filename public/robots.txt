@@ -11,9 +11,11 @@
 
 User-agent: *
 Allow: /
+Allow: /formats
 Allow: /api/og
 Allow: /api/icon
 Disallow: /s/
+Disallow: /jobs
 Disallow: /api/v1/shares/
 Disallow: /api/v1/admin/
 Disallow: /api/auth/
