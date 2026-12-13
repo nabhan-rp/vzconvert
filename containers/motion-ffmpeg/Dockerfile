@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 RUN cat <<'EOF' > /app/server.mjs
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -37,7 +37,14 @@ const WORKER_SECRET = process.env.MEDIA_WORKER_SECRET || '';
 const CALLBACK_HMAC_SECRET = process.env.CALLBACK_HMAC_SECRET || '';
 const ALLOW_CF_INTERNAL = process.env.ALLOW_CF_INTERNAL_CONTAINER === '1';
 const MAX_BODY_BYTES = 48 * 1024 * 1024; // 48 MB JSON control/small-inline cap
-const STREAM_CHUNK_BYTES = 20 * 1024 * 1024; // 20 MiB multipart output chunk size
+const STREAM_CHUNK_BYTES = 10 * 1024 * 1024; // 10 MiB multipart output chunk size (>= 5 MiB R2 min, low Worker RAM)
+const LARGE_MEDIA_FAST_PRESET_BYTES = 64 * 1024 * 1024; // >= 64 MiB uses faster encode presets
+const LARGE_GIF_COMPACT_WIDTH_BYTES = 100 * 1024 * 1024; // >= 100 MiB caps default GIF width to 480px
+const DEFAULT_FFMPEG_TIMEOUT_MS = 540_000; // 9 minutes max transcode budget
+const SAFE_THREADS = Math.min(4, Math.max(1, os.cpus().length || 2));
+
+const VFR_SAFE_VIDEO_TARGETS = new Set(['mp4', 'mov', 'mkv', 'm4v', 'webm', 'flv', 'ts', 'm2ts', 'mts']);
+const CFR_LEGACY_VIDEO_TARGETS = new Set(['avi', 'wmv', 'asf', 'mpg', 'mpeg', 'vob', '3gp', '3g2', 'ogv']);
 
 function timingSafeEqualStr(a, b) {
   const ha = crypto.createHash('sha256').update(a).digest();
@@ -75,20 +82,63 @@ function isAllowedR2PresignedUrl(raw) {
   }
 }
 
-async function downloadInputStreamToFile(streamUrl, inputPath) {
+async function fetchWithRetry(url, init, { maxAttempts = 3, timeoutMs = 120_000, signal } = {}) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new Error('Request aborted by client');
+    }
+    const perAttemptTimeout = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = signal ? AbortSignal.any([signal, perAttemptTimeout]) : perAttemptTimeout;
+    try {
+      const resp = await fetch(url, { ...init, signal: combinedSignal });
+      if (resp.ok || (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429)) {
+        return resp;
+      }
+      lastErr = new Error(`HTTP ${resp.status}`);
+    } catch (err) {
+      if (signal?.aborted) throw new Error('Request aborted by client');
+      lastErr = err;
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+    }
+  }
+  throw lastErr || new Error('Upstream R2 stream request failed');
+}
+
+async function downloadInputStreamToFile(streamUrl, inputPath, signal) {
   if (!isAllowedR2PresignedUrl(streamUrl)) {
     throw new Error('Blocked untrusted inputStreamUrl host');
   }
-  const resp = await fetch(streamUrl, { redirect: 'error' });
-  if (!resp.ok) throw new Error(`Failed downloading input from R2: HTTP ${resp.status}`);
-  if (resp.body) {
-    await pipeline(Readable.fromWeb(resp.body), createWriteStream(inputPath));
-  } else {
-    await fs.writeFile(inputPath, Buffer.from(await resp.arrayBuffer()));
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (signal?.aborted) throw new Error('Request aborted by client');
+    try {
+      const resp = await fetchWithRetry(
+        streamUrl,
+        { redirect: 'error' },
+        { maxAttempts: 1, timeoutMs: 180_000, signal }
+      );
+      if (!resp.ok) throw new Error(`Failed downloading input from R2: HTTP ${resp.status}`);
+      if (resp.body) {
+        await pipeline(Readable.fromWeb(resp.body), createWriteStream(inputPath));
+      } else {
+        await fs.writeFile(inputPath, Buffer.from(await resp.arrayBuffer()));
+      }
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted) throw err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 600 * attempt));
+      }
+    }
   }
+  throw lastErr || new Error('Failed downloading input from R2');
 }
 
-async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes) {
+async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes, signal) {
   if (!isAllowedR2PresignedUrl(outputUrl)) {
     throw new Error('Blocked untrusted outputStreamUrl host');
   }
@@ -97,17 +147,33 @@ async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes) {
 
   if (outputBytes <= STREAM_CHUNK_BYTES || !isInternalWorkerStream) {
     const outBuf = await fs.readFile(outputPath);
-    const putRes = await fetch(outputUrl, { method: 'PUT', body: outBuf, redirect: 'error' });
+    const putRes = await fetchWithRetry(
+      outputUrl,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(outBuf.byteLength),
+        },
+        body: outBuf,
+        redirect: 'error',
+      },
+      { maxAttempts: 3, timeoutMs: 120_000, signal }
+    );
     if (!putRes.ok) {
       throw new Error(`Failed uploading converted output to R2: HTTP ${putRes.status}`);
     }
     return;
   }
 
-  // Chunked 20 MiB multipart upload back to Worker R2 stream (supports up to 768 MiB output from Azure & CF)
+  // Chunked 10 MiB multipart upload back to Worker R2 stream (supports up to 768 MiB output from Azure & CF)
   const initUrl = new URL(outputUrl);
   initUrl.searchParams.set('action', 'init');
-  const initRes = await fetch(initUrl.toString(), { method: 'POST', redirect: 'error' });
+  const initRes = await fetchWithRetry(
+    initUrl.toString(),
+    { method: 'POST', redirect: 'error' },
+    { maxAttempts: 3, timeoutMs: 30_000, signal }
+  );
   if (!initRes.ok) throw new Error(`Failed initializing R2 output multipart: HTTP ${initRes.status}`);
   const initJson = await initRes.json();
   const uploadId = initJson.uploadId;
@@ -129,12 +195,19 @@ async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes) {
       partUrl.searchParams.set('uploadId', uploadId);
       partUrl.searchParams.set('partNumber', String(partNumber));
 
-      const partRes = await fetch(partUrl.toString(), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: slice,
-        redirect: 'error',
-      });
+      const partRes = await fetchWithRetry(
+        partUrl.toString(),
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(slice.byteLength),
+          },
+          body: slice,
+          redirect: 'error',
+        },
+        { maxAttempts: 3, timeoutMs: 90_000, signal }
+      );
       if (!partRes.ok) throw new Error(`R2 output multipart part #${partNumber} failed: HTTP ${partRes.status}`);
       const partJson = await partRes.json();
       parts.push({ partNumber, etag: partJson.etag || `etag-${partNumber}` });
@@ -145,12 +218,16 @@ async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes) {
 
     const completeUrl = new URL(outputUrl);
     completeUrl.searchParams.set('action', 'complete');
-    const completeRes = await fetch(completeUrl.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uploadId, parts }),
-      redirect: 'error',
-    });
+    const completeRes = await fetchWithRetry(
+      completeUrl.toString(),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId, parts }),
+        redirect: 'error',
+      },
+      { maxAttempts: 3, timeoutMs: 45_000, signal }
+    );
     if (!completeRes.ok) throw new Error(`R2 output multipart complete failed: HTTP ${completeRes.status}`);
   } catch (err) {
     try {
@@ -162,6 +239,7 @@ async function uploadOutputFileToR2Stream(outputUrl, outputPath, outputBytes) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ uploadId }),
         redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
       });
     } catch {
       // ignore abort cleanup failure
@@ -208,13 +286,135 @@ async function readBodyWithLimit(req, maxBytes) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function runCmd(bin, args, timeoutMs = 300_000) {
+/**
+ * Spawns a binary with:
+ * - Bounded 32 KiB rolling stdout/stderr buffers (eliminates Node `execFile` 1 MiB maxBuffer crashes!)
+ * - Immediate SIGTERM -> SIGKILL termination when the HTTP client aborts or times out
+ *   (prevents zombie FFmpeg processes from fighting for CPU on subsequent retries!).
+ */
+function runCmd(bin, args, { timeoutMs = DEFAULT_FFMPEG_TIMEOUT_MS, signal } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
-      if (err) reject(new Error(stderr || err.message));
-      else resolve(stdout);
+    if (signal?.aborted) {
+      reject(new Error('Process aborted before start'));
+      return;
+    }
+
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const MAX_LOG_CHARS = 32_768;
+    let stdoutTail = '';
+    let stderrTail = '';
+    let settled = false;
+    let killEscalationTimer = null;
+
+    const appendTail = (prev, chunk) => {
+      const next = prev + chunk.toString('utf8');
+      return next.length > MAX_LOG_CHARS ? next.slice(next.length - MAX_LOG_CHARS) : next;
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      stdoutTail = appendTail(stdoutTail, chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderrTail = appendTail(stderrTail, chunk);
+    });
+
+    const killChild = (reason) => {
+      if (settled) return;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      killEscalationTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 2000);
+      settled = true;
+      reject(new Error(reason));
+    };
+
+    const timer = setTimeout(() => {
+      killChild(`${bin} timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }, timeoutMs);
+
+    const onAbort = () => {
+      killChild(`${bin} canceled because client disconnected`);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    child.on('error', (err) => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    child.on('close', (code, sig) => {
+      cleanup();
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resolve(stdoutTail);
+      } else {
+        const cleanErr = stderrTail.trim().split('\n').slice(-6).join(' | ').trim();
+        reject(new Error(cleanErr || `${bin} exited with code ${code ?? 'null'}${sig ? ` (${sig})` : ''}`));
+      }
     });
   });
+}
+
+/**
+ * Starts optional JSON whitespace keepalive (RFC 8259 compliant) after 10s for long-running
+ * Azure/HTTPS requests so intermediate proxies never drop idle connections while FFmpeg runs.
+ */
+function createJsonKeepaliveController(res, enabled) {
+  let started = false;
+  let delayTimer = null;
+  let intervalTimer = null;
+
+  if (enabled) {
+    delayTimer = setTimeout(() => {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      started = true;
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store, no-transform',
+        'X-VZ-Keepalive': '1',
+      });
+      res.write(' ');
+      intervalTimer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(intervalTimer);
+          return;
+        }
+        try {
+          res.write(' ');
+        } catch {
+          clearInterval(intervalTimer);
+        }
+      }, 15_000);
+    }, 10_000);
+  }
+
+  return {
+    stop() {
+      if (delayTimer) clearTimeout(delayTimer);
+      if (intervalTimer) clearInterval(intervalTimer);
+    },
+    isKeepaliveStarted() {
+      return started;
+    },
+  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -225,6 +425,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         container: 'media-video-audio',
         binaries: ['ffmpeg', 'ffprobe', 'sox', 'fluidsynth'],
+        threads: SAFE_THREADS,
         scaleToZeroReady: true,
       })
     );
@@ -253,6 +454,17 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const clientAbort = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort();
+      }
+    };
+    res.on('close', onDisconnect);
+
+    const useDirectStream = isInternalCfContainer && Boolean(job.directStreamResponse);
+    const keepalive = createJsonKeepaliveController(res, Boolean(job.keepaliveJson) && !useDirectStream);
+
     // Keep HTTP request open until FFmpeg finishes AND output is confirmed uploaded to R2 (or returned to Worker)
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-media-'));
     try {
@@ -266,13 +478,13 @@ const server = http.createServer(async (req, res) => {
       const resolvedOutputUrl = job.outputStreamUrl || job.presignedOutputUrl;
 
       if (resolvedInputUrl && !job.base64Input) {
-        await downloadInputStreamToFile(resolvedInputUrl, inputPath);
+        await downloadInputStreamToFile(resolvedInputUrl, inputPath, clientAbort.signal);
         hasInput = true;
       } else if (job.base64Input && typeof job.base64Input === 'string') {
         await fs.writeFile(inputPath, Buffer.from(job.base64Input, 'base64'));
         hasInput = true;
       } else if (resolvedInputUrl) {
-        await downloadInputStreamToFile(resolvedInputUrl, inputPath);
+        await downloadInputStreamToFile(resolvedInputUrl, inputPath, clientAbort.signal);
         hasInput = true;
       }
 
@@ -281,6 +493,10 @@ const server = http.createServer(async (req, res) => {
       let outputBytes = 0;
 
       if (hasInput) {
+        const inputStat = await fs.stat(inputPath).catch(() => ({ size: Number(job.inputBytes || 0) }));
+        const inputBytes = Math.max(0, Number(inputStat.size || job.inputBytes || 0));
+        const isLargeInput = inputBytes >= LARGE_MEDIA_FAST_PRESET_BYTES;
+
         const opts = job.options && typeof job.options === 'object' ? job.options : {};
         const AUDIO_ONLY = new Set(['mp3','wav','aac','m4a','flac','ogg','oga','opus','wma','aiff','aif','ac3','amr','mka','alac','caf','mp2','wv']);
         const LOSSLESS_AUDIO = new Set(['wav','flac','aiff','aif','alac','caf','wv']);
@@ -296,10 +512,23 @@ const server = http.createServer(async (req, res) => {
         const ALLOWED_SR = new Set([16000,22050,44100,48000,96000]);
         const cleanMeta = (v, max = 160) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max) : '';
 
-        const ffArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-i', inputPath];
+        const ffArgs = [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-fflags',
+          '+genpts+discardcorrupt',
+          '-i',
+          inputPath,
+          '-threads',
+          String(SAFE_THREADS),
+          '-max_muxing_queue_size',
+          '4096',
+        ];
 
         if (AUDIO_ONLY.has(dstExt)) {
-          ffArgs.push('-vn');
+          ffArgs.push('-map', '0:a:0?', '-vn', '-sn', '-dn');
           const reqAc = typeof opts.audioCodec === 'string' && ACODEC_MAP[opts.audioCodec] ? ACODEC_MAP[opts.audioCodec] : null;
           if (reqAc) ffArgs.push('-c:a', reqAc);
           else if (dstExt === 'mp3') ffArgs.push('-c:a', 'libmp3lame');
@@ -326,6 +555,12 @@ const server = http.createServer(async (req, res) => {
             else if (opts.audioChannels === 'stereo') ffArgs.push('-ac', '2');
           }
         } else {
+          ffArgs.push('-map', '0:v:0?');
+          if (dstExt !== 'gif') {
+            ffArgs.push('-map', '0:a:0?');
+          }
+          ffArgs.push('-sn', '-dn');
+
           const filters = [];
           const slowMo = typeof opts.videoSlowMotion === 'string' && ALLOWED_SLOWMO.has(opts.videoSlowMotion) ? opts.videoSlowMotion : null;
           if (slowMo === '0.75x') filters.push('setpts=1.3333*PTS');
@@ -361,13 +596,13 @@ const server = http.createServer(async (req, res) => {
                 ar = Number((arW / arH).toFixed(6));
               }
             }
-            if (ar && ar >= 0.05 && ar <= 20) {
+            if (ar && (typeof ar === 'string' || (ar >= 0.05 && ar <= 20))) {
               filters.push(`crop='if(gt(iw/ih,${ar}),trunc(ih*(${ar})/2)*2,trunc(iw/2)*2)':'if(gt(iw/ih,${ar}),trunc(ih/2)*2,trunc(iw/(${ar})/2)*2)'`);
             }
           }
           const resolvedFilter = typeof opts.videoScaleFilter === 'string' && (SCALE_FLAGS.has(opts.videoScaleFilter) || opts.videoScaleFilter === 'neighbor')
             ? opts.videoScaleFilter
-            : (opts.upscaleMode === 'pixel' ? 'neighbor' : 'lanczos');
+            : (opts.upscaleMode === 'pixel' ? 'neighbor' : (isLargeInput ? 'bilinear' : 'lanczos'));
           const sFlag = `:flags=${resolvedFilter}`;
           const vResizeMode = ['contain','cover','pad','stretch'].includes(String(opts.resizeMode)) ? String(opts.resizeMode) : 'contain';
           if (opts.resolution === 'custom') {
@@ -394,7 +629,7 @@ const server = http.createServer(async (req, res) => {
           } else if (typeof opts.resolution === 'string' && RES_H[opts.resolution]) {
             // Allow intentional upscaling & downscaling when user explicitly chooses a resolution preset
             filters.push(`scale=-2:${RES_H[opts.resolution]}${sFlag}`);
-          } else if (dstExt !== 'gif' && ['3gp','3g2','mp4','mov','mkv','m4v'].includes(dstExt)) {
+          } else if (dstExt !== 'gif' && ['3gp','3g2','mp4','mov','mkv','m4v','webm'].includes(dstExt)) {
             filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
           }
           if (opts.videoSharpen === true) {
@@ -403,11 +638,13 @@ const server = http.createServer(async (req, res) => {
 
           if (dstExt === 'gif') {
             const fpsNum = Number(opts.videoFps);
-            filters.push(`fps=${ALLOWED_FPS.has(fpsNum) ? fpsNum : 12}`);
+            const gifFps = ALLOWED_FPS.has(fpsNum) ? Math.min(fpsNum, 30) : (isLargeInput ? 10 : 12);
+            filters.push(`fps=${gifFps}`);
             if (!opts.resolution || opts.resolution === 'original') {
-              filters.push('scale=min(640\\,iw):-2:flags=lanczos');
+              const maxW = inputBytes >= LARGE_GIF_COMPACT_WIDTH_BYTES ? 480 : 640;
+              filters.push(`scale=min(${maxW}\\,iw):-2:flags=${isLargeInput ? 'bilinear' : 'lanczos'}`);
             }
-            ffArgs.push('-vf', filters.join(','), '-loop', '0');
+            ffArgs.push('-an', '-vf', filters.join(','), '-loop', '0');
           } else {
             const reqVc = typeof opts.videoCodec === 'string' && VCODEC_MAP[opts.videoCodec] ? opts.videoCodec : 'auto';
             const crfNum = Number(opts.videoCrf);
@@ -428,20 +665,38 @@ const server = http.createServer(async (req, res) => {
                 else vEnc = 'libx264';
               }
               ffArgs.push('-c:v', vEnc);
-              if (vEnc === 'libx264' || vEnc === 'libx265') {
-                ffArgs.push('-preset', 'veryfast', '-pix_fmt', 'yuv420p');
-                if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : (vEnc === 'libx265' ? 26 : 23)));
+              if (vEnc === 'libx264') {
+                ffArgs.push('-preset', isLargeInput ? 'superfast' : 'veryfast', '-pix_fmt', 'yuv420p');
+                if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : 23));
+              } else if (vEnc === 'libx265') {
+                ffArgs.push('-preset', isLargeInput ? 'ultrafast' : 'veryfast', '-pix_fmt', 'yuv420p');
+                if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : 26));
               } else if (vEnc === 'mpeg4') {
                 ffArgs.push('-pix_fmt', 'yuv420p');
                 if (!hasVbr) ffArgs.push('-q:v', '5');
               } else if (vEnc === 'libvpx-vp9') {
                 ffArgs.push('-b:v', hasVbr ? opts.videoBitrate : '0');
                 if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : 32));
-                ffArgs.push('-deadline', 'realtime', '-cpu-used', '4');
+                ffArgs.push('-deadline', 'realtime', '-cpu-used', isLargeInput ? '7' : '6', '-row-mt', '1');
+              } else if (vEnc === 'libvpx') {
+                ffArgs.push('-b:v', hasVbr ? opts.videoBitrate : '1500k', '-deadline', 'realtime', '-cpu-used', '6');
+              } else if (vEnc === 'libaom-av1') {
+                ffArgs.push('-b:v', hasVbr ? opts.videoBitrate : '0');
+                if (!hasVbr) ffArgs.push('-crf', String(hasCrf ? Math.round(crfNum) : 32));
+                ffArgs.push('-cpu-used', '8', '-row-mt', '1');
               }
-              if (hasVbr && vEnc !== 'libvpx-vp9') ffArgs.push('-b:v', opts.videoBitrate);
+              if (hasVbr && vEnc !== 'libvpx-vp9' && vEnc !== 'libvpx' && vEnc !== 'libaom-av1') {
+                ffArgs.push('-b:v', opts.videoBitrate);
+              }
               if (filters.length > 0) ffArgs.push('-vf', filters.join(','));
-              if (hasFps) ffArgs.push('-r', String(fpsNum));
+              // Prevent Chrome MediaRecorder WebM (`1000 tbn`) from duplicating frames to 1000 FPS
+              if (hasFps) {
+                ffArgs.push('-fps_mode', 'cfr', '-r', String(fpsNum));
+              } else if (VFR_SAFE_VIDEO_TARGETS.has(dstExt)) {
+                ffArgs.push('-fps_mode', 'vfr');
+              } else if (CFR_LEGACY_VIDEO_TARGETS.has(dstExt)) {
+                ffArgs.push('-fps_mode', 'cfr', '-r', '30');
+              }
             }
 
             const reqAc = typeof opts.audioCodec === 'string' && ACODEC_MAP[opts.audioCodec] && !(slowMo && opts.audioCodec === 'copy') ? ACODEC_MAP[opts.audioCodec] : null;
@@ -459,12 +714,13 @@ const server = http.createServer(async (req, res) => {
               else if (slowMo === '0.5x') ffArgs.push('-af', 'atempo=0.5');
               else if (slowMo === '0.25x') ffArgs.push('-af', 'atempo=0.5,atempo=0.5');
               if (typeof opts.audioBitrate === 'string' && ALLOWED_ABR.has(opts.audioBitrate)) ffArgs.push('-b:a', opts.audioBitrate);
-              else if (dstExt === '3gp' || dstExt === '3g2') ffArgs.push('-b:a', '128k');
+              else if (dstExt === '3gp' || dstExt === '3g2' || dstExt === 'flv') ffArgs.push('-b:a', '128k');
               const sr = Number(opts.sampleRate);
               if (ALLOWED_SR.has(sr)) ffArgs.push('-ar', String(sr));
-              else if (dstExt === '3gp' || dstExt === '3g2') ffArgs.push('-ar', '44100');
+              else if (dstExt === '3gp' || dstExt === '3g2' || dstExt === 'flv') ffArgs.push('-ar', '44100');
               if (opts.audioChannels === 'mono' || opts.mono === true) ffArgs.push('-ac', '1');
               else if (opts.audioChannels === 'stereo') ffArgs.push('-ac', '2');
+              else if (dstExt === 'flv' || dstExt === '3gp' || dstExt === '3g2') ffArgs.push('-ac', '2');
             }
             if (['mp4','mov','m4v','3gp','3g2'].includes(dstExt)) {
               ffArgs.push('-movflags', '+faststart');
@@ -498,11 +754,12 @@ const server = http.createServer(async (req, res) => {
         }
 
         ffArgs.push(outputPath);
-        await runCmd('ffmpeg', ffArgs);
+        await runCmd('ffmpeg', ffArgs, { timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS, signal: clientAbort.signal });
         const stat = await fs.stat(outputPath);
         outputBytes = stat.size;
 
-        if (isInternalCfContainer && Boolean(job.directStreamResponse)) {
+        if (useDirectStream) {
+          keepalive.stop();
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Length': String(outputBytes),
@@ -515,7 +772,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (resolvedOutputUrl) {
-          await uploadOutputFileToR2Stream(resolvedOutputUrl, outputPath, outputBytes);
+          await uploadOutputFileToR2Stream(resolvedOutputUrl, outputPath, outputBytes, clientAbort.signal);
           uploadedToR2 = true;
         } else {
           const outBuf = await fs.readFile(outputPath);
@@ -523,13 +780,15 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      if (job.callbackUrl) {
+      // Only fire async webhook callback when caller is NOT awaiting syncResponse directly
+      if (job.callbackUrl && !job.syncResponse) {
         if (!isAllowedCallbackUrl(job.callbackUrl)) {
           throw new Error('Blocked untrusted callbackUrl host');
         }
         const callbackBody = JSON.stringify({
           jobId: job.jobId,
           status: 'completed',
+          r2OutputKey: job.r2OutputKey || undefined,
           outputBytes,
           uploadedToR2,
           notes: 'Transcode selesai melalui Media Engine (FFmpeg/SoX) dan terunggah ke R2.',
@@ -537,19 +796,27 @@ const server = http.createServer(async (req, res) => {
         const sig = CALLBACK_HMAC_SECRET
           ? crypto.createHmac('sha256', CALLBACK_HMAC_SECRET).update(callbackBody).digest('hex')
           : '';
-        await fetch(job.callbackUrl, {
-          method: 'POST',
-          redirect: 'error',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(WORKER_SECRET ? { Authorization: `Bearer ${WORKER_SECRET}` } : {}),
-            ...(sig ? { 'X-VZ-Signature': sig } : {}),
-          },
-          body: callbackBody,
-        });
+        try {
+          await fetch(job.callbackUrl, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(WORKER_SECRET ? { Authorization: `Bearer ${WORKER_SECRET}` } : {}),
+              ...(sig ? { 'X-VZ-Signature': sig } : {}),
+            },
+            body: callbackBody,
+            signal: AbortSignal.timeout(15_000),
+          });
+        } catch {
+          // Non-fatal callback notification failure after R2 upload already succeeded
+        }
       }
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      keepalive.stop();
+      if (!res.headersSent) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -561,19 +828,27 @@ const server = http.createServer(async (req, res) => {
         })
       );
     } catch (err) {
+      keepalive.stop();
+      const errMsg = err instanceof Error ? err.message : 'Media transcode error';
       if (res.headersSent) {
-        res.destroy(err instanceof Error ? err : new Error('Media transcode stream error'));
+        if (keepalive.isKeepaliveStarted() && !res.writableEnded) {
+          res.end(JSON.stringify({ ok: false, jobId: job.jobId, error: errMsg }));
+        } else {
+          res.destroy(err instanceof Error ? err : new Error('Media transcode stream error'));
+        }
       } else {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             ok: false,
             jobId: job.jobId,
-            error: err instanceof Error ? err.message : 'Media transcode error',
+            error: errMsg,
           })
         );
       }
     } finally {
+      keepalive.stop();
+      res.off('close', onDisconnect);
       await fs.rm(workDir, { recursive: true, force: true });
     }
     return;
@@ -597,6 +872,15 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
       return;
     }
+
+    const clientAbort = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) clientAbort.abort();
+    };
+    res.on('close', onDisconnect);
+    const useDirectStream = isInternalCfContainer && Boolean(payload.directStreamResponse);
+    const keepalive = createJsonKeepaliveController(res, Boolean(payload.keepaliveJson) && !useDirectStream);
+
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vz-media-op-'));
     try {
       const dstExt = String(payload.targetFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
@@ -604,7 +888,7 @@ const server = http.createServer(async (req, res) => {
       if (req.url === '/split') {
         const srcExt = String(payload.sourceFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
         const inputPath = assertConfinedPath(workDir, path.join(workDir, `in.${srcExt}`));
-        if (payload.inputStreamUrl) await downloadInputStreamToFile(payload.inputStreamUrl, inputPath);
+        if (payload.inputStreamUrl) await downloadInputStreamToFile(payload.inputStreamUrl, inputPath, clientAbort.signal);
         else if (payload.base64Input) await fs.writeFile(inputPath, Buffer.from(payload.base64Input, 'base64'));
         else throw new Error('Missing input media for /split');
 
@@ -614,8 +898,12 @@ const server = http.createServer(async (req, res) => {
         if (segments.length === 0 && payload.options && payload.options.mediaSplitEnabled) {
           const opts = payload.options;
           const mode = String(opts.mediaSplitMode || 'parts');
-          const probe = await runCmd('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inputPath]).catch(() => ({ stdout: '60' }));
-          const totalDur = Math.max(1, Number.parseFloat(String(probe.stdout || '60').trim()) || 60);
+          const probeOut = await runCmd(
+            'ffprobe',
+            ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inputPath],
+            { timeoutMs: 30_000, signal: clientAbort.signal }
+          ).catch(() => '60');
+          const totalDur = Math.max(1, Number.parseFloat(String(probeOut || '60').trim()) || 60);
           if (mode === 'ranges' && typeof opts.mediaSplitRanges === 'string' && opts.mediaSplitRanges.trim()) {
             const parseTs = (raw) => {
               const s = String(raw || '').trim();
@@ -656,11 +944,18 @@ const server = http.createServer(async (req, res) => {
           const startSec = Math.max(0, Number(seg.startSec) || 0);
           const endSec = Math.max(startSec + 0.1, Number(seg.endSec) || startSec + 10);
           const clipOut = assertConfinedPath(clipsDir, path.join(clipsDir, `clip-${String(i + 1).padStart(2, '0')}.${dstExt}`));
-          await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-ss', String(startSec), '-to', String(endSec), '-i', inputPath, '-c', 'copy', clipOut]);
+          await runCmd(
+            'ffmpeg',
+            ['-y', '-hide_banner', '-loglevel', 'error', '-ss', String(startSec), '-to', String(endSec), '-i', inputPath, '-c', 'copy', '-avoid_negative_ts', 'make_zero', clipOut],
+            { timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS, signal: clientAbort.signal }
+          );
         }
         finalOutPath = assertConfinedPath(workDir, path.join(workDir, 'split-clips.zip'));
         const files = await fs.readdir(clipsDir);
-        await runCmd('zip', ['-j', '-q', finalOutPath, ...files.map((f) => path.join(clipsDir, f))]);
+        await runCmd('zip', ['-j', '-q', finalOutPath, ...files.map((f) => path.join(clipsDir, f))], {
+          timeoutMs: 120_000,
+          signal: clientAbort.signal,
+        });
       } else {
         const inputs = Array.isArray(payload.inputs) ? payload.inputs.slice(0, 20) : [];
         if (inputs.length < 2) throw new Error('Minimal 2 berkas media dibutuhkan untuk /merge.');
@@ -670,25 +965,38 @@ const server = http.createServer(async (req, res) => {
           const item = inputs[i];
           const sExt = String(item.sourceFormat || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
           const rawIn = assertConfinedPath(workDir, path.join(workDir, `in-${i}.${sExt}`));
-          if (item.inputStreamUrl) await downloadInputStreamToFile(item.inputStreamUrl, rawIn);
+          if (item.inputStreamUrl) await downloadInputStreamToFile(item.inputStreamUrl, rawIn, clientAbort.signal);
           else if (item.base64Input) await fs.writeFile(rawIn, Buffer.from(item.base64Input, 'base64'));
           else throw new Error(`Missing input #${i + 1}`);
           const normPath = assertConfinedPath(workDir, path.join(workDir, `norm-${i}.${isAudioOnly ? 'wav' : 'ts'}`));
           if (isAudioOnly) {
-            await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-i', rawIn, '-vn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', normPath]);
+            await runCmd(
+              'ffmpeg',
+              ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-i', rawIn, '-threads', String(SAFE_THREADS), '-max_muxing_queue_size', '4096', '-map', '0:a:0?', '-vn', '-sn', '-dn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', normPath],
+              { timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS, signal: clientAbort.signal }
+            );
           } else {
-            await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-i', rawIn, '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-f', 'mpegts', normPath]);
+            await runCmd(
+              'ffmpeg',
+              ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-i', rawIn, '-threads', String(SAFE_THREADS), '-max_muxing_queue_size', '4096', '-map', '0:v:0?', '-map', '0:a:0?', '-sn', '-dn', '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-f', 'mpegts', normPath],
+              { timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS, signal: clientAbort.signal }
+            );
           }
           normalizedPaths.push(normPath);
         }
         const concatList = assertConfinedPath(workDir, path.join(workDir, 'concat.txt'));
         await fs.writeFile(concatList, normalizedPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'), 'utf8');
         finalOutPath = assertConfinedPath(workDir, path.join(workDir, `merged.${dstExt}`));
-        await runCmd('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', concatList, ...(isAudioOnly ? ['-vn'] : ['-movflags', '+faststart']), finalOutPath]);
+        await runCmd(
+          'ffmpeg',
+          ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', concatList, '-threads', String(SAFE_THREADS), '-max_muxing_queue_size', '4096', ...(isAudioOnly ? ['-vn'] : ['-movflags', '+faststart']), finalOutPath],
+          { timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS, signal: clientAbort.signal }
+        );
       }
 
       const stat = await fs.stat(finalOutPath);
-      if (isInternalCfContainer && Boolean(payload.directStreamResponse)) {
+      if (useDirectStream) {
+        keepalive.stop();
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(stat.size),
@@ -701,7 +1009,7 @@ const server = http.createServer(async (req, res) => {
       const outputUrl = payload.outputStreamUrl || payload.presignedOutputUrl;
       let uploadedToR2 = false;
       if (outputUrl) {
-        await uploadOutputFileToR2Stream(outputUrl, finalOutPath, stat.size);
+        await uploadOutputFileToR2Stream(outputUrl, finalOutPath, stat.size, clientAbort.signal);
         uploadedToR2 = true;
       }
       let outputBase64;
@@ -711,7 +1019,10 @@ const server = http.createServer(async (req, res) => {
           outputBase64 = outBuf.toString('base64');
         }
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      keepalive.stop();
+      if (!res.headersSent) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -721,13 +1032,21 @@ const server = http.createServer(async (req, res) => {
         })
       );
     } catch (err) {
+      keepalive.stop();
+      const errMsg = err instanceof Error ? err.message : 'Media split/merge error';
       if (res.headersSent) {
-        res.destroy(err instanceof Error ? err : new Error('Media split/merge stream error'));
+        if (keepalive.isKeepaliveStarted() && !res.writableEnded) {
+          res.end(JSON.stringify({ ok: false, error: errMsg }));
+        } else {
+          res.destroy(err instanceof Error ? err : new Error('Media split/merge stream error'));
+        }
       } else {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Media split/merge error' }));
+        res.end(JSON.stringify({ ok: false, error: errMsg }));
       }
     } finally {
+      keepalive.stop();
+      res.off('close', onDisconnect);
       await fs.rm(workDir, { recursive: true, force: true });
     }
     return;
@@ -737,8 +1056,12 @@ const server = http.createServer(async (req, res) => {
   res.end('Not Found');
 });
 
+server.requestTimeout = 0; // Disable Node 22 default 300s request timeout for long 768 MB transcodes
+server.headersTimeout = 60_000;
+server.keepAliveTimeout = 65_000;
+
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[VZ Media FFmpeg/SoX Worker] listening on :${PORT}`);
+  console.log(`[VZ Media FFmpeg/SoX Worker] listening on :${PORT} (threads=${SAFE_THREADS})`);
 });
 EOF
 

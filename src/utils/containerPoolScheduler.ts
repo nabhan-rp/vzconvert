@@ -92,7 +92,7 @@ export const CONTAINER_POOL_CONFIGS: Record<ContainerPoolKey, PoolConfig> = {
     sleepAfterSec: 45,
     warmWindowMs: 40_000,
     defaultDurationSec: 18,
-    leaseTtlMs: 240_000,
+    leaseTtlMs: 600_000,
   },
   niche: {
     poolKey: 'niche',

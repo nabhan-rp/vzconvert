@@ -17,6 +17,10 @@ import type {
   FfmpegRoutingMode,
   FfmpegRoutingStateSnapshot,
 } from '../types/converter';
+import {
+  formatCompactHybridError,
+  isNonInfraMediaInputError,
+} from './ffmpegMediaPipeline';
 
 export const DEFAULT_FFMPEG_ROUTING_MODE: FfmpegRoutingMode = 'cf_primary_azure_fallback';
 export const DEFAULT_FFMPEG_CIRCUIT_COOLDOWN_SEC = 300; // 5 minutes
@@ -344,15 +348,23 @@ export async function executeWithHybridFfmpegFailover<T>(params: {
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err || 'Unknown FFmpeg worker error');
-      rec.consecutiveFailures += 1;
+      const isMediaInputError = isNonInfraMediaInputError(errMsg);
       rec.totalFailures += 1;
       rec.lastError = errMsg.slice(0, 240);
-      rec.openUntilMs = nowMs + cooldownSec * 1000;
+      if (!isMediaInputError) {
+        rec.consecutiveFailures += 1;
+        rec.openUntilMs = nowMs + cooldownSec * 1000;
+      }
       attempts.push({ engine, ok: false, error: rec.lastError });
 
       if (!firstFailedEngine) {
         firstFailedEngine = engine;
         firstFailureReason = rec.lastError;
+      }
+      // Deterministic malformed/unsupported user media will fail identically on the backup engine too:
+      // stop immediately without burning a second container or tripping either engine's circuit breaker.
+      if (isMediaInputError) {
+        break;
       }
     }
   }
@@ -362,7 +374,7 @@ export async function executeWithHybridFfmpegFailover<T>(params: {
     engineUsed: null,
     didFailover: attempts.length > 1,
     attempts,
-    error: attempts.map((a) => `${a.engine}: ${a.error || 'failed'}`).join(' | '),
+    error: formatCompactHybridError(attempts, 260),
   };
 }
 

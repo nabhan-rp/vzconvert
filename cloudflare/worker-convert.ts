@@ -123,6 +123,11 @@ import {
   type HybridFfmpegRouterState,
 } from '../src/utils/ffmpegRouter';
 import {
+  isNonInfraMediaInputError,
+  resolveMediaContainerTimeoutMs,
+  WORKER_SAFE_INLINE_BASE64_BYTES,
+} from '../src/utils/ffmpegMediaPipeline';
+import {
   CONVERSION_JOBS_D1_MIGRATIONS,
   computeMissingD1Migrations,
   needsSpaShellFallback,
@@ -421,6 +426,11 @@ async function invokeAzurePoolEndpoint(params: {
   timeoutMs: number;
 }): Promise<{ uploadedToR2?: boolean; outputBase64?: string; outputBytes?: number }> {
   const target = new URL(params.path, params.endpointUrl);
+  const effectiveTimeoutMs = resolveMediaContainerTimeoutMs({
+    provider: 'azure_worker',
+    inputBytes: params.job.inputBytes,
+    configuredTimeoutMs: params.timeoutMs,
+  });
   const res = await fetch(target.toString(), {
     method: 'POST',
     headers: {
@@ -433,23 +443,26 @@ async function invokeAzurePoolEndpoint(params: {
       ...(params.inputStreamUrl ? { inputStreamUrl: params.inputStreamUrl, presignedInputUrl: params.inputStreamUrl } : {}),
       ...(params.outputStreamUrl ? { outputStreamUrl: params.outputStreamUrl, presignedOutputUrl: params.outputStreamUrl } : {}),
       syncResponse: true,
+      keepaliveJson: true,
       callbackUrl: `${params.appUrl || 'https://convert.vz.gay'}/api/v1/callbacks/media-worker`,
     }),
-    signal: AbortSignal.timeout(Math.max(params.timeoutMs, 180_000)),
+    signal: AbortSignal.timeout(effectiveTimeoutMs),
   });
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(
-      errBody.error
-        ? `Azure Container (${params.endpointUrl.hostname}): ${errBody.error}`
-        : `Azure Container (${params.endpointUrl.hostname}) HTTP ${res.status}`
-    );
-  }
-  return (await res.json().catch(() => ({}))) as {
+  const parsedBody = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
     uploadedToR2?: boolean;
     outputBase64?: string;
     outputBytes?: number;
   };
+  if (!res.ok || parsedBody.ok === false) {
+    throw new Error(
+      parsedBody.error
+        ? `Azure Container (${params.endpointUrl.hostname}): ${parsedBody.error}`
+        : `Azure Container (${params.endpointUrl.hostname}) HTTP ${res.status}`
+    );
+  }
+  return parsedBody;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1800,7 +1813,8 @@ async function handleWorkerFetch(
           }
           if (env.CONVERT_TEMP_R2.resumeMultipartUpload) {
             const mp = env.CONVERT_TEMP_R2.resumeMultipartUpload(safeKey, uploadId);
-            const partBody = (request.body as ReadableStream<Uint8Array> | null) ?? (await request.arrayBuffer());
+            // Buffer bounded 10 MiB part into Uint8Array so R2 never rejects unknown-length HTTP/2 streams
+            const partBody = new Uint8Array(await request.arrayBuffer());
             const uploadedPart = await mp.uploadPart(partNumber, partBody);
             return jsonResponse({ ok: true, partNumber: uploadedPart.partNumber, etag: uploadedPart.etag }, 200, origin);
           }
@@ -1810,7 +1824,7 @@ async function handleWorkerFetch(
           return jsonResponse({ ok: true, partNumber, etag: `etag-part-${partNumber}` }, 200, origin);
         }
 
-        const streamBody = (request.body as ReadableStream<Uint8Array> | null) ?? (await request.arrayBuffer());
+        const streamBody = new Uint8Array(await request.arrayBuffer());
         await env.CONVERT_TEMP_R2.put(safeKey, streamBody, {
           customMetadata: { jobId, expiresAt },
         });
@@ -4001,6 +4015,7 @@ async function handleWorkerFetch(
       let payload: {
         jobId?: string;
         status?: string;
+        r2OutputKey?: string;
         outputBytes?: number;
         durationMs?: number;
         notes?: string;
@@ -4013,12 +4028,14 @@ async function handleWorkerFetch(
       if (!payload.jobId || typeof payload.jobId !== 'string') {
         return jsonResponse({ error: 'Missing jobId in callback payload.' }, 400, origin);
       }
+      const safeCallbackOutputKey = payload.r2OutputKey ? sanitizeR2ObjectKey(payload.r2OutputKey) : null;
       await ensureD1Schema(env.CONVERT_DB);
       await env.CONVERT_DB.prepare(
-        'UPDATE conversion_jobs SET status = ?, output_bytes = ?, duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
+        'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = COALESCE(?, duration_ms), notes = ?, updated_at = ? WHERE id = ?'
       )
         .bind(
           payload.status === 'failed' ? 'failed' : 'completed',
+          safeCallbackOutputKey,
           typeof payload.outputBytes === 'number' ? payload.outputBytes : null,
           typeof payload.durationMs === 'number' ? payload.durationMs : null,
           typeof payload.notes === 'string' ? payload.notes.slice(0, 300) : 'Selesai oleh Media Worker FFmpeg',
@@ -4804,8 +4821,10 @@ export default {
         let leaseAcquired = false;
         let leasedPoolName: string | null = null;
         let leasedSlotIndex: number | null = null;
+        let leasedProvider: ContainerSlotProvider | null = null;
         let usedWarmSlot = false;
         let cfPoolFullOverflow = false;
+        let azurePoolFullOverflow = false;
 
         try {
           const poolAzureUrl = poolKey ? azurePools.urls[poolKey] : null;
@@ -4872,10 +4891,14 @@ export default {
               leaseAcquired = true;
               leasedPoolName = lease.poolName;
               leasedSlotIndex = lease.slotIndex;
+              leasedProvider = lease.provider;
               usedWarmSlot = lease.usedWarmSlot;
               if (lease.provider === 'azure' && preferredLeaseProvider === 'cloudflare' && poolAzureConfigured) {
                 // CF slots were full so the coordinator transparently leased a free Azure hybrid slot!
                 cfPoolFullOverflow = true;
+              } else if (lease.provider === 'cloudflare' && preferredLeaseProvider === 'azure') {
+                // Azure slots were full so the coordinator transparently leased a free Cloudflare slot!
+                azurePoolFullOverflow = true;
               }
             }
           }
@@ -4920,18 +4943,19 @@ export default {
               inputStreamUrl = signedUrls.inputStreamUrl;
               outputStreamUrl = signedUrls.outputStreamUrl;
 
+              const inlineCapBytes = Math.min(MAX_CONTAINER_INLINE_BASE64_BYTES, WORKER_SAFE_INLINE_BASE64_BYTES);
               const knownBytes = typeof job.inputBytes === 'number' && job.inputBytes > 0 ? job.inputBytes : 0;
-              if (knownBytes > 0 && knownBytes <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+              if (knownBytes > 0 && knownBytes <= inlineCapBytes) {
                 const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
-                if (obj && obj.size > 0 && obj.size <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                if (obj && obj.size > 0 && obj.size <= inlineCapBytes) {
                   base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
                 }
               } else if (knownBytes === 0) {
                 const headMeta = env.CONVERT_TEMP_R2.head ? await env.CONVERT_TEMP_R2.head(safeInputKey) : null;
                 const actualSize = headMeta?.size ?? 0;
-                if (actualSize > 0 && actualSize <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                if (actualSize > 0 && actualSize <= inlineCapBytes) {
                   const obj = await env.CONVERT_TEMP_R2.get(safeInputKey);
-                  if (obj && obj.size > 0 && obj.size <= MAX_CONTAINER_INLINE_BASE64_BYTES) {
+                  if (obj && obj.size > 0 && obj.size <= inlineCapBytes) {
                     base64Input = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
                   }
                 }
@@ -4951,6 +4975,9 @@ export default {
             if (cfPoolFullOverflow && azureConfigured) {
               activeMode = 'azure_primary_cf_fallback';
               decisionKind = 'overflow_to_azure';
+            } else if (azurePoolFullOverflow && cfConfigured) {
+              activeMode = 'cf_primary_azure_fallback';
+              decisionKind = 'smart_rotation';
             } else if (preDecision?.decisionKind === 'quota_guard_shift') {
               activeMode =
                 preDecision.primary === 'azure_worker'
@@ -5001,6 +5028,8 @@ export default {
                     label: `Azure FFmpeg Container (${mediaUrl.hostname})`,
                     r2OutputKey: persisted.r2OutputKey,
                     outputBytes: persisted.outputBytes,
+                    effectiveSlotIndex:
+                      leasedProvider === 'azure' && leasedSlotIndex ? leasedSlotIndex : 3,
                   };
                 }
 
@@ -5008,7 +5037,14 @@ export default {
                   throw new Error('Cloudflare MediaFfmpegContainer binding tidak tersedia.');
                 }
                 const mediaPoolName = resolveSafeCloudflarePoolName('media', leasedPoolName, leasedSlotIndex);
+                const cfSlotMatch = mediaPoolName.match(/-(\d+)$/);
+                const cfEffectiveSlot = cfSlotMatch ? Number(cfSlotMatch[1]) : 1;
                 const mediaStub = env.MEDIA_CONTAINER.get(env.MEDIA_CONTAINER.idFromName(mediaPoolName));
+                const cfTimeoutMs = resolveMediaContainerTimeoutMs({
+                  provider: 'cf_container',
+                  inputBytes: job.inputBytes,
+                  configuredTimeoutMs: timeoutMs,
+                });
                 const cfRes = await mediaStub.fetch(`http://container${mediaActionPath}`, {
                   method: 'POST',
                   headers: {
@@ -5023,7 +5059,7 @@ export default {
                     directStreamResponse: true,
                     syncResponse: true,
                   }),
-                  signal: AbortSignal.timeout(Math.max(timeoutMs, 180_000)),
+                  signal: AbortSignal.timeout(cfTimeoutMs),
                 });
                 if (!cfRes.ok) {
                   const errBody = (await cfRes.json().catch(() => ({}))) as { error?: string };
@@ -5041,9 +5077,10 @@ export default {
                 });
                 return {
                   status: 'completed' as const,
-                  label: `Cloudflare MediaFfmpegContainer (${mediaPoolName}${usedWarmSlot ? ' · Warm Reuse' : ''})`,
+                  label: `Cloudflare MediaFfmpegContainer (${mediaPoolName}${usedWarmSlot && leasedProvider === 'cloudflare' ? ' · Warm Reuse' : ''})`,
                   r2OutputKey: persisted.r2OutputKey,
                   outputBytes: persisted.outputBytes,
+                  effectiveSlotIndex: cfEffectiveSlot,
                 };
               },
             });
@@ -5068,14 +5105,15 @@ export default {
               ? ` · Auto-failover instan aktif (mode ${activeMode})`
               : ` · Smart Hybrid (${decisionKind})`;
             await env.CONVERT_DB.prepare(
-              'UPDATE conversion_jobs SET status = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
+              'UPDATE conversion_jobs SET status = ?, assigned_slot = ?, r2_output_key = COALESCE(?, r2_output_key), output_bytes = COALESCE(?, output_bytes), duration_ms = ?, notes = ?, updated_at = ? WHERE id = ?'
             )
               .bind(
                 outcome.result.status,
+                outcome.result.effectiveSlotIndex ?? leasedSlotIndex,
                 outcome.result.r2OutputKey,
                 outcome.result.outputBytes,
                 elapsedMs,
-                `Diproses oleh ${outcome.result.label}${failoverNote} · Tersimpan di R2 (auto-hapus ${Math.round(retentionSeconds / 3600)} jam)`,
+                `Diproses oleh ${outcome.result.label}${failoverNote} · Tersimpan di R2 (auto-hapus ${formatRetentionDurationLabel(retentionSeconds, 'id')})`,
                 new Date().toISOString(),
                 job.jobId
               )
@@ -5360,7 +5398,8 @@ export default {
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : 'Cloud container conversion failed';
           const attempts = typeof msg.attempts === 'number' ? msg.attempts : 1;
-          const shouldFail = attempts >= 2;
+          const nonRetryableMediaErr = isNonInfraMediaInputError(errMsg);
+          const shouldFail = nonRetryableMediaErr || attempts >= 2;
           try {
             await env.CONVERT_DB.prepare(
               'UPDATE conversion_jobs SET status = ?, assigned_slot = NULL, notes = ?, updated_at = ? WHERE id = ?'
@@ -5378,7 +5417,7 @@ export default {
           if (shouldFail) {
             msg.ack();
           } else {
-            msg.retry({ delaySeconds: 5 });
+            msg.retry({ delaySeconds: 10 });
           }
         } finally {
           if (poolKey && leaseAcquired) {
