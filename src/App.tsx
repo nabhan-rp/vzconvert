@@ -92,7 +92,9 @@ import {
 } from './utils/mediaSplitMergeEngine';
 import { validateInputFormatExtension } from './utils/remoteUrlIngestion';
 import {
+  createAsyncConcurrencyLimiter,
   isTrackableRemoteQueueItem,
+  MAX_CONCURRENT_CLOUD_UPLOADS,
   MAX_INLINE_BLOB_DOWNLOAD_BYTES,
   reconcileQueueItemWithServerJob,
   reconcileQueueItemWithTelemetry,
@@ -107,6 +109,14 @@ function getInitialTheme(): ThemeMode {
 
 function getInitialLang(): Language {
   if (typeof window === 'undefined') return 'id';
+  try {
+    const queryLang = new URLSearchParams(window.location.search).get('lang')?.toLowerCase();
+    if (queryLang === 'en' || queryLang === 'id') {
+      return queryLang;
+    }
+  } catch {
+    // ignore malformed search query
+  }
   return readVerifiedLocalStorage<Language>('vz_lang', ['id', 'en'], 'id');
 }
 
@@ -160,7 +170,7 @@ function syncClientSeoHead(pathname: string): void {
   setMetaContent(
     'meta[name="robots"]',
     isPrivateRoute
-      ? 'noindex, nofollow'
+      ? 'noindex, nofollow, noarchive'
       : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
   );
   setMetaContent('meta[name="description"]', seo.description);
@@ -180,7 +190,10 @@ function syncClientSeoHead(pathname: string): void {
 
   document
     .querySelectorAll<HTMLLinkElement>('link[rel="alternate"][hreflang]')
-    .forEach((linkEl) => linkEl.setAttribute('href', canonicalUrl));
+    .forEach((linkEl) => {
+      const langAttr = linkEl.getAttribute('hreflang');
+      linkEl.setAttribute('href', langAttr === 'en' ? `${canonicalUrl}?lang=en` : canonicalUrl);
+    });
 
   const jsonLdEl = document.getElementById('vz-jsonld');
   if (jsonLdEl) {
@@ -253,6 +266,8 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeUploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const inFlightConvertIdsRef = useRef<Set<string>>(new Set());
+  const cloudUploadLimiterRef = useRef(createAsyncConcurrencyLimiter(MAX_CONCURRENT_CLOUD_UPLOADS));
   const queueRef = useRef<ConversionQueueItem[]>(queue);
   const suppressAutoFetchRef = useRef(false);
 
@@ -269,6 +284,7 @@ export default function App() {
       }
     }
     activeUploadControllersRef.current.clear();
+    inFlightConvertIdsRef.current.clear();
 
     for (const item of queueRef.current) {
       if (item.result?.previewDataUrl?.startsWith('blob:')) {
@@ -374,7 +390,20 @@ export default function App() {
         headers: authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : undefined,
       });
       if (res.ok) {
-        const data = (await res.json()) as { jobs: ServerConversionJob[] };
+        const data = (await res.json()) as {
+          jobs: ServerConversionJob[];
+          authenticated?: boolean;
+        };
+        if (authUser.isAuthenticated && data.authenticated === false) {
+          if (authBearerToken) {
+            setAuthBearerToken(null);
+          }
+          setSessionNotice(
+            lang === 'id'
+              ? 'Sesi Akun VZ berakhir — berkas hasil konversi di sesi ini tetap dapat diunduh & dibagikan. Silakan Masuk kembali untuk menyinkronkan ke akun Anda.'
+              : 'Your VZ Account session expired — completed files in this session remain downloadable and shareable. Sign in again to sync them to your account.'
+          );
+        }
         const nextJobs = Array.isArray(data.jobs) ? data.jobs : [];
         setJobs(nextJobs);
         if (nextJobs.length > 0) {
@@ -400,7 +429,7 @@ export default function App() {
     } finally {
       setJobsLoading(false);
     }
-  }, [authBearerToken, authUser.isAuthenticated, authUser.sub]);
+  }, [authBearerToken, authUser.isAuthenticated, authUser.sub, lang]);
 
   const fetchQueueStatus = useCallback(
     async (explicitJobIds?: string[]) => {
@@ -1132,6 +1161,8 @@ export default function App() {
     setPreferredTargetExt(targetExt);
     setQueue((prev) =>
       prev.map((item) => {
+        if (item.status === 'converting') return item;
+        if (item.status === 'completed' && item.targetExt === targetExt) return item;
         const supported = getSupportedTargets(item.sourceExt);
         if (!supported.includes(targetExt)) return item;
         const sizeBytes = item.remoteProbedSizeBytes ?? item.file.size;
@@ -1278,8 +1309,11 @@ export default function App() {
 
   const handleConvertOne = useCallback(
     async (id: string) => {
-      const targetItem = queue.find((item) => item.id === id);
+      if (inFlightConvertIdsRef.current.has(id)) return;
+      const targetItem = queueRef.current.find((item) => item.id === id);
       if (!targetItem) return;
+      inFlightConvertIdsRef.current.add(id);
+      try {
 
       // OFFLINE MODE GATE: Strictly requires compatible browser + Installed PWA
       if (pwa.effectiveIsOffline) {
@@ -1679,10 +1713,10 @@ export default function App() {
               ? {
                   ...item,
                   status: 'converting',
-                  lifecyclePhase: 'uploading',
+                  lifecyclePhase: 'queued',
                   uploadedBytes: 0,
                   totalUploadBytes: targetItem.file.size,
-                  progress: 1,
+                  progress: 0,
                   error: undefined,
                   optionsDirty: false,
                   shareLink: undefined,
@@ -1692,39 +1726,59 @@ export default function App() {
         );
 
         try {
-          const uploadOutcome = await uploadCloudJobWithProgressAndMultipart({
-            file: targetItem.file,
-            sourceExt: targetItem.sourceExt,
-            targetExt: targetItem.targetExt,
-            ocrEnabled: Boolean(targetItem.options.ocrEnabled),
-            ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
-            options: targetItem.options,
-            authBearerToken,
-            reuseSourceJobId: targetItem.remoteJobId ?? null,
-            cachedSourceSha256: targetItem.sourceSha256 ?? null,
-            serverExpiresAt: targetItem.serverExpiresAt ?? null,
-            purgedFromServer: Boolean(targetItem.purgedFromServer),
-            signal: abortController.signal,
-            onProgress: ({ uploadedBytes, totalBytes, percent, speedBps, etaSeconds, uploadId }) => {
-              setQueue((prev) =>
-                prev.map((item) =>
-                  item.id === id
-                    ? {
-                        ...item,
-                        status: 'converting',
-                        lifecyclePhase: 'uploading',
-                        uploadedBytes,
-                        totalUploadBytes: totalBytes,
-                        uploadSpeedBps: speedBps ?? item.uploadSpeedBps,
-                        uploadEtaSeconds: etaSeconds !== undefined ? etaSeconds : item.uploadEtaSeconds,
-                        progress: Math.max(1, percent),
-                        uploadId: uploadId ?? item.uploadId,
-                      }
-                    : item
-                )
-              );
-            },
-          });
+          const releaseUploadSlot = await cloudUploadLimiterRef.current.acquire(abortController.signal);
+          let uploadOutcome: Awaited<ReturnType<typeof uploadCloudJobWithProgressAndMultipart>>;
+          try {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: 'converting',
+                      lifecyclePhase: 'uploading',
+                      uploadedBytes: 0,
+                      totalUploadBytes: targetItem.file.size,
+                      progress: 1,
+                    }
+                  : item
+              )
+            );
+            uploadOutcome = await uploadCloudJobWithProgressAndMultipart({
+              file: targetItem.file,
+              sourceExt: targetItem.sourceExt,
+              targetExt: targetItem.targetExt,
+              ocrEnabled: Boolean(targetItem.options.ocrEnabled),
+              ocrLanguage: targetItem.options.ocrLanguage || 'ind+eng',
+              options: targetItem.options,
+              authBearerToken,
+              reuseSourceJobId: targetItem.remoteJobId ?? null,
+              cachedSourceSha256: targetItem.sourceSha256 ?? null,
+              serverExpiresAt: targetItem.serverExpiresAt ?? null,
+              purgedFromServer: Boolean(targetItem.purgedFromServer),
+              signal: abortController.signal,
+              onProgress: ({ uploadedBytes, totalBytes, percent, speedBps, etaSeconds, uploadId }) => {
+                setQueue((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          status: 'converting',
+                          lifecyclePhase: 'uploading',
+                          uploadedBytes,
+                          totalUploadBytes: totalBytes,
+                          uploadSpeedBps: speedBps ?? item.uploadSpeedBps,
+                          uploadEtaSeconds: etaSeconds !== undefined ? etaSeconds : item.uploadEtaSeconds,
+                          progress: Math.max(1, percent),
+                          uploadId: uploadId ?? item.uploadId,
+                        }
+                      : item
+                  )
+                );
+              },
+            });
+          } finally {
+            releaseUploadSlot();
+          }
 
           uploadCompleted = true;
           const createdJob = uploadOutcome.job;
@@ -2086,13 +2140,16 @@ export default function App() {
           activeUploadControllersRef.current.delete(id);
         }
       }
+      } finally {
+        inFlightConvertIdsRef.current.delete(id);
+      }
     },
-    [queue, authBearerToken, fetchJobs, fetchQueueStatus, recordClientConversionJob, pwa, lang]
+    [authBearerToken, fetchJobs, fetchQueueStatus, recordClientConversionJob, pwa, lang]
   );
 
   const handleConvertAll = useCallback(async () => {
-    const pendingIds = queue
-      .filter((q) => q.status === 'ready' || q.status === 'error')
+    const pendingIds = queueRef.current
+      .filter((q) => (q.status === 'ready' || q.status === 'error') && !inFlightConvertIdsRef.current.has(q.id))
       .map((q) => q.id);
     if (pendingIds.length === 0) return;
 
@@ -2108,7 +2165,7 @@ export default function App() {
       }
     });
     await Promise.all(workers);
-  }, [queue, handleConvertOne]);
+  }, [handleConvertOne]);
 
   const handleDownloadAllZip = useCallback(
     async (nestedZip = false) => {
@@ -2698,6 +2755,7 @@ export default function App() {
         const res = canLinkExistingServerJob
           ? await fetch(`/api/v1/shares/from-job/${encodeURIComponent(targetItem.remoteJobId!)}`, {
               method: 'POST',
+              credentials: 'same-origin',
               headers: {
                 'X-Requested-With': 'XMLHttpRequest',
                 ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
@@ -2705,6 +2763,7 @@ export default function App() {
             })
           : await fetch('/api/v1/shares', {
               method: 'POST',
+              credentials: 'same-origin',
               headers: {
                 'Content-Type': targetItem.result!.outputMime || 'application/octet-stream',
                 'X-Requested-With': 'XMLHttpRequest',
@@ -2773,6 +2832,7 @@ export default function App() {
       try {
         const res = await fetch(`/api/v1/shares/from-job/${encodeURIComponent(jobId)}`, {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'X-Requested-With': 'XMLHttpRequest',
             ...(authBearerToken ? { Authorization: `Bearer ${authBearerToken}` } : {}),
@@ -2803,6 +2863,7 @@ export default function App() {
       try {
         const res = await fetch(`/api/v1/shares/${encodeURIComponent(share.token)}`, {
           method: 'DELETE',
+          credentials: 'same-origin',
           headers: {
             'X-Requested-With': 'XMLHttpRequest',
             ...(share.revokeToken ? { 'X-VZ-Revoke-Token': share.revokeToken } : {}),

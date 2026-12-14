@@ -10,8 +10,8 @@
 - **Temporary File Retention**: Maksimal 3 jam / 180 menit (10.800 detik) di Cloudflare R2 (`vz-convert-temp`) dengan cron penghapusan otomatis setiap 15 menit (`*/15 * * * *`). Zero permanent file storage.
 - **R2 Custom CDN Domain**: https://convert.vz.cdn.jajanserver.biz.id
 - **AI Crawler Manifests**:
-  - Ringkas / Concise: https://convert.vz.gay/llms.txt | https://convert.vz.gay/llvm.txt | https://convert.vz.gay/llvm
-  - Lengkap / Full: https://convert.vz.gay/llms-full.txt | https://convert.vz.gay/llms-full | https://convert.vz.gay/llvm-full.txt | https://convert.vz.gay/llvm-full
+  - Ringkas / Concise: https://convert.vz.gay/llms | https://convert.vz.gay/llms.txt | https://convert.vz.gay/llvm | https://convert.vz.gay/llvm.txt
+  - Lengkap / Full: https://convert.vz.gay/llms-full | https://convert.vz.gay/llms-full.txt | https://convert.vz.gay/llvm-full | https://convert.vz.gay/llvm-full.txt
   - Humans & Metadata: https://convert.vz.gay/humans.txt | https://convert.vz.gay/sitemap.xml | https://convert.vz.gay/robots.txt
 
 ## 1. Arsitektur Eksekusi 4-Tier Hybrid (Cloudflare Containers ↔ Azure Container Apps Scale-to-Zero)
@@ -44,20 +44,26 @@
 ## 3. Peta Rute Utama & Endpoint API / Primary Routes & API Endpoints
 
 - `/` — Workspace Konverter Multi-Ekstensi (286 Format), Split/Merge Media & Arsip (ZIP-in-ZIP)
+- `/formats` & `/formats/<kategori>` — Direktori HTML Lengkap 286 Format (Dokumen, Gambar & RAW, Video, Audio, Spreadsheet, Presentasi, E-book, Arsip, Vektor, CAD, Fon & Paket VZ)
 - `/pdf-studio` — PDF Studio Lengkap (Organize, Merge, Split, Compress, Sign, Annotate, Crop, Redact, Flatten, Forms + VZ Forms `forms.vz.gay`, Compare, Repair, PDF/A, Translate 2-Mode) & OCR 2-Mode (Ekstrak Teks + Searchable PDF & PIN Anti-Copy)
+- `/media-studio` — Media Studio Lite (Kanvas visual crop/putar/ubah ukuran foto & vektor SVG tajam, trim video, dan gelombang audio interaktif di browser; edisi penuh sedang dikembangkan di `studio.vz.gay`)
 - `/vz-package` — Inspektor & Konverter Paket Native `.vz*` (VZ Open Package v2.0.0) & `.vzbk`
 - `/jobs` — Riwayat & Antrean Job Konversi (Per-User Scoping)
 - `/api-docs` (`/ecosystem`) — Dokumentasi REST API v1, Sandbox & Integrasi Ekosistem (`ConverterRPC`)
 - `/changelog` — Riwayat Rilis Versi Pengembangan SemVer (`v0.1.0-dev` s.d. `v0.8.0-dev`)
 - `/legal` — Kebijakan Privasi (UU PDP), Syarat Layanan, Sub-Prosesor & Pelaporan Abuse/DMCA
 - `/<asal>-ke-<tujuan>` (mis. `/docx-ke-pdf`, `/idml-ke-pdf`, `/cdt-ke-svg`, `/dwg-ke-svg`, `/rar-ke-zip`, `/zst-ke-zip`, `/vzdoc-ke-pdf`) — Rute SEO Dinamis Pasangan Format
-- `/api/og` & `/api/icon` — Generator Kartu Sosial OpenGraph Dinamis (1200×630) & Ikon Monogram VZ Convert
+- `/api/og` & `/api/icon` — Generator Kartu Sosial OpenGraph Dinamis (1200×630 PNG) & Ikon Monogram VZ Convert
 - `/api/v1/capabilities`, `/api/v1/convert/jobs`, `/api/v1/convert/batch-merge`, `/api/v1/translate`, `/api/v1/shares`, `/api/auth/session`, `/api/auth/logout`
 
 ## 4. Keterkaitan Ekosistem vz.gay / vz.gay Ecosystem Integration
 
 - **vz.gay** (https://vz.gay): Portal Utama / Main Portal
+- **myaccount.vz.gay** (https://myaccount.vz.gay): Profil Akun VZ / VZ Account Profile
+- **shares.vz.gay** (https://shares.vz.gay): VZ Shares (Multi-Mirror) / VZ Shares (Multi-Mirror)
+- **studio.vz.gay** (https://studio.vz.gay): VZ Studio (Dalam Pengembangan) / VZ Studio (In Development)
 - **desk.vz.gay** (https://desk.vz.gay): VZ Desk (17 Aplikasi) / VZ Desk (17 Apps)
+- **forms.vz.gay** (https://forms.vz.gay): VZ Forms / VZ Forms
 - **builder.vz.gay** (https://builder.vz.gay): VZ Builder (3-in-1) / VZ Builder (3-in-1)
 - **fit.vz.gay** (https://fit.vz.gay): VZ Fit & Health / VZ Fit & Health
 - **data.vz.gay** (https://data.vz.gay): VZ Data (Drive) / VZ Data (Drive)

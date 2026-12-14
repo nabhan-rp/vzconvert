@@ -79,6 +79,7 @@ import {
 import { convertTabularData } from './src/utils/tabularEngine';
 import { markdownToStandaloneHtml, markdownToPlainText } from './src/utils/documentEngine';
 import { resolveQuotaPolicy, validateFileAgainstQuota } from './src/utils/quotaConfig';
+import { redactServerJobForGuest } from './src/utils/cloudJobSync';
 import {
   buildShareR2ObjectKey,
   buildShareUrls,
@@ -283,13 +284,7 @@ function getDevActiveSharedInputKeys(excludeJobIds: ReadonlyArray<string>, nowMs
 }
 
 function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
-  return {
-    ...job,
-    actorEmail: null,
-    r2InputKey: null,
-    r2OutputKey: null,
-    sourceSha256: null,
-  };
+  return redactServerJobForGuest(job);
 }
 
 function resolveServerAuthOptions(): AuthVerifyOptions {
@@ -399,12 +394,7 @@ function backfillLegacyAuth0JobsDev(session: AuthSessionUser): number {
 }
 
 function redactGuestJobDual(job: ServerConversionJob): ServerConversionJob {
-  return {
-    ...redactGuestJob(job),
-    actorSub: null,
-    actorLegacySub: null,
-    guestSessionId: null,
-  };
+  return redactServerJobForGuest(job);
 }
 
 function canActorAccessJob(
@@ -630,7 +620,7 @@ function injectDynamicSeoIntoHtml(html: string, pathname: string): string {
   const canonicalUrl = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
   const isPrivateNoIndex = cleanPath.startsWith('/s/') || cleanPath === '/jobs';
   const robotsSafe = isPrivateNoIndex
-    ? 'noindex, nofollow'
+    ? 'noindex, nofollow, noarchive'
     : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1';
   const routeJsonLd = isPrivateNoIndex ? '' : buildRouteJsonLd(cleanPath);
   const edgeSsrHtml = isPrivateNoIndex ? '' : buildEdgeSemanticSsrHtml(cleanPath);
@@ -694,16 +684,18 @@ function injectDynamicSeoIntoHtml(html: string, pathname: string): string {
       `<link rel="canonical" href="${canonicalUrl}" />`
     )
     .replace(
-      /(<link\s+rel="alternate"\s+hreflang="(?:id|en|x-default)"\s+href=")[^"]*(")/gi,
+      /(<link\s+rel="alternate"\s+hreflang="(?:id|x-default)"\s+href=")[^"]*(")/gi,
       `$1${canonicalUrl}$2`
+    )
+    .replace(
+      /(<link\s+rel="alternate"\s+hreflang="en"\s+href=")[^"]*(")/gi,
+      `$1${canonicalUrl}?lang=en$2`
     );
 
-  if (routeJsonLd) {
-    updated = updated.replace(
-      /<script(?:\s+id="vz-jsonld")?\s+type="application\/ld\+json">[\s\S]*?<\/script>/i,
-      `<script id="vz-jsonld" type="application/ld+json">${routeJsonLd}</script>`
-    );
-  }
+  updated = updated.replace(
+    /<script(?:\s+id="vz-jsonld")?\s+type="application\/ld\+json">[\s\S]*?<\/script>/i,
+    `<script id="vz-jsonld" type="application/ld+json">${routeJsonLd}</script>`
+  );
   if (edgeSsrHtml) {
     updated = updated.replace(
       /<div\s+id="root"><\/div>/i,
@@ -830,6 +822,10 @@ async function startServer() {
       return;
     }
 
+    if (req.path.startsWith('/api/') || req.path.startsWith('/internal/')) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    }
+
     if (req.path.startsWith('/api/')) {
       const csrfCheck = verifyMutationCsrfGuard({
         method: req.method,
@@ -853,6 +849,7 @@ async function startServer() {
     const svg = renderAdaptiveMonogramSvg(size);
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     res.send(svg);
   });
 
@@ -863,7 +860,8 @@ async function startServer() {
     const view = typeof req.query.view === 'string' ? req.query.view : null;
     const category = typeof req.query.category === 'string' ? req.query.category : null;
     const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : '';
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     if (format === 'svg') {
       const svg = renderDynamicOgCardSvg({ pathname, from, to, view, category });
       res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
@@ -875,8 +873,8 @@ async function startServer() {
     res.send(Buffer.from(pngBytes));
   });
 
-  // ── AI Crawler & SEO Manifests (llms.txt, llms-full, llvm, llvm-full) ──
-  app.get(['/llms.txt', '/llvm.txt', '/llvm'], (_req, res) => {
+  // ── AI Crawler & SEO Manifests (llms, llms.txt, llms-full, llvm, llvm-full) ──
+  app.get(['/llms', '/llms.txt', '/llvm.txt', '/llvm'], (_req, res) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(buildLlmsSummaryText());
@@ -1335,6 +1333,7 @@ async function startServer() {
     res.json({
       jobs: filtered.slice(0, 100),
       total: filtered.length,
+      authenticated: Boolean(actor.authorized || session.isAuthenticated),
     });
   });
 
@@ -2832,14 +2831,17 @@ async function startServer() {
 
     app.use('*', async (req, res, next) => {
       try {
-        const cleanPath = req.originalUrl.split('?')[0];
+        const cleanPath = (req.originalUrl.split('?')[0] || '/').replace(/\/+$/, '') || '/';
         const shareMeta = resolveShareRouteStatus(cleanPath);
+        const isPrivateNoIndex = Boolean(shareMeta.titleOverride) || cleanPath === '/jobs' || cleanPath.startsWith('/s/');
         const templatePath = path.resolve(process.cwd(), 'index.html');
         let html = fs.readFileSync(templatePath, 'utf-8');
         html = injectDynamicSeoIntoHtml(html, cleanPath);
         if (shareMeta.titleOverride) {
           html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(shareMeta.titleOverride)}</title>`);
-          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        }
+        if (isPrivateNoIndex) {
+          res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
           res.setHeader('Cache-Control', 'no-store');
         }
         html = await vite.transformIndexHtml(req.originalUrl, html);
@@ -2853,13 +2855,16 @@ async function startServer() {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir, { index: false }));
     app.use('*', (req, res) => {
-      const cleanPath = req.originalUrl.split('?')[0];
+      const cleanPath = (req.originalUrl.split('?')[0] || '/').replace(/\/+$/, '') || '/';
       const shareMeta = resolveShareRouteStatus(cleanPath);
+      const isPrivateNoIndex = Boolean(shareMeta.titleOverride) || cleanPath === '/jobs' || cleanPath.startsWith('/s/');
       const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8');
       let finalHtml = injectDynamicSeoIntoHtml(indexHtml, cleanPath);
       if (shareMeta.titleOverride) {
         finalHtml = finalHtml.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(shareMeta.titleOverride)}</title>`);
-        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
+      if (isPrivateNoIndex) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
         res.setHeader('Cache-Control', 'no-store');
       }
       res.status(shareMeta.status).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(finalHtml);

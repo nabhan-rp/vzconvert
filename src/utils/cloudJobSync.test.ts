@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createAsyncConcurrencyLimiter,
   createSignedJobDownloadTicket,
   isTrackableRemoteQueueItem,
+  MAX_CONCURRENT_CLOUD_UPLOADS,
   mergeQueueStatusWithD1Jobs,
   reconcileQueueItemWithServerJob,
   reconcileQueueItemWithTelemetry,
+  redactServerJobForGuest,
   resolveCloudJobPollBudgetMs,
+  resolveServerJobFileAvailability,
   verifySignedJobDownloadTicket,
 } from './cloudJobSync';
 import { resolveMediaContainerTimeoutMs } from './ffmpegMediaPipeline';
@@ -323,3 +327,100 @@ test('signed job download ticket validates scoped jobId and expiration strictly'
     false
   );
 });
+
+test('redactServerJobForGuest strips sensitive keys while keeping Download and Share active for live server outputs', () => {
+  const rawJob = makeServerJob({
+    actorSub: 'sub_secret',
+    actorEmail: 'member@vz.gay',
+    guestSessionId: 'gs_123456',
+    r2InputKey: 'temp/inputs/vzc_526cf1e9fd/in.mp4',
+    r2OutputKey: 'temp/vzc_526cf1e9fd/out.webm',
+    sourceSha256: 'deadbeef'.repeat(8),
+    expiresAt: '2026-12-13T14:46:34.853Z',
+  });
+
+  const redacted = redactServerJobForGuest(rawJob);
+  assert.equal(redacted.actorSub, null);
+  assert.equal(redacted.actorLegacySub, null);
+  assert.equal(redacted.actorEmail, null);
+  assert.equal(redacted.guestSessionId, null);
+  assert.equal(redacted.r2InputKey, null);
+  assert.equal(redacted.r2OutputKey, null);
+  assert.equal(redacted.sourceSha256, null);
+  assert.equal(redacted.hasInputFile, true);
+  assert.equal(redacted.hasOutputFile, true);
+
+  const liveNow = Date.parse('2026-12-13T12:00:00.000Z');
+  const availability = resolveServerJobFileAvailability(redacted, liveNow);
+  assert.equal(availability.isLocalOnly, false);
+  assert.equal(availability.expired, false);
+  assert.equal(availability.hasActiveServerFile, true);
+  assert.equal(availability.isPurgedFromServer, false);
+
+  const expiredNow = Date.parse('2026-12-13T15:00:00.000Z');
+  const expiredAvail = resolveServerJobFileAvailability(redacted, expiredNow);
+  assert.equal(expiredAvail.expired, true);
+  assert.equal(expiredAvail.hasActiveServerFile, false);
+  assert.equal(expiredAvail.isPurgedFromServer, true);
+
+  const purgedJob = redactServerJobForGuest(
+    makeServerJob({ r2InputKey: null, r2OutputKey: null, status: 'completed' })
+  );
+  const purgedAvail = resolveServerJobFileAvailability(purgedJob, liveNow);
+  assert.equal(purgedAvail.hasOutputFile, false);
+  assert.equal(purgedAvail.hasActiveServerFile, false);
+  assert.equal(purgedAvail.isPurgedFromServer, true);
+
+  const localJob = redactServerJobForGuest(
+    makeServerJob({
+      executionTier: 'browser_edge',
+      r2InputKey: null,
+      r2OutputKey: null,
+      status: 'completed',
+    })
+  );
+  const localAvail = resolveServerJobFileAvailability(localJob, liveNow);
+  assert.equal(localAvail.isLocalOnly, true);
+  assert.equal(localAvail.hasActiveServerFile, false);
+  assert.equal(localAvail.isPurgedFromServer, false);
+});
+
+test('createAsyncConcurrencyLimiter caps simultaneous cloud uploads and handles AbortSignal without leaking permits', async () => {
+  assert.equal(MAX_CONCURRENT_CLOUD_UPLOADS, 2);
+  const limiter = createAsyncConcurrencyLimiter(MAX_CONCURRENT_CLOUD_UPLOADS);
+  let active = 0;
+  let peakActive = 0;
+  const completed: number[] = [];
+
+  const runTask = async (id: number, signal?: AbortSignal) => {
+    const release = await limiter.acquire(signal);
+    active += 1;
+    peakActive = Math.max(peakActive, active);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 12));
+      completed.push(id);
+    } finally {
+      active -= 1;
+      release();
+    }
+  };
+
+  const abortCtrl = new AbortController();
+  const tasks = [
+    runTask(1),
+    runTask(2),
+    runTask(3, abortCtrl.signal).catch((err) => err),
+    runTask(4),
+    runTask(5),
+  ];
+
+  // Cancel queued task #3 before it acquires a permit
+  abortCtrl.abort();
+
+  const results = await Promise.all(tasks);
+  assert.equal(peakActive, 2);
+  assert.ok(results[2] instanceof Error && results[2].name === 'AbortError');
+  assert.deepEqual(completed.sort(), [1, 2, 4, 5]);
+  assert.deepEqual(limiter.getStats(), { active: 0, queued: 0 });
+});
+

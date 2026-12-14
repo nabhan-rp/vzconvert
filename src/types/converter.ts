@@ -379,6 +379,8 @@ export interface ServerConversionJob {
   ocrLanguage?: OcrLanguageCode | null;
   r2InputKey: string | null;
   r2OutputKey: string | null;
+  hasInputFile?: boolean;
+  hasOutputFile?: boolean;
   sourceSha256?: string | null;
   reusedR2Source?: boolean;
   durationMs: number | null;

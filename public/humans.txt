@@ -5,6 +5,7 @@ Operator: PT Galeri Langkah Bahagia Yuwana ("galbay")
 Jurisdiction: Republic of Indonesia (Republik Indonesia)
 Ecosystem Portal: https://vz.gay
 SSO Identity Provider: https://accounts.vz.gay
+Sister Services: https://shares.vz.gay (VZ Shares), https://studio.vz.gay (VZ Studio), https://desk.vz.gay (VZ Desk), https://forms.vz.gay (VZ Forms)
 Abuse & Security Contact: abuse@imy.li
 Legal Contact: legal@vz.gay
 Privacy / DPO Contact: privacy@vz.gay
@@ -19,4 +20,4 @@ Containers (4 Tiers Hybrid, Cloudflare Containers <-> Azure Container Apps Scale
   - Tier 3: MediaFfmpegContainer (FFmpeg + FFprobe + SoX + FluidSynth + /split + /merge + 50:50 Hybrid Azure Failover)
   - Tier 4: SpecializedNicheContainer (Calibre + Inkscape + LibreOffice Draw + GNU LibreDWG + Python ezdxf + Adobe/Corel Suites)
 Total Formats: 286 across 12 categories
-AI Crawler Indexes: /llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full
+AI Crawler Indexes: /llms, /llms.txt, /llms-full, /llms-full.txt, /llvm, /llvm.txt, /llvm-full, /llvm-full.txt

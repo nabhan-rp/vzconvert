@@ -80,6 +80,7 @@ import {
   createSignedJobDownloadTicket,
   DEFAULT_JOB_DOWNLOAD_TICKET_TTL_SECONDS,
   mergeQueueStatusWithD1Jobs,
+  redactServerJobForGuest,
   verifySignedJobDownloadTicket,
 } from '../src/utils/cloudJobSync';
 import type { AuthSessionUser } from '../src/types/converter';
@@ -919,6 +920,7 @@ function jsonResponse(
 ): Response {
   const headers = buildSecurityHeaders(origin, true);
   headers.set('Content-Type', 'application/json; charset=utf-8');
+  headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
       if (Array.isArray(v)) {
@@ -1179,6 +1181,8 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
     ocrLanguage: row.ocr_language ? (String(row.ocr_language) as OcrLanguageCode) : null,
     r2InputKey: row.r2_input_key ? String(row.r2_input_key) : null,
     r2OutputKey: row.r2_output_key ? String(row.r2_output_key) : null,
+    hasInputFile: Boolean(row.r2_input_key),
+    hasOutputFile: Boolean(row.r2_output_key),
     sourceSha256: row.source_sha256 ? normalizeSha256Hex(row.source_sha256) : null,
     durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
     notes: row.notes ? String(row.notes) : null,
@@ -1191,16 +1195,7 @@ function mapDbRowToJob(row: Record<string, unknown>): ServerConversionJob {
 }
 
 function redactGuestJob(job: ServerConversionJob): ServerConversionJob {
-  return {
-    ...job,
-    actorSub: null,
-    actorLegacySub: null,
-    actorEmail: null,
-    guestSessionId: null,
-    r2InputKey: null,
-    r2OutputKey: null,
-    sourceSha256: null,
-  };
+  return redactServerJobForGuest(job);
 }
 
 function canActorAccessJob(
@@ -1933,6 +1928,7 @@ async function handleWorkerFetch(
       const headers = buildSecurityHeaders(origin, true);
       headers.set('Content-Type', 'image/svg+xml; charset=utf-8');
       headers.set('Cache-Control', 'public, max-age=86400');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
       return new Response(renderAdaptiveMonogramSvg(size), { status: 200, headers });
     }
 
@@ -1944,7 +1940,8 @@ async function handleWorkerFetch(
       const category = url.searchParams.get('category');
       const format = (url.searchParams.get('format') || '').toLowerCase();
       const headers = buildSecurityHeaders(origin, true);
-      headers.set('Cache-Control', 'public, max-age=86400, s-maxage=86400');
+      headers.set('Cache-Control', 'public, max-age=86400, s-maxage=604800');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
       if (format === 'svg') {
         headers.set('Content-Type', 'image/svg+xml; charset=utf-8');
         return new Response(renderDynamicOgCardSvg({ pathname, from, to, view, category }), {
@@ -1957,7 +1954,12 @@ async function handleWorkerFetch(
       return new Response(new Uint8Array(pngBytes), { status: 200, headers });
     }
 
-    if (url.pathname === '/llms.txt' || url.pathname === '/llvm.txt' || url.pathname === '/llvm') {
+    if (
+      url.pathname === '/llms' ||
+      url.pathname === '/llms.txt' ||
+      url.pathname === '/llvm.txt' ||
+      url.pathname === '/llvm'
+    ) {
       const headers = buildSecurityHeaders(origin, true);
       headers.set('Content-Type', 'text/plain; charset=utf-8');
       headers.set('Cache-Control', 'public, max-age=3600');
@@ -2558,9 +2560,18 @@ async function handleWorkerFetch(
             j.id.toLowerCase().includes(queryText)
         );
       }
-      return jsonResponse({ jobs, total: jobs.length }, 200, origin, {
-        'Cache-Control': 'private, no-store',
-      });
+      return jsonResponse(
+        {
+          jobs,
+          total: jobs.length,
+          authenticated: Boolean(adminCheck.authorized || session.isAuthenticated),
+        },
+        200,
+        origin,
+        {
+          'Cache-Control': 'private, no-store',
+        }
+      );
     }
 
     // ── Mint Short-Lived Signed Streaming Download Ticket for Native Browser Downloads ──
@@ -4747,9 +4758,11 @@ async function handleWorkerFetch(
     let finalResponse = assetResponse;
     let rewroteHtml = false;
 
+    const cleanAssetPath = url.pathname.replace(/\/+$/, '') || '/';
+    const isPrivateNoIndexRoute = Boolean(sharePathToken) || cleanAssetPath === '/jobs' || cleanAssetPath.startsWith('/s/');
     if (contentType.toLowerCase().includes('text/html')) {
-      const cleanPath = url.pathname.replace(/\/+$/, '') || '/';
-      const isPrivateNoIndex = Boolean(sharePathToken) || cleanPath === '/jobs';
+      const cleanPath = cleanAssetPath;
+      const isPrivateNoIndex = isPrivateNoIndexRoute;
       const effectiveTitle = sharePageTitle || seo.title;
       const effectiveDesc = sharePathToken
         ? sharePathStatus === 404
@@ -4759,7 +4772,7 @@ async function handleWorkerFetch(
       const effectiveCanonical = `https://convert.vz.gay${seo.canonicalPath === '/' ? '/' : seo.canonicalPath}`;
       const effectiveOgImg = seo.ogImageUrl;
       const effectiveRobots = isPrivateNoIndex
-        ? 'noindex, nofollow'
+        ? 'noindex, nofollow, noarchive'
         : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1';
       const routeJsonLd = isPrivateNoIndex ? '' : buildRouteJsonLd(cleanPath);
       const edgeSsrHtml = isPrivateNoIndex ? '' : buildEdgeSemanticSsrHtml(cleanPath);
@@ -4773,6 +4786,7 @@ async function handleWorkerFetch(
               (el: {
                 setInnerContent(s: string, opts?: { html?: boolean }): void;
                 setAttribute(k: string, v: string): void;
+                getAttribute?(k: string): string | null;
               }) => void
             >
           ): unknown;
@@ -4858,16 +4872,15 @@ async function handleWorkerFetch(
         });
         rewriter.on('link[rel="alternate"][hreflang]', {
           element(el) {
-            el.setAttribute('href', effectiveCanonical);
+            const langAttr = typeof el.getAttribute === 'function' ? el.getAttribute('hreflang') : null;
+            el.setAttribute('href', langAttr === 'en' ? `${effectiveCanonical}?lang=en` : effectiveCanonical);
           },
         });
-        if (routeJsonLd) {
-          rewriter.on('script[type="application/ld+json"]', {
-            element(el) {
-              el.setInnerContent(routeJsonLd);
-            },
-          });
-        }
+        rewriter.on('script[type="application/ld+json"]', {
+          element(el) {
+            el.setInnerContent(routeJsonLd);
+          },
+        });
         if (edgeSsrHtml) {
           rewriter.on('#root', {
             element(el) {
@@ -4897,8 +4910,8 @@ async function handleWorkerFetch(
     ) {
       securedHeaders.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
-    if (sharePathToken) {
-      securedHeaders.set('X-Robots-Tag', 'noindex, nofollow');
+    if (isPrivateNoIndexRoute) {
+      securedHeaders.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
       securedHeaders.set('Cache-Control', 'no-store');
     }
     return new Response(request.method === 'HEAD' ? null : finalResponse.body, {

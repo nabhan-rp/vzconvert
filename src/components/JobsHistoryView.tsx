@@ -17,10 +17,8 @@ import { COPY } from '../data/i18n';
 import type { Language, QueueStatusResponse, ServerConversionJob } from '../types/converter';
 import { formatBytes } from '../utils/browserMediaEngine';
 import { formatEtaLabel } from '../utils/containerPoolScheduler';
-import {
-  computeShareRetentionState,
-  isShareExpired,
-} from '../utils/shareLinkConfig';
+import { computeShareRetentionState } from '../utils/shareLinkConfig';
+import { resolveServerJobFileAvailability } from '../utils/cloudJobSync';
 import { inferJobRetentionPolicy } from '../utils/retentionPolicy';
 import { CloudPoolCapacityPanel } from './CloudPoolCapacityPanel';
 
@@ -280,12 +278,14 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1218] text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                <th className="py-3 px-3">{lang === 'id' ? 'Berkas & Job ID' : 'File & Job ID'}</th>
-                <th className="py-3 px-3">{lang === 'id' ? 'Konversi' : 'Conversion'}</th>
-                <th className="py-3 px-3">{lang === 'id' ? 'Retensi' : 'Retention'}</th>
-                <th className="py-3 px-3 text-right">{lang === 'id' ? 'Ukuran' : 'Size'}</th>
-                <th className="py-3 px-3">Status</th>
-                <th className="py-3 px-3 text-right">{lang === 'id' ? 'Aksi' : 'Actions'}</th>
+                <th className="py-3 px-2.5">{lang === 'id' ? 'Berkas & Job ID' : 'File & Job ID'}</th>
+                <th className="py-3 px-2.5">{lang === 'id' ? 'Konversi' : 'Conversion'}</th>
+                <th className="py-3 px-2.5">{lang === 'id' ? 'Retensi' : 'Retention'}</th>
+                <th className="py-3 px-2.5 text-right">{lang === 'id' ? 'Ukuran' : 'Size'}</th>
+                <th className="py-3 px-2.5">Status</th>
+                <th className="py-3 px-2.5 text-right sticky right-0 z-10 bg-slate-50 dark:bg-[#0F1218] shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.28)]">
+                  {lang === 'id' ? 'Aksi' : 'Actions'}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-[#232732]">
@@ -312,9 +312,8 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
               ) : (
                 filtered.map((job) => {
                   const retention = inferJobRetentionPolicy(job);
-                  const isLocalOnly = job.executionTier === 'browser_edge' && !job.r2OutputKey && !job.r2InputKey;
-                  const expired = job.expiresAt ? isShareExpired(job.expiresAt, nowMs) : false;
-                  const hasActiveServerFile = !isLocalOnly && !expired && Boolean(job.r2OutputKey);
+                  const { isLocalOnly, hasActiveServerFile, isPurgedFromServer } =
+                    resolveServerJobFileAvailability(job, nowMs);
                   const retentionState = job.expiresAt
                     ? computeShareRetentionState({
                         expiresAt: job.expiresAt,
@@ -330,9 +329,9 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                   const isPurging = purgingId === job.id;
 
                   return (
-                    <tr key={job.id} className="hover:bg-slate-50/70 dark:hover:bg-[#171B23] transition-colors">
-                      <td className="py-3 px-3 max-w-[230px]">
-                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                    <tr key={job.id} className="group hover:bg-slate-50/70 dark:hover:bg-[#171B23] transition-colors">
+                      <td className="py-3 px-2.5 max-w-[195px] xl:max-w-[235px]">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate" title={job.inputFileName}>
                           {job.inputFileName}
                         </div>
                         <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -344,16 +343,19 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-3 px-3 font-mono uppercase whitespace-nowrap text-slate-800 dark:text-slate-200 font-semibold">
+                      <td className="py-3 px-2.5 font-mono uppercase whitespace-nowrap text-slate-800 dark:text-slate-200 font-semibold">
                         <div>
                           .{job.sourceFormat} → .{job.targetFormat}
                         </div>
-                        <div className="text-[10px] font-sans font-normal normal-case text-slate-500 dark:text-slate-400 mt-0.5">
+                        <div
+                          className="text-[10px] font-sans font-normal normal-case text-slate-500 dark:text-slate-400 mt-0.5 max-w-[150px] truncate"
+                          title={t.tiers[job.executionTier]}
+                        >
                           {t.tiers[job.executionTier]}
                           {job.ocrEnabled ? ` · OCR (${job.ocrLanguage || 'ind+eng'})` : ''}
                         </div>
                       </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
+                      <td className="py-3 px-2.5 whitespace-nowrap">
                         {isLocalOnly ? (
                           <div className="space-y-0.5">
                             <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
@@ -363,7 +365,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                               {lang === 'id' ? 'Lokal browser' : 'Browser local'}
                             </div>
                           </div>
-                        ) : expired || (!job.r2OutputKey && !job.r2InputKey && job.status === 'completed') ? (
+                        ) : isPurgedFromServer ? (
                           <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
                             {lang === 'id' ? 'Terhapus dari server' : 'Purged from server'}
                           </span>
@@ -403,7 +405,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                           </div>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
+                      <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
                         <div>
                           {formatBytes(job.inputBytes)} → {job.outputBytes !== null ? formatBytes(job.outputBytes) : '—'}
                         </div>
@@ -411,7 +413,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                           {job.durationMs !== null ? `${job.durationMs} ms` : 'async'}
                         </div>
                       </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
+                      <td className="py-3 px-2.5 whitespace-nowrap">
                         {(() => {
                           const live = queueStatus?.jobs[job.id];
                           const isPriority =
@@ -455,7 +457,7 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                           );
                         })()}
                       </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <td className="py-3 px-2.5 text-right whitespace-nowrap sticky right-0 z-10 bg-white dark:bg-[#13161C] group-hover:bg-slate-50 dark:group-hover:bg-[#171B23] shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.28)] transition-colors">
                         <div className="inline-flex items-center justify-end gap-1.5">
                           {job.status === 'completed' && hasActiveServerFile && onDownloadJob ? (
                             <button
@@ -515,14 +517,14 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                                 disabled={isPurging}
                                 onClick={() => handleConfirmPurgeNow(job)}
                                 data-testid={`confirm-purge-job-${job.id}`}
-                                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                                className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60"
                               >
                                 {isPurging ? (
                                   <Loader2 className="w-3 h-3 animate-spin" />
                                 ) : (
                                   <Trash2 className="w-3 h-3" />
                                 )}
-                                <span>{lang === 'id' ? 'Ya, Hapus Permanen' : 'Confirm Delete'}</span>
+                                <span>{lang === 'id' ? 'Ya, Hapus' : 'Confirm'}</span>
                               </button>
                               <button
                                 type="button"
@@ -548,14 +550,14 @@ export const JobsHistoryView: React.FC<JobsHistoryViewProps> = ({
                                   ? 'Hapus permanen berkas dari server & cabut tautan berbagi sekarang juga'
                                   : 'Permanently delete file from server & revoke share links immediately'
                               }
-                              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60"
+                              className="inline-flex items-center gap-1 h-7 px-2 rounded-md border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60"
                             >
                               {isPurging ? (
                                 <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                               ) : (
                                 <Trash2 className="w-3 h-3 shrink-0" />
                               )}
-                              <span>{lang === 'id' ? 'Hapus Permanen' : 'Delete Now'}</span>
+                              <span>{lang === 'id' ? 'Hapus' : 'Delete'}</span>
                             </button>
                           )}
                         </div>

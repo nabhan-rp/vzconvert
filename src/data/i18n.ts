@@ -5,7 +5,10 @@ export const APP_VERSION = 'v0.8.0-dev';
 export const ECOSYSTEM_LINKS = [
   { label: 'vz.gay', desc: { id: 'Portal Utama', en: 'Main Portal' }, url: 'https://vz.gay' },
   { label: 'myaccount.vz.gay', desc: { id: 'Profil Akun VZ', en: 'VZ Account Profile' }, url: 'https://myaccount.vz.gay' },
+  { label: 'shares.vz.gay', desc: { id: 'VZ Shares (Multi-Mirror)', en: 'VZ Shares (Multi-Mirror)' }, url: 'https://shares.vz.gay' },
+  { label: 'studio.vz.gay', desc: { id: 'VZ Studio (Dalam Pengembangan)', en: 'VZ Studio (In Development)' }, url: 'https://studio.vz.gay' },
   { label: 'desk.vz.gay', desc: { id: 'VZ Desk (17 Aplikasi)', en: 'VZ Desk (17 Apps)' }, url: 'https://desk.vz.gay' },
+  { label: 'forms.vz.gay', desc: { id: 'VZ Forms', en: 'VZ Forms' }, url: 'https://forms.vz.gay' },
   { label: 'builder.vz.gay', desc: { id: 'VZ Builder (3-in-1)', en: 'VZ Builder (3-in-1)' }, url: 'https://builder.vz.gay' },
   { label: 'fit.vz.gay', desc: { id: 'VZ Fit & Health', en: 'VZ Fit & Health' }, url: 'https://fit.vz.gay' },
   { label: 'data.vz.gay', desc: { id: 'VZ Data (Drive)', en: 'VZ Data (Drive)' }, url: 'https://data.vz.gay' },

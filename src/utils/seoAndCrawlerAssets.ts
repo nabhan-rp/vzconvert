@@ -283,8 +283,8 @@ export function buildLlmsSummaryText(): string {
 - **Temporary File Retention**: Maksimal 3 jam / 180 menit (10.800 detik) di Cloudflare R2 (\`vz-convert-temp\`) dengan cron penghapusan otomatis setiap 15 menit (\`*/15 * * * *\`). Zero permanent file storage.
 - **R2 Custom CDN Domain**: https://convert.vz.cdn.jajanserver.biz.id
 - **AI Crawler Manifests**:
-  - Ringkas / Concise: https://convert.vz.gay/llms.txt | https://convert.vz.gay/llvm.txt | https://convert.vz.gay/llvm
-  - Lengkap / Full: https://convert.vz.gay/llms-full.txt | https://convert.vz.gay/llms-full | https://convert.vz.gay/llvm-full.txt | https://convert.vz.gay/llvm-full
+  - Ringkas / Concise: https://convert.vz.gay/llms | https://convert.vz.gay/llms.txt | https://convert.vz.gay/llvm | https://convert.vz.gay/llvm.txt
+  - Lengkap / Full: https://convert.vz.gay/llms-full | https://convert.vz.gay/llms-full.txt | https://convert.vz.gay/llvm-full | https://convert.vz.gay/llvm-full.txt
   - Humans & Metadata: https://convert.vz.gay/humans.txt | https://convert.vz.gay/sitemap.xml | https://convert.vz.gay/robots.txt
 
 ## 1. Arsitektur Eksekusi 4-Tier Hybrid (Cloudflare Containers ↔ Azure Container Apps Scale-to-Zero)
@@ -395,6 +395,7 @@ Operator: PT Galeri Langkah Bahagia Yuwana ("galbay")
 Jurisdiction: Republic of Indonesia (Republik Indonesia)
 Ecosystem Portal: https://vz.gay
 SSO Identity Provider: https://accounts.vz.gay
+Sister Services: https://shares.vz.gay (VZ Shares), https://studio.vz.gay (VZ Studio), https://desk.vz.gay (VZ Desk), https://forms.vz.gay (VZ Forms)
 Abuse & Security Contact: ${LEGAL_CONTACTS.abuse}
 Legal Contact: ${LEGAL_CONTACTS.legal}
 Privacy / DPO Contact: ${LEGAL_CONTACTS.privacy}
@@ -409,81 +410,71 @@ Containers (4 Tiers Hybrid, Cloudflare Containers <-> Azure Container Apps Scale
   - Tier 3: MediaFfmpegContainer (FFmpeg + FFprobe + SoX + FluidSynth + /split + /merge + 50:50 Hybrid Azure Failover)
   - Tier 4: SpecializedNicheContainer (Calibre + Inkscape + LibreOffice Draw + GNU LibreDWG + Python ezdxf + Adobe/Corel Suites)
 Total Formats: ${ALL_FORMATS.length} across 12 categories
-AI Crawler Indexes: /llms.txt, /llms-full.txt, /llms-full, /llvm.txt, /llvm, /llvm-full.txt, /llvm-full
+AI Crawler Indexes: /llms, /llms.txt, /llms-full, /llms-full.txt, /llvm, /llvm.txt, /llvm-full, /llvm-full.txt
 `;
 }
 
 export function buildRobotsTxt(): string {
+  const disallowedPrivate = [
+    '/s/',
+    '/jobs',
+    '/api/v1/shares/',
+    '/api/v1/admin/',
+    '/api/auth/',
+    '/internal/',
+  ];
+  const allowedPublic = [
+    '/',
+    '/formats',
+    '/formats/',
+    '/llms',
+    '/llms.txt',
+    '/llms-full',
+    '/llms-full.txt',
+    '/llvm',
+    '/llvm.txt',
+    '/llvm-full',
+    '/llvm-full.txt',
+    '/api/og',
+    '/api/icon',
+  ];
+  const crawlerAgents = [
+    '*',
+    'Googlebot',
+    'GPTBot',
+    'OAI-SearchBot',
+    'ChatGPT-User',
+    'ClaudeBot',
+    'Claude-Web',
+    'PerplexityBot',
+    'Google-Extended',
+    'Applebot-Extended',
+    'CCBot',
+  ];
+
+  const blocks = crawlerAgents
+    .map((agent) => {
+      const allowLines = allowedPublic.map((p) => `Allow: ${p}`).join('\n');
+      const disallowLines = disallowedPrivate.map((p) => `Disallow: ${p}`).join('\n');
+      return `User-agent: ${agent}\n${allowLines}\n${disallowLines}`;
+    })
+    .join('\n\n');
+
   return `# VZ Convert (convert.vz.gay) — Robots & AI Crawler Policy
 # Operator: PT Galeri Langkah Bahagia Yuwana ("galbay") · Republik Indonesia
 # AI / LLM Index Manifests:
+#   https://convert.vz.gay/llms
 #   https://convert.vz.gay/llms.txt
-#   https://convert.vz.gay/llms-full.txt
 #   https://convert.vz.gay/llms-full
-#   https://convert.vz.gay/llvm.txt
+#   https://convert.vz.gay/llms-full.txt
 #   https://convert.vz.gay/llvm
-#   https://convert.vz.gay/llvm-full.txt
+#   https://convert.vz.gay/llvm.txt
 #   https://convert.vz.gay/llvm-full
+#   https://convert.vz.gay/llvm-full.txt
 
-User-agent: *
-Allow: /
-Allow: /formats
-Allow: /api/og
-Allow: /api/icon
-Disallow: /s/
-Disallow: /jobs
-Disallow: /api/v1/shares/
-Disallow: /api/v1/admin/
-Disallow: /api/auth/
+${blocks}
 
-User-agent: GPTBot
-Allow: /
-Allow: /llms.txt
-Allow: /llms-full.txt
-Allow: /llvm.txt
-Allow: /llvm-full.txt
-Disallow: /s/
-
-User-agent: OAI-SearchBot
-Allow: /
-Disallow: /s/
-
-User-agent: ChatGPT-User
-Allow: /
-Disallow: /s/
-
-User-agent: ClaudeBot
-Allow: /
-Allow: /llms.txt
-Allow: /llms-full.txt
-Disallow: /s/
-
-User-agent: Claude-Web
-Allow: /
-Disallow: /s/
-
-User-agent: PerplexityBot
-Allow: /
-Allow: /llms.txt
-Allow: /llms-full.txt
-Disallow: /s/
-
-User-agent: Google-Extended
-Allow: /
-Disallow: /s/
-
-User-agent: Googlebot
-Allow: /
-Disallow: /s/
-
-User-agent: Applebot-Extended
-Allow: /
-Disallow: /s/
-
-User-agent: CCBot
-Allow: /
-Disallow: /s/
-
+Host: https://convert.vz.gay
 Sitemap: https://convert.vz.gay/sitemap.xml
 `;
 }
@@ -583,6 +574,7 @@ export function buildSitemapXml(): string {
     { loc: 'https://convert.vz.gay/api-docs', priority: '0.85', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/changelog', priority: '0.85', changefreq: 'daily' },
     { loc: 'https://convert.vz.gay/legal', priority: '0.7', changefreq: 'monthly' },
+    { loc: 'https://convert.vz.gay/llms', priority: '0.8', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/llms.txt', priority: '0.8', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/llms-full.txt', priority: '0.8', changefreq: 'weekly' },
     { loc: 'https://convert.vz.gay/llms-full', priority: '0.8', changefreq: 'weekly' },
@@ -763,10 +755,13 @@ export function buildRouteJsonLd(pathname: string, baseUrl = 'https://convert.vz
       ],
       sameAs: [
         'https://vz.gay',
+        'https://shares.vz.gay',
         'https://studio.vz.gay',
         'https://desk.vz.gay',
         'https://forms.vz.gay',
         'https://builder.vz.gay',
+        'https://accounts.vz.gay',
+        'https://library.vz.gay',
         'https://files.vz.gay',
         'https://data.vz.gay',
         'https://work.vz.gay',
@@ -1084,6 +1079,7 @@ export function buildEdgeSemanticSsrHtml(pathname: string): string {
         <a href="/formats" class="hover:underline">Direktori 286 Format</a>
         <a href="/pdf-studio" class="hover:underline">PDF Studio &amp; OCR</a>
         <a href="/media-studio" class="hover:underline">Media Studio Lite</a>
+        <a href="https://shares.vz.gay" class="hover:underline">VZ Shares</a>
         <a href="https://studio.vz.gay" class="hover:underline">VZ Studio</a>
         <a href="/sitemap.xml" class="hover:underline">Sitemap</a>
         <a href="/llms.txt" class="hover:underline">llms.txt</a>

@@ -107,8 +107,26 @@ test('Programmatic sitemap covers /formats, all 12 category slugs, and 150+ uniq
 
   const robots = buildRobotsTxt();
   assert.ok(robots.includes('Allow: /formats'));
+  assert.ok(robots.includes('Allow: /llms\n'));
+  assert.ok(robots.includes('Host: https://convert.vz.gay'));
   assert.ok(robots.includes('Disallow: /jobs'));
   assert.ok(robots.includes('Disallow: /s/'));
+
+  // RFC 9309 safety: every User-agent section (including Googlebot & AI bots) must repeat private Disallow rules
+  const agentBlocks = robots
+    .split(/\n(?=User-agent: )/g)
+    .filter((block) => block.startsWith('User-agent: '));
+  assert.ok(agentBlocks.length >= 10, `Expected >= 10 User-agent blocks, got ${agentBlocks.length}`);
+  for (const block of agentBlocks) {
+    const agentName = block.split('\n')[0];
+    assert.ok(block.includes('Disallow: /s/'), `${agentName} must disallow /s/`);
+    assert.ok(block.includes('Disallow: /jobs'), `${agentName} must disallow /jobs`);
+    assert.ok(block.includes('Disallow: /api/v1/shares/'), `${agentName} must disallow /api/v1/shares/`);
+    assert.ok(block.includes('Disallow: /api/v1/admin/'), `${agentName} must disallow /api/v1/admin/`);
+    assert.ok(block.includes('Disallow: /api/auth/'), `${agentName} must disallow /api/auth/`);
+    assert.ok(block.includes('Disallow: /internal/'), `${agentName} must disallow /internal/`);
+  }
+  assert.ok(uniqueLocs.has('https://convert.vz.gay/llms'), 'Sitemap should include extensionless /llms');
 });
 
 test('Route-specific JSON-LD outputs valid Schema.org graphs and suppresses private routes', () => {
@@ -121,6 +139,12 @@ test('Route-specific JSON-LD outputs valid Schema.org graphs and suppresses priv
     assert.ok(types.some((t) => t.includes('WebApplication')));
     assert.ok(types.some((t) => t.includes('BreadcrumbList')));
     assert.ok(types.some((t) => t.includes('FAQPage')));
+
+    const org = parsed['@graph'].find((n) => n['@type'] === 'Organization');
+    assert.ok(org, `${route} must include Organization`);
+    const sameAs = Array.isArray(org?.sameAs) ? (org.sameAs as string[]) : [];
+    assert.ok(sameAs.includes('https://shares.vz.gay'), `${route} Organization.sameAs must include shares.vz.gay`);
+    assert.ok(sameAs.includes('https://studio.vz.gay'), `${route} Organization.sameAs must include studio.vz.gay`);
 
     if (route === '/formats' || route === '/formats/dokumen') {
       assert.ok(types.some((t) => t.includes('CollectionPage')), `${route} needs CollectionPage`);
@@ -140,8 +164,8 @@ test('Edge semantic SSR HTML renders crawlable disambiguated markup with XSS saf
     assert.ok(html.includes('<h1'), `${route} SSR HTML must contain <h1>`);
     assert.ok(html.includes('href="/formats'), `${route} SSR HTML must link internally to /formats`);
     assert.ok(
-      html.includes('VZ Convert') && html.includes('studio.vz.gay'),
-      `${route} SSR HTML must include brand disambiguation & studio.vz.gay reference`
+      html.includes('VZ Convert') && html.includes('studio.vz.gay') && html.includes('shares.vz.gay'),
+      `${route} SSR HTML must include brand disambiguation & ecosystem references`
     );
     assert.equal(
       /\b(Cloudflare|Auth0|Galbay SSO|D1|R2)\b/i.test(html),
